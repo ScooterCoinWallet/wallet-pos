@@ -272,6 +272,10 @@ def main():
     # Activate the existing regtest-only prototype using the established harness path.
     for _ in range(6):
         tip = confirm(tip, signal_bit=True)
+    for _ in range(16):
+        if rpc("P", "getblockchaininfo")["softforks"]["pqmldsa"]["bip9"]["status"] == "active":
+            break
+        tip = confirm(tip)
     pq.deployment("active")
     pq_address = rpc("P", "getnewpqaddress")
     pq_funding = rpc("P", "sendtoaddress", pq_address, 1.25)

@@ -49,7 +49,9 @@ def sign_and_send(tx):
     signed = rpc("P", "signrawtransactionwithwallet", ToHex(tx))
     require("raw fixture is completely signed by the wallet", signed["complete"], repr(signed))
     txid = rpc("P", "sendrawtransaction", signed["hex"])
-    return txid, FromHex(CTransaction(), signed["hex"])
+    decoded = FromHex(CTransaction(), signed["hex"])
+    decoded.rehash()
+    return txid, decoded
 
 
 def funding_tx(coin, outputs):
@@ -264,7 +266,7 @@ def main():
     pq.deployment("active")
     pq_address = rpc("P", "getnewpqaddress")
     pq_funding = rpc("P", "sendtoaddress", pq_address, 1.25)
-    tip = confirm(tip)
+    tip = confirm(tip, (wallet.tx_from_pool("P", pq_funding),))
     pq_info = rpc("P", "getaddressinfo", pq_address)
     pq_vout = next(out["n"] for out in rpc("P", "decoderawtransaction", rpc("P", "gettransaction", pq_funding)["hex"])["vout"]
                    if out["scriptPubKey"]["hex"] == pq_info["scriptPubKey"])
@@ -309,6 +311,7 @@ def main():
     require("broadcast sweep spends every used and unused same-key output",
             swept["broadcast"] and {(item["txid"], item["vout"]) for item in swept["inputs"]} == expected)
     sweep_tx = FromHex(CTransaction(), rpc("P", "getrawtransaction", swept["txid"]))
+    sweep_tx.rehash()
     tip = confirm(tip, (sweep_tx,))
     remaining = exposure_outputs(rpc("P", "listexposure"))
     require("same-key exposure counts drop to zero after the confirmed sweep",

@@ -310,6 +310,8 @@ public:
         consensus.nEnableHeaderSignatureHeight = 0;
         consensus.nCheckpointSpan = COINBASE_MATURITY;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
+        // Regtest PoC only. Other networks leave this deployment unscheduled.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, Consensus::BIP9Deployment::NO_TIMEOUT};
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 

@@ -12,9 +12,22 @@
 #include <script/script.h>
 #include <uint256.h>
 
+extern "C" {
+#include <oqs/sig_ml_dsa.h>
+}
+
 namespace {
 
-inline bool set_success(ScriptError* ret)
+constexpr unsigned char PQ_PROFILE_MLDSA44 = 0x01;
+constexpr size_t PQ_PUBKEY_BYTES = 1312;
+constexpr size_t PQ_SIGNATURE_BYTES = 2420;
+constexpr size_t PQ_PROGRAM_BYTES = 32;
+constexpr unsigned char PQ_SIGHASH_DOMAIN[] = "ScooterCoin/PQWitness/v1";
+static_assert(PQ_PUBKEY_BYTES == OQS_SIG_ml_dsa_44_length_public_key, "ML-DSA-44 public key size");
+static_assert(PQ_SIGNATURE_BYTES == OQS_SIG_ml_dsa_44_length_signature, "ML-DSA-44 signature size");
+
+inline bool set_success
+(ScriptError* ret)
 {
     if (ret)
         *ret = SCRIPT_ERR_OK;
@@ -1374,6 +1387,22 @@ bool GenericTransactionSignatureChecker<T>::VerifySignature(const std::vector<un
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckPqSignature(const valtype& signature, const valtype& pubkey, const CScript& spentScript) const
+{
+    // BIP143 SIGHASH_ALL binds the outpoints, sequence, outputs, amount and
+    // complete native scriptPubKey. Domain and implied profile are also signed.
+    const auto bip143 = SignatureHash(spentScript, *txTo, nIn, SIGHASH_ALL, amount, SigVersion::WITNESS_V0, txdata);
+    CHash256 hasher;
+    hasher.Write(PQ_SIGHASH_DOMAIN, sizeof(PQ_SIGHASH_DOMAIN) - 1);
+    hasher.Write(&PQ_PROFILE_MLDSA44, 1);
+    hasher.Write(bip143.begin(), bip143.size());
+    uint256 sighash;
+    hasher.Finalize(sighash.begin());
+    return OQS_SIG_ml_dsa_44_verify(sighash.begin(), sighash.size(), signature.data(),
+                                    signature.size(), pubkey.data()) == OQS_SUCCESS;
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckSig(const std::vector<unsigned char>& vchSigIn, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const
 {
     CPubKey pubkey(vchPubKey);
@@ -1501,7 +1530,12 @@ static bool ExecuteWitnessScript(const Span<const valtype>& stack_span, const CS
     return true;
 }
 
-static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror)
+bool IsPqWitnessScript(const CScript& script)
+{
+    return script.size() == PQ_PROGRAM_BYTES + 2 && script[0] == OP_1 && script[1] == PQ_PROGRAM_BYTES;
+}
+
+static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, const CScript* spentScript = nullptr)
 {
     CScript scriptPubKey;
     Span<const valtype> stack = MakeSpan(witness.stack);
@@ -1531,14 +1565,24 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WRONG_LENGTH);
         }
     } else {
+        if ((flags & SCRIPT_VERIFY_PQ_MLDSA) && spentScript && IsPqWitnessScript(*spentScript)) {
+            // Fixed v1 limits: two exact-size elements and at most one PQ verification
+            // per input. The block weight then bounds the aggregate verification count.
+            if (stack.size() != 2 || stack[0].size() != PQ_PUBKEY_BYTES || stack[1].size() != PQ_SIGNATURE_BYTES) {
+                return set_error(serror, SCRIPT_ERR_PQ_WITNESS_SHAPE);
+            }
+            unsigned char committed[PQ_PROGRAM_BYTES];
+            CSHA256().Write(&PQ_PROFILE_MLDSA44, 1).Write(stack[0].data(), stack[0].size()).Finalize(committed);
+            if (!std::equal(program.begin(), program.end(), committed)) {
+                return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_COMMITMENT);
+            }
+            if (!checker.CheckPqSignature(stack[1], stack[0], *spentScript)) {
+                return set_error(serror, SCRIPT_ERR_PQ_SIGNATURE);
+            }
+            return true;
+        }
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
-        }
-        if ((flags & SCRIPT_VERIFY_POC_V1_MARKER) && witversion == 1 && program.size() == 32) {
-            static const valtype marker{'p', 'o', 'c'};
-            if (stack.size() != 1 || stack[0] != marker) {
-                return set_error(serror, SCRIPT_ERR_POC_V1_MARKER);
-            }
         }
         // Higher version witness scripts return true for future softfork compatibility
         return true;
@@ -1586,7 +1630,7 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                 // The scriptSig must be _exactly_ CScript(), otherwise we reintroduce malleability.
                 return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED);
             }
-            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror)) {
+            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, &scriptPubKey)) {
                 return false;
             }
             // Bypass the cleanstack check at the end. The actual stack is obviously not clean

@@ -117,9 +117,8 @@ enum
     //
     SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 16),
 
-    // TEST ONLY (PQ soft-fork PoC): a witness v1 program of 32 bytes must be spent
-    // with exactly one witness element equal to the fixed marker "poc".
-    SCRIPT_VERIFY_POC_V1_MARKER = (1U << 17),
+    // Enforce the regtest ML-DSA-44 profile for native v1/32 witness programs.
+    SCRIPT_VERIFY_PQ_MLDSA = (1U << 17),
 };
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError* serror);
@@ -146,9 +145,16 @@ static constexpr size_t WITNESS_V0_KEYHASH_SIZE = 20;
 template <class T>
 uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr);
 
+bool IsPqWitnessScript(const CScript& script);
+
 class BaseSignatureChecker
 {
 public:
+    virtual bool CheckPqSignature(const valtype&, const valtype&, const CScript&) const
+    {
+        return false;
+    }
+
     virtual bool CheckSig(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const
     {
         return false;
@@ -182,6 +188,7 @@ protected:
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
+    bool CheckPqSignature(const valtype& signature, const valtype& pubkey, const CScript& spentScript) const override;
     bool CheckSig(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;

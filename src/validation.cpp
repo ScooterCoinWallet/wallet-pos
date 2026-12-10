@@ -314,6 +314,12 @@ bool CheckSequenceLocks(const CTxMemPool& pool, const CTransaction& tx, int flag
 
 // Returns the script flags which should be checked for a given block
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& chainparams);
+static bool PqActiveAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+static bool HasPqOutput(const CTransaction& tx)
+{
+    return std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& out) { return IsPqWitnessScript(out.scriptPubKey); });
+}
 
 static void LimitMempoolSize(CTxMemPool& pool, size_t limit, std::chrono::seconds age)
     EXCLUSIVE_LOCKS_REQUIRED(pool.cs, ::cs_main)
@@ -386,6 +392,25 @@ static void UpdateMempoolForReorg(DisconnectedBlockTransactions& disconnectpool,
     // UpdateTransactionsFromBlock finds descendants of any transactions in
     // the disconnectpool that were added back and cleans up the mempool state.
     mempool.UpdateTransactionsFromBlock(vHashUpdate);
+
+    const auto& params = Params().GetConsensus();
+    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
+        !PqActiveAfter(::ChainActive().Tip(), params)) {
+        // A reorg can turn off both the output and spend policies. Remove
+        // existing PQ transactions and their descendants, not just disconnected ones.
+        CCoinsViewMemPool view(&::ChainstateActive().CoinsTip(), mempool);
+        std::vector<CTransactionRef> evict;
+        for (const auto& entry : mempool.mapTx) {
+            const auto& tx = entry.GetTx();
+            if (HasPqOutput(tx) || std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
+                    Coin coin;
+                    return view.GetCoin(in.prevout, coin) && IsPqWitnessScript(coin.out.scriptPubKey);
+                })) {
+                evict.push_back(entry.GetSharedTx());
+            }
+        }
+        for (const auto& tx : evict) mempool.removeRecursive(*tx, MemPoolRemovalReason::REORG);
+    }
 
     // We also need to remove any now-immature transactions
     mempool.removeForReorg(&::ChainstateActive().CoinsTip(), ::ChainActive().Tip()->nHeight + 1, STANDARD_LOCKTIME_VERIFY_FLAGS);
@@ -571,6 +596,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     std::string reason;
     if (fRequireStandard && !IsStandardTx(tx, reason))
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
+
+    const auto& params = Params().GetConsensus();
+    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
+        !PqActiveAfter(::ChainActive().Tip(), params) && HasPqOutput(tx)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "pqmldsa-not-active");
+    }
 
     // Do not work on transactions that are too small.
     // A transaction with 1 segwit input and 1 P2WPHK output has non-witness size of 82 bytes.
@@ -926,7 +957,8 @@ bool MemPoolAccept::PolicyScriptChecks(ATMPArgs& args, Workspace& ws, Precompute
 
     TxValidationState &state = args.m_state;
 
-    constexpr unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS & ~SCRIPT_VERIFY_PQ_MLDSA;
+    if (PqActiveAfter(::ChainActive().Tip(), Params().GetConsensus())) scriptVerifyFlags |= SCRIPT_VERIFY_PQ_MLDSA;
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -971,6 +1003,8 @@ bool MemPoolAccept::ConsensusScriptChecks(ATMPArgs& args, Workspace& ws, Precomp
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
     unsigned int currentBlockScriptVerifyFlags = GetBlockScriptFlags(::ChainActive().Tip(), chainparams.GetConsensus());
+    currentBlockScriptVerifyFlags &= ~SCRIPT_VERIFY_PQ_MLDSA;
+    if (PqActiveAfter(::ChainActive().Tip(), chainparams.GetConsensus())) currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_PQ_MLDSA;
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags, txdata)) {
         return error("%s: BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s",
                 __func__, hash.ToString(), state.ToString());
@@ -1139,6 +1173,12 @@ bool CheckHeaderPoS(const CBlockHeader& block, const Consensus::Params& consensu
     // Check the kernel hash
     CBlockIndex* pindexPrev = (*mi).second;
 
+    // A header check can use the current UTXO view only for a direct extension.
+    // ConnectBlock independently enforces the ban against the correct branch view.
+    if (pindexPrev == ::ChainActive().Tip() && PqActiveAfter(pindexPrev, consensusParams) &&
+        IsPqWitnessScript(::ChainstateActive().CoinsTip().AccessCoin(block.prevoutStake).out.scriptPubKey)) {
+        return error("CheckHeaderPoS(): bad-pqmldsa-stake-prevout");
+    }
     if (pindexPrev->nHeight >= consensusParams.nEnableHeaderSignatureHeight && !CheckRecoveredPubKeyFromBlockSignature(pindexPrev, block, ::ChainstateActive().CoinsTip())) {
         return error("Failed signature check");
     }
@@ -1614,7 +1654,11 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState &state, const C
             pvChecks->push_back(CScriptCheck());
             check.swap(pvChecks->back());
         } else if (!check()) {
-            if (flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) {
+            const auto scriptError = check.GetScriptError();
+            const bool pqFailure = scriptError == SCRIPT_ERR_PQ_WITNESS_SHAPE ||
+                                   scriptError == SCRIPT_ERR_PQ_PUBKEY_COMMITMENT ||
+                                   scriptError == SCRIPT_ERR_PQ_SIGNATURE;
+            if ((flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) && !pqFailure) {
                 // Check whether the failure was caused by a
                 // non-mandatory script verification check, such as
                 // non-standard DER encodings or non-null dummy
@@ -1919,6 +1963,13 @@ static bool IsScriptWitnessEnabled(const Consensus::Params& params)
     return params.SegwitHeight != std::numeric_limits<int>::max();
 }
 
+static bool PqActiveAfter(const CBlockIndex* prev, const Consensus::Params& params)
+{
+    return params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
+           IsScriptWitnessEnabled(params) &&
+           VersionBitsState(prev, params, Consensus::DEPLOYMENT_PQ_MLDSA, versionbitscache) == ThresholdState::ACTIVE;
+}
+
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& consensusparams) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     AssertLockHeld(cs_main);
 
@@ -1942,6 +1993,10 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
         flags |= SCRIPT_VERIFY_WITNESS;
     }
 
+    if ((flags & SCRIPT_VERIFY_WITNESS) && PqActiveAfter(pindex->pprev, consensusparams)) {
+        flags |= SCRIPT_VERIFY_PQ_MLDSA;
+    }
+
     // Start enforcing the DERSIG (BIP66) rule
     if (pindex->nHeight >= consensusparams.BIP66Height) {
         flags |= SCRIPT_VERIFY_DERSIG;
@@ -1960,12 +2015,6 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
     // Start enforcing BIP147 NULLDUMMY (activated simultaneously with segwit)
     if (IsWitnessEnabled(pindex->pprev, consensusparams)) {
         flags |= SCRIPT_VERIFY_NULLDUMMY;
-    }
-
-    // TEST ONLY (PQ soft-fork PoC): fixed activation height on the isolated regtest chain.
-    if (Params().NetworkIDString() == CBaseChainParams::REGTEST && pindex->nHeight >= 117 &&
-        (flags & SCRIPT_VERIFY_WITNESS)) {
-        flags |= SCRIPT_VERIFY_POC_V1_MARKER;
     }
 
     return flags;
@@ -2137,6 +2186,21 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     if(fCheckpointsEnabled && !Checkpoints::CheckHardened(pindex->nHeight, block.GetHash(), chainparams.Checkpoints())) {
         LogPrintf("%s: expected hardened checkpoint at height %d", __func__, pindex->nHeight);
         return state.Invalid(BlockValidationResult::BLOCK_CHECKPOINT, "bad-fork-hardened-checkpoint");
+    }
+
+    if (block.IsProofOfStake() && PqActiveAfter(pindex->pprev, chainparams.GetConsensus())) {
+        // Consult the UTXO view of this block's parent before any coinstake or
+        // kernel script checks. CheckProofOfStake uses SCRIPT_VERIFY_NONE.
+        if (IsPqWitnessScript(view.AccessCoin(block.prevoutStake).out.scriptPubKey)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-stake-prevout");
+        }
+        if (block.vtx.size() > 1) {
+            for (const auto& input : block.vtx[1]->vin) {
+                if (IsPqWitnessScript(view.AccessCoin(input.prevout).out.scriptPubKey)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-coinstake-input");
+                }
+            }
+        }
     }
 
     if (block.IsProofOfStake() && pindex->nHeight > chainparams.GetConsensus().nEnableHeaderSignatureHeight && !CheckBlockInputPubKeyMatchesOutputPubKey(block, view)) {

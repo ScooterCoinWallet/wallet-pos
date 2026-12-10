@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the pinned liboqs ML-DSA-44 prototype dependency without network access.
+# Build the pinned liboqs ML-DSA-44/65 prototype dependency without network access.
 set -euo pipefail
 umask 077
 
@@ -13,8 +13,10 @@ work_dir=$2
 version=0.14.0
 expected_sha256=ba7d635e4cb87875c35a5e0145ec40228843f12b29c9952c334c08a353c44496
 expected_commit=94b421ebb82405c843dba4e9aa521a56ee5a333d
-expected_kat=9a196e7fb32fbc93757dc2d8dc1924460eab66303c0c08aeb8b798fb8d8f8cf3
-jobs=${BUILD_JOBS:-8}
+# Upstream tests/KATs/sig/kats.json, "single" entry for each algorithm.
+expected_kat_44=9a196e7fb32fbc93757dc2d8dc1924460eab66303c0c08aeb8b798fb8d8f8cf3
+expected_kat_65=7cb96242eac9907a55b5c84c202f0ebd552419c50b2e986dc2e28f07ecebf072
+jobs=${BUILD_JOBS:-4}
 
 if [[ ! -f $archive ]]; then
     echo "liboqs archive not found: $archive" >&2
@@ -55,18 +57,26 @@ cmake -S "$source_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$install_dir" \
     -DBUILD_SHARED_LIBS=OFF \
-    -DOQS_MINIMAL_BUILD=SIG_ml_dsa_44 \
+    -DOQS_MINIMAL_BUILD='SIG_ml_dsa_44;SIG_ml_dsa_65' \
     -DOQS_USE_OPENSSL=OFF \
     -DOQS_DIST_BUILD=OFF \
     -DOQS_OPT_TARGET=generic
 cmake --build "$build_dir" --parallel "$jobs" --target kat_sig install
 
-kat_output=$build_dir/kat_sig_ml_dsa_44.out
-"$build_dir/tests/kat_sig" ML-DSA-44 >"$kat_output"
-actual_kat=$(sha256sum "$kat_output" | awk '{print $1}')
-if [[ $actual_kat != "$expected_kat" ]]; then
-    echo "ML-DSA-44 KAT digest mismatch: expected $expected_kat, got $actual_kat" >&2
-    exit 1
-fi
-printf 'liboqs kat_sig ML-DSA-44 exit=0; KAT sha256=%s\n' "$actual_kat"
+for algorithm in ML-DSA-44 ML-DSA-65; do
+    if [[ $algorithm == ML-DSA-44 ]]; then
+        expected_kat=$expected_kat_44
+    else
+        expected_kat=$expected_kat_65
+    fi
+    output_name=${algorithm,,}
+    kat_output=$build_dir/kat_sig_${output_name//-/_}.out
+    "$build_dir/tests/kat_sig" "$algorithm" >"$kat_output"
+    actual_kat=$(sha256sum "$kat_output" | awk '{print $1}')
+    if [[ $actual_kat != "$expected_kat" ]]; then
+        echo "$algorithm KAT digest mismatch: expected $expected_kat, got $actual_kat" >&2
+        exit 1
+    fi
+    printf 'liboqs kat_sig %s exit=0; KAT sha256=%s\n' "$algorithm" "$actual_kat"
+done
 printf 'static liboqs install prefix: %s\n' "$install_dir"

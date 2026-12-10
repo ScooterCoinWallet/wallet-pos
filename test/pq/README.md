@@ -13,6 +13,8 @@ functional runner while reusing `test/functional/test_framework` unchanged.
 - The pinned liboqs 0.14.0 ZIP and the two pinned Berkeley DB 5.3 development
   packages, already available locally. Their hashes and the offline build are
   documented in `doc/pq-regtest-build.md`; nothing is downloaded by this harness.
+  The static liboqs build contains both ML-DSA-44 and ML-DSA-65, with a pinned
+  KAT digest check for each algorithm.
 - Two wallet-enabled daemon/CLI builds on an isolated regtest branch:
   - **U** is exactly commit `72f66387b9282aa4ef6c2e86eeeadcd1b2776445`
     (`Add isolated regtest PoS adaptation`), without the later PQ patches.
@@ -56,7 +58,7 @@ configure_node() {
         --disable-zmq "$@" \
         BDB_CFLAGS="-I$BDB_ROOT/usr/include" \
         BDB_LIBS="$BDB_ROOT/usr/lib/x86_64-linux-gnu/libdb_cxx.a"
-    timeout 540 unshare -Urn make -C src -j8 scootercoind scootercoin-cli
+    timeout 540 unshare -Urn make -C src -j4 scootercoind scootercoin-cli
 }
 configure_node "$U_SOURCE"
 configure_node "$P_SOURCE" --with-liboqs="$PQ_WORK/oqs/oqs-install"
@@ -78,7 +80,9 @@ timeout 540 unshare -Urn bash "$P_SOURCE/test/pq/build-harness.sh" \
 
 `check-pq-kat.py` is an optional provenance utility for a liboqs build that also
 has `vectors_sig`; pass its source and build directories explicitly with
-`--source-dir` and `--build-dir`.
+`--source-dir` and `--build-dir`. It verifies the pinned KAT digest and runs the
+upstream ACVP FIPS 204 sigVer selection separately for ML-DSA-44 and ML-DSA-65,
+reporting each digest match and ACVP vector count.
 
 ## One command
 

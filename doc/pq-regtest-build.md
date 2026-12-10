@@ -14,10 +14,18 @@ stops on any mismatch:
 - ZIP SHA-256: `ba7d635e4cb87875c35a5e0145ec40228843f12b29c9952c334c08a353c44496`
 - ZIP archive comment / source commit: `94b421ebb82405c843dba4e9aa521a56ee5a333d`
 
-The helper restricts `OQS_MINIMAL_BUILD` to `SIG_ml_dsa_44`, disables OpenSSL
-and distribution/CPU-specific builds, uses the generic optimization target,
-builds a static library, runs `kat_sig ML-DSA-44`, and checks the KAT output
-SHA-256 `9a196e7fb32fbc93757dc2d8dc1924460eab66303c0c08aeb8b798fb8d8f8cf3`.
+The helper restricts `OQS_MINIMAL_BUILD` to `SIG_ml_dsa_44;SIG_ml_dsa_65`,
+disables OpenSSL and distribution/CPU-specific builds, uses the generic
+optimization target, and builds a static library containing both ML-DSA-44 and
+ML-DSA-65. It runs `kat_sig` for each algorithm and checks the output SHA-256
+against the corresponding `single` entry in the pinned source's
+`tests/KATs/sig/kats.json`:
+
+- ML-DSA-44: `9a196e7fb32fbc93757dc2d8dc1924460eab66303c0c08aeb8b798fb8d8f8cf3`
+- ML-DSA-65: `7cb96242eac9907a55b5c84c202f0ebd552419c50b2e986dc2e28f07ecebf072`
+
+`test/pq/check-pq-kat.py` additionally checks both KATs against that pinned JSON
+and runs the upstream ACVP FIPS 204 sigVer selection for both algorithms.
 
 For the wallet-enabled Linux prototype, unpack the Berkeley DB 5.3 development
 packages into a private directory without installing them system-wide. The
@@ -73,7 +81,7 @@ timeout 540 unshare -Urn ./configure \
     --disable-zmq --with-liboqs="$PQ_WORK/oqs/oqs-install" \
     BDB_CFLAGS="-I$BDB_ROOT/usr/include" \
     BDB_LIBS="$BDB_ROOT/usr/lib/x86_64-linux-gnu/libdb_cxx.a"
-timeout 540 unshare -Urn make -C src -j8 scootercoind scootercoin-cli
+timeout 540 unshare -Urn make -C src -j4 scootercoind scootercoin-cli
 sha256sum src/scootercoind src/scootercoin-cli
 ```
 

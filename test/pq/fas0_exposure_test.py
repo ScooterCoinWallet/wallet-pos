@@ -160,6 +160,9 @@ def main():
     nested_descriptor = rpc("P", "getdescriptorinfo", f"sh(wpkh({sweep_pub.hex()}))")["descriptor"]
     nested_address = rpc("P", "deriveaddresses", nested_descriptor)[0]
     sweep_nested = script_for(nested_address)
+    sweep_info = rpc("P", "getaddressinfo", sweep)
+    require("sweep P2PKH script and private key are wallet-owned",
+            sweep_p2pkh == script_for(sweep) and sweep_info["ismine"] and sweep_info["spendable"], repr(sweep_info))
     extra_p2pk = CScript([bytes.fromhex(pubs["coinbase-p2pk"]), OP_CHECKSIG])
     multi_pub = rpc("P", "getaddressinfo", hidden)["pubkey"]
     bare_multisig = CScript(bytes.fromhex(rpc("P", "createmultisig", 1, [pubs["coinbase-p2pk"], multi_pub])["redeemScript"]))

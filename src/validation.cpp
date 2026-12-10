@@ -1187,6 +1187,9 @@ bool CheckHeaderPoS(const CBlockHeader& block, const Consensus::Params& consensu
     // A header check can use the current UTXO view only for a direct extension.
     // It cannot reveal a P2SH redeem script, so ConnectBlock also checks the
     // matching coinstake input. ConnectBlock uses the correct branch view.
+    // With -assumevalid, skipped script checks also let a non-revealing wrapped
+    // coinstake scriptSig evade ConnectBlock; this native-only header check
+    // cannot compensate because headers do not contain that scriptSig.
     if (pindexPrev == ::ChainActive().Tip() && PqActiveAfter(pindexPrev, consensusParams) &&
         IsPqWitnessScript(::ChainstateActive().CoinsTip().AccessCoin(block.prevoutStake).out.scriptPubKey)) {
         return error("CheckHeaderPoS(): bad-pqmldsa-stake-prevout");
@@ -2228,6 +2231,9 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             }
         }
         const auto& stakePrevout = view.AccessCoin(block.prevoutStake).out;
+        // Wrapped classification relies on scriptSig revealing the redeem script.
+        // With -assumevalid, fScriptChecks=false can skip the P2SH/witness checks,
+        // so a non-revealing scriptSig evades both this ban and script verification.
         if ((stakeInput && IsPqMldsaSpend(stakePrevout, *stakeInput)) ||
             (!stakeInput && IsPqWitnessScript(stakePrevout.scriptPubKey))) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-stake-prevout");

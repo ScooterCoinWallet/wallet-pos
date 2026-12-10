@@ -91,6 +91,7 @@ BOOST_FIXTURE_TEST_SUITE(pq_mldsa_tests, BasicTestingSetup)
 BOOST_AUTO_TEST_CASE(native_signature_verification)
 {
     const TestPqKey key = MakeTestKey();
+    const TestPqKey wrongKey = MakeTestKey();
     const CScript effective = CScript() << OP_1 << PqMldsa44Program(key.pubkey);
     const CMutableTransaction tx = UnsignedSpend(effective, CScript());
     const valtype signature = SignPq(tx, effective, key);
@@ -101,6 +102,10 @@ BOOST_AUTO_TEST_CASE(native_signature_verification)
     valtype wrongSignature = signature;
     wrongSignature[0] ^= 1;
     CheckSpend("native wrong signature", effective, CScript(), Witness({key.pubkey, wrongSignature}), PQ_FLAGS, SCRIPT_ERR_PQ_SIGNATURE);
+
+    const valtype wrongKeySignature = SignPq(tx, effective, wrongKey);
+    CheckSpend("native wrong key", effective, CScript(), Witness({wrongKey.pubkey, wrongKeySignature}), PQ_FLAGS, SCRIPT_ERR_PQ_PUBKEY_COMMITMENT);
+    CheckSpend("native wrong key without PQ flag", effective, CScript(), Witness({wrongKey.pubkey, wrongKeySignature}), OLD_FLAGS, SCRIPT_ERR_OK);
 }
 
 BOOST_AUTO_TEST_CASE(wrapped_signature_verification)
@@ -138,6 +143,40 @@ BOOST_AUTO_TEST_CASE(wrapped_signature_verification)
         // only the PQ flag must restore that behavior for every invalid form.
         CheckSpend(test.first + " without PQ flag", wrapped, scriptSig, test.second.first, OLD_FLAGS, SCRIPT_ERR_OK);
     }
+
+    const CScript extraPushScriptSig = CScript() << OP_0 << valtype(effective.begin(), effective.end());
+    const CScript nonPushScriptSig = CScript() << OP_NOP << valtype(effective.begin(), effective.end());
+    const std::vector<std::pair<std::string, std::pair<CScript, ScriptError>>> invalidScriptSig = {
+        {"wrapped extra scriptSig push", {extraPushScriptSig, SCRIPT_ERR_WITNESS_MALLEATED_P2SH}},
+        {"wrapped non-push scriptSig", {nonPushScriptSig, SCRIPT_ERR_SIG_PUSHONLY}},
+    };
+    for (const auto& test : invalidScriptSig) {
+        CheckSpend(test.first, wrapped, test.second.first, Witness({key.pubkey, signature}), PQ_FLAGS, test.second.second);
+        // These are pre-existing P2SH/witness rules, not PQ-gated tightening.
+        CheckSpend(test.first + " without PQ flag", wrapped, test.second.first, Witness({key.pubkey, signature}), OLD_FLAGS, test.second.second);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(cross_form_signature_replay)
+{
+    const TestPqKey key = MakeTestKey();
+    const CScript effective = CScript() << OP_1 << PqMldsa44Program(key.pubkey);
+    const CScript wrapped = WrappedScript(effective);
+    const CScript scriptSig = WrappedScriptSig(effective);
+    const CMutableTransaction nativeTx = UnsignedSpend(effective, CScript());
+    const CMutableTransaction wrappedTx = UnsignedSpend(wrapped, scriptSig);
+    const valtype nativeSignature = SignPq(nativeTx, effective, key);
+    const valtype wrappedSignature = SignPq(wrappedTx, effective, key);
+
+    CheckSpend("native form with its own signature", effective, CScript(), Witness({key.pubkey, nativeSignature}), PQ_FLAGS, SCRIPT_ERR_OK);
+    CheckSpend("wrapped form with its own signature", wrapped, scriptSig, Witness({key.pubkey, wrappedSignature}), PQ_FLAGS, SCRIPT_ERR_OK);
+
+    // Both forms sign the same effective script, but their credit transactions
+    // have different txids and therefore different BIP143 outpoint commitments.
+    CheckSpend("native signature on wrapped spend", wrapped, scriptSig, Witness({key.pubkey, nativeSignature}), PQ_FLAGS, SCRIPT_ERR_PQ_SIGNATURE);
+    CheckSpend("wrapped signature on native spend", effective, CScript(), Witness({key.pubkey, wrappedSignature}), PQ_FLAGS, SCRIPT_ERR_PQ_SIGNATURE);
+    CheckSpend("native signature on wrapped spend without PQ flag", wrapped, scriptSig, Witness({key.pubkey, nativeSignature}), OLD_FLAGS, SCRIPT_ERR_OK);
+    CheckSpend("wrapped signature on native spend without PQ flag", effective, CScript(), Witness({key.pubkey, wrappedSignature}), OLD_FLAGS, SCRIPT_ERR_OK);
 }
 
 BOOST_AUTO_TEST_CASE(wrapped_coinstake_classification)

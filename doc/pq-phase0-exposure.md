@@ -142,7 +142,9 @@ timeout 900 unshare -Urn bash -c '
 `PQ_WORKDIR` must not already exist. Expected output ends with
 `SUMMARY n/n checks passed; exit=0`. The suite checks loopback-only interfaces and
 peers at both ends, stops nodes over RPC and requires `pgrep` to report zero leftover
-`scootercoind` processes.
+`scootercoind` processes from its own run directory. The log also records the global
+namespace count so parallel jobs are visible rather than mistaken for this suite's
+leftovers.
 
 Fixtures include P2PK coinbase and raw outputs, bare multisig, address reuse, all four
 single-key sweep forms, a hidden address, a PQ output after the existing regtest

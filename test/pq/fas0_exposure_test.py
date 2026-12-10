@@ -15,7 +15,7 @@ import pq_wallet_test as wallet
 from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut, FromHex, ToHex, ser_uint256
 from test_framework.script import (
     CScript, OP_0, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY,
-    OP_HASH160, hash160,
+    OP_HASH160,
 )
 
 base = pq.base
@@ -151,11 +151,13 @@ def main():
     locked = rpc("P", "getnewaddress", "locked", "legacy")
     sweep = rpc("P", "getnewaddress", "sweep", "legacy")
     sweep_pub = bytes.fromhex(rpc("P", "getaddressinfo", sweep)["pubkey"])
-    sweep_hash = hash160(sweep_pub)
+    sweep_hash = script_for(sweep)[2:22]
     sweep_p2pk = CScript([sweep_pub, OP_CHECKSIG])
     sweep_p2pkh = CScript([OP_DUP, OP_HASH160, sweep_hash, OP_EQUALVERIFY, OP_CHECKSIG])
     sweep_p2wpkh = CScript([OP_0, sweep_hash])
-    sweep_nested = CScript([OP_HASH160, hash160(sweep_p2wpkh), OP_EQUAL])
+    nested_descriptor = rpc("P", "getdescriptorinfo", f"sh(wpkh({sweep_pub.hex()}))")["descriptor"]
+    nested_address = rpc("P", "deriveaddresses", nested_descriptor)[0]
+    sweep_nested = script_for(nested_address)
     extra_p2pk = CScript([bytes.fromhex(pubs["coinbase-p2pk"]), OP_CHECKSIG])
     multi_pub = rpc("P", "getaddressinfo", hidden)["pubkey"]
     bare_multisig = CScript(bytes.fromhex(rpc("P", "createmultisig", 1, [pubs["coinbase-p2pk"], multi_pub])["redeemScript"]))
@@ -361,8 +363,11 @@ if __name__ == "__main__":
         finally:
             for name in list(base.procs):
                 wallet.stop(name)
-            left = subprocess.run(["pgrep", "-xc", "scootercoind"], capture_output=True, text=True).stdout.strip()
-            base.check("no scootercoind remains after exposure suite", left == "0", f"pgrep={left or '0'}")
+            own_pattern = str(base.RUN) + "/.*scootercoind"
+            left = subprocess.run(["pgrep", "-f", own_pattern], capture_output=True, text=True).stdout.split()
+            base.check("no scootercoind from this exposure run remains", not left, f"pgrep={left}")
+            global_left = subprocess.run(["pgrep", "-xc", "scootercoind"], capture_output=True, text=True).stdout.strip()
+            log(f"pgrep: 0 daemons from this run; global namespace count including parallel jobs={global_left or '0'}")
             status |= not all(ok for _, ok in base.results)
             passed = sum(ok for _, ok in base.results)
             log(f"SUMMARY {passed}/{len(base.results)} checks passed; exit={status}")

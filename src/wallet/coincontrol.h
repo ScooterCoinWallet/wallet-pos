@@ -16,7 +16,7 @@ const int DEFAULT_MIN_DEPTH = 0;
 const int DEFAULT_MAX_DEPTH = 9999999;
 
 //! Default for -avoidpartialspends
-static constexpr bool DEFAULT_AVOIDPARTIALSPENDS = false;
+static constexpr bool DEFAULT_AVOIDPARTIALSPENDS = true;
 
 /** Coin Control Features. */
 class CCoinControl
@@ -42,6 +42,10 @@ public:
     bool m_avoid_partial_spends;
     //! Forbids inclusion of dirty (previously used) addresses
     bool m_avoid_address_reuse;
+    //! Allow an explicitly selected change destination whose key was already revealed
+    bool m_allow_reused_change;
+    //! Allow recipient outputs that directly reveal public keys
+    bool m_allow_pubkey_outputs;
     //! Fee estimation mode to control arguments to estimateSmartFee
     FeeEstimateMode m_fee_mode;
     //! Minimum chain depth value for coin availability

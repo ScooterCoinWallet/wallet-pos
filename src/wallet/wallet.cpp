@@ -812,6 +812,27 @@ bool CWallet::IsSpentKey(const uint256& hash, unsigned int n) const
     return false;
 }
 
+bool CWallet::IsSpentDestination(const CTxDestination& dest) const
+{
+    AssertLockHeld(cs_wallet);
+    if (GetDestData(dest, "used", nullptr)) {
+        return true;
+    }
+
+    LegacyScriptPubKeyMan* spk_man = GetLegacyScriptPubKeyMan();
+    if (!spk_man) {
+        return false;
+    }
+    for (const auto& keyid : GetAffectedKeys(GetScriptForDestination(dest), *spk_man)) {
+        if (GetDestData(WitnessV0KeyHash(keyid), "used", nullptr) ||
+            GetDestData(ScriptHash(GetScriptForDestination(WitnessV0KeyHash(keyid))), "used", nullptr) ||
+            GetDestData(PKHash(keyid), "used", nullptr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CWallet::AddToWallet(const CWalletTx& wtxIn, bool fFlushOnClose)
 {
     LOCK(cs_wallet);
@@ -3013,6 +3034,18 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
     ReserveDestination reservedest(this, change_type);
     int nChangePosRequest = nChangePosInOut;
     unsigned int nSubtractFeeFromAmount = 0;
+    if (!coin_control.m_allow_pubkey_outputs) {
+        for (const auto& recipient : vecSend) {
+            std::vector<valtype> solutions;
+            const txnouttype type = Solver(recipient.scriptPubKey, solutions);
+            if (type == TX_PUBKEY || type == TX_MULTISIG) {
+                strFailReason = "Refusing to create a P2PK or bare-multisig output that reveals public keys; set allow_pubkey_outputs=true to override";
+                return false;
+            }
+        }
+    }
+    // This recipient policy deliberately does not apply to CreateCoinStake: the
+    // current PoS consensus path requires its separate P2PK stake output.
     if (Params().NetworkIDString() == CBaseChainParams::REGTEST &&
         (std::any_of(vecSend.begin(), vecSend.end(), [](const CRecipient& recipient) {
             return IsPqWitnessScript(recipient.scriptPubKey);
@@ -3062,6 +3095,10 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
 
             // coin control: send change to custom address
             if (!boost::get<CNoDestination>(&coin_control.destChange)) {
+                if (!coin_control.m_allow_reused_change && IsSpentDestination(coin_control.destChange)) {
+                    strFailReason = "Refusing to send change to an address whose key was already revealed; set allow_reused_change=true to override";
+                    return false;
+                }
                 scriptChange = GetScriptForDestination(coin_control.destChange);
             } else { // no coin control: send change to newly generated address
                 // Note: We use a new key here to keep it from being obvious which side is the change.
@@ -4562,6 +4599,10 @@ std::shared_ptr<CWallet> CWallet::CreateWalletFromFile(interfaces::Chain& chain,
                 break;
             }
         }
+    }
+
+    if (!fFirstRun && !walletInstance->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE)) {
+        walletInstance->WalletLogPrintf("Warning: this existing wallet does not have avoid_reuse enabled; address reuse remains possible. Consider running setwalletflag avoid_reuse.\n");
     }
 
     if (!gArgs.GetArg("-addresstype", "").empty() && !ParseOutputType(gArgs.GetArg("-addresstype", ""), walletInstance->m_default_address_type)) {

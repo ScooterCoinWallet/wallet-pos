@@ -14,6 +14,8 @@ void CCoinControl::SetNull()
     fAllowWatchOnly = false;
     m_avoid_partial_spends = gArgs.GetBoolArg("-avoidpartialspends", DEFAULT_AVOIDPARTIALSPENDS);
     m_avoid_address_reuse = false;
+    m_allow_reused_change = false;
+    m_allow_pubkey_outputs = false;
     setSelected.clear();
     m_feerate.reset();
     fOverrideFeeRate = false;

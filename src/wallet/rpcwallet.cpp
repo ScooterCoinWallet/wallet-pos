@@ -2877,6 +2877,7 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
                         {RPCResult::Type::STR_HEX, "hdseedid", /* optional */ true, "the Hash160 of the HD seed (only present when HD is enabled)"},
                         {RPCResult::Type::BOOL, "private_keys_enabled", "false if privatekeys are disabled for this wallet (enforced watch-only wallet)"},
                         {RPCResult::Type::BOOL, "avoid_reuse", "whether this wallet tracks clean/dirty coins in terms of reuse"},
+                        {RPCResult::Type::BOOL, "avoidpartialspends", "whether coin selection groups outputs by address by default"},
                         {RPCResult::Type::OBJ, "scanning", "current scanning details, or false if no scan is in progress",
                         {
                             {RPCResult::Type::NUM, "duration", "elapsed seconds since scan start"},
@@ -2930,6 +2931,7 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
     obj.pushKV("paytxfee", ValueFromAmount(pwallet->m_pay_tx_fee.GetFeePerK()));
     obj.pushKV("private_keys_enabled", !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS));
     obj.pushKV("avoid_reuse", pwallet->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE));
+    obj.pushKV("avoidpartialspends", gArgs.GetBoolArg("-avoidpartialspends", DEFAULT_AVOIDPARTIALSPENDS));
     if (pwallet->IsScanning()) {
         UniValue scanning(UniValue::VOBJ);
         scanning.pushKV("duration", pwallet->ScanningDuration() / 1000);
@@ -3133,7 +3135,7 @@ static UniValue createwallet(const JSONRPCRequest& request)
             {"disable_private_keys", RPCArg::Type::BOOL, /* default */ "false", "Disable the possibility of private keys (only watchonlys are possible in this mode)."},
             {"blank", RPCArg::Type::BOOL, /* default */ "false", "Create a blank wallet. A blank wallet has no keys or HD seed. One can be set using sethdseed."},
             {"passphrase", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Encrypt the wallet with this passphrase."},
-            {"avoid_reuse", RPCArg::Type::BOOL, /* default */ "false", "Keep track of coin reuse, and treat dirty and clean coins differently with privacy considerations in mind."},
+            {"avoid_reuse", RPCArg::Type::BOOL, /* default */ "true", "Keep track of coin reuse, and treat dirty and clean coins differently with privacy considerations in mind. Set to false to explicitly opt out for this new wallet."},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -3148,7 +3150,7 @@ static UniValue createwallet(const JSONRPCRequest& request)
         },
     }.Check(request);
 
-    uint64_t flags = 0;
+    uint64_t flags = DEFAULT_WALLET_CREATE_FLAGS;
     if (!request.params[1].isNull() && request.params[1].get_bool()) {
         flags |= WALLET_FLAG_DISABLE_PRIVATE_KEYS;
     }
@@ -3167,8 +3169,8 @@ static UniValue createwallet(const JSONRPCRequest& request)
         }
     }
 
-    if (!request.params[4].isNull() && request.params[4].get_bool()) {
-        flags |= WALLET_FLAG_AVOID_REUSE;
+    if (!request.params[4].isNull() && !request.params[4].get_bool()) {
+        flags &= ~WALLET_FLAG_AVOID_REUSE;
     }
 
     std::string error;
@@ -3477,6 +3479,8 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
                 {"changeAddress", UniValueType(UniValue::VSTR)},
                 {"changePosition", UniValueType(UniValue::VNUM)},
                 {"change_type", UniValueType(UniValue::VSTR)},
+                {"allow_reused_change", UniValueType(UniValue::VBOOL)},
+                {"allow_pubkey_outputs", UniValueType(UniValue::VBOOL)},
                 {"includeWatching", UniValueType(UniValue::VBOOL)},
                 {"lockUnspents", UniValueType(UniValue::VBOOL)},
                 {"feeRate", UniValueType()}, // will be checked below
@@ -3496,6 +3500,9 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
 
             coinControl.destChange = dest;
         }
+
+        coinControl.m_allow_reused_change = options.exists("allow_reused_change") && options["allow_reused_change"].get_bool();
+        coinControl.m_allow_pubkey_outputs = options.exists("allow_pubkey_outputs") && options["allow_pubkey_outputs"].get_bool();
 
         if (options.exists("changePosition"))
             change_position = options["changePosition"].get_int();
@@ -3596,7 +3603,9 @@ static UniValue fundrawtransaction(const JSONRPCRequest& request)
                     {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hex string of the raw transaction"},
                     {"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "for backward compatibility: passing in a true instead of an object will result in {\"includeWatching\":true}",
                         {
-                            {"changeAddress", RPCArg::Type::STR, /* default */ "pool address", "The scootercoin address to receive the change"},
+                            {"changeAddress", RPCArg::Type::STR, /* default */ "pool address", "The scootercoin address to receive the change. An address whose key was already revealed is refused unless allow_reused_change is true."},
+                            {"allow_reused_change", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow changeAddress to reuse an address whose key was already revealed."},
+                            {"allow_pubkey_outputs", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow raw recipient outputs of type P2PK or bare multisig, which reveal public keys in the output script."},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
                             {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only.\n"
@@ -4604,7 +4613,9 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
                     {"locktime", RPCArg::Type::NUM, /* default */ "0", "Raw locktime. Non-0 value also locktime-activates inputs"},
                     {"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "",
                         {
-                            {"changeAddress", RPCArg::Type::STR_HEX, /* default */ "pool address", "The scootercoin address to receive the change"},
+                            {"changeAddress", RPCArg::Type::STR_HEX, /* default */ "pool address", "The scootercoin address to receive the change. An address whose key was already revealed is refused unless allow_reused_change is true."},
+                            {"allow_reused_change", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow changeAddress to reuse an address whose key was already revealed."},
+                            {"allow_pubkey_outputs", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow raw recipient outputs of type P2PK or bare multisig, which reveal public keys in the output script."},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
                             {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only"},

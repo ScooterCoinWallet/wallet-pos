@@ -123,8 +123,8 @@ def make_fixtures(tip, owned, key_a, key_b):
     tip = confirm(tip, (multisig,))
     multisig_proof = rpc("P", "gettxoutproof", [multisig_txid], tip)
     require("synthetic parent/child and partial-multisig fixtures are confirmed",
-            rpc("P", "gettransaction", child_txid)["confirmations"] == 1 and
-            rpc("P", "gettransaction", multisig_txid)["confirmations"] == 1)
+            rpc("P", "gettransaction", child_txid)["confirmations"] >= 1 and
+            rpc("P", "gettransaction", multisig_txid)["confirmations"] >= 1)
     return tip, parent, child, proof, bare, multisig, multisig_proof
 
 

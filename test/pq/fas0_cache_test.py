@@ -193,13 +193,13 @@ def prove_partial_multisig_and_warning(secret_b, bare, multisig, proof):
             sum(f"{txid}:0" in line and WARNING in line for line in lines) == 1, repr(lines))
 
 
-def prove_unfunded_message_destination(key_b):
-    identity = rpc("P", "getnewaddress", "unfunded-signed-identity", "legacy")
-    signature = rpc("P", "signmessage", identity, "unfunded identity signature")
+def prove_unfunded_message_destination(wallet_name, key_b):
+    identity = named_rpc(wallet_name, "getnewaddress", "unfunded-signed-identity", "legacy")
+    signature = named_rpc(wallet_name, "signmessage", identity, "unfunded identity signature")
     require("fresh unfunded identity key signs and verifies without a wallet output",
             rpc("P", "verifymessage", identity, signature, "unfunded identity signature"))
     expect_error("sweepkeyoutputs", key_b, identity, {"broadcast": False},
-                 text="already revealed or used")
+                 text="already revealed or used", wallet_name=wallet_name)
 
 
 def main():
@@ -213,6 +213,7 @@ def main():
     pq.add_peer("P", "U")
     pq.peers("start", ("U", "P"))
 
+    default_wallet_name = rpc("P", "getwalletinfo")["walletname"]
     tip, owned = make_initial_chain()
     key_a = rpc("P", "getnewaddress", "cache-key-a", "legacy")
     key_b = rpc("P", "getnewaddress", "cache-key-b", "legacy")
@@ -223,7 +224,7 @@ def main():
     prove_import_invalidation(key_b, secret_a, secret_b, parent, child, proof)
     prove_out_of_order_insert(key_b, secret_a, secret_b, parent, child, proof)
     prove_partial_multisig_and_warning(secret_b, bare, multisig, multisig_proof)
-    prove_unfunded_message_destination(key_b)
+    prove_unfunded_message_destination(default_wallet_name, key_b)
 
     pq.peers("end", ("U", "P"))
     interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)

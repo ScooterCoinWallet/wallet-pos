@@ -1361,6 +1361,7 @@ static UniValue addmultisigaddress(const JSONRPCRequest& request)
     // Construct using pay-to-script-hash:
     CScript inner;
     CTxDestination dest = AddAndGetMultisigDestination(required, pubkeys, output_type, spk_man, inner);
+    pwallet->InvalidateExposureHistory();
     pwallet->SetAddressBook(dest, label, "send");
 
     // Make the descriptor
@@ -4521,6 +4522,7 @@ UniValue sethdseed(const JSONRPCRequest& request)
     }
 
     spk_man.SetHDSeed(master_pub_key);
+    pwallet->InvalidateExposureHistory();
     if (flush_key_pool) spk_man.NewKeyPool();
 
     return NullUniValue;

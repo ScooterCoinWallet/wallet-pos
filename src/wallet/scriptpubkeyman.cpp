@@ -674,10 +674,7 @@ bool LegacyScriptPubKeyMan::LoadCScript(const CScript& redeemScript)
         return true;
     }
 
-    const bool had_script = HaveCScript(CScriptID(redeemScript));
-    const bool added = FillableSigningProvider::AddCScript(redeemScript);
-    if (added && !had_script) m_storage.InvalidateExposureHistory();
-    return added;
+    return FillableSigningProvider::AddCScript(redeemScript);
 }
 
 void LegacyScriptPubKeyMan::LoadKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta)
@@ -1383,10 +1380,8 @@ bool LegacyScriptPubKeyMan::AddCScript(const CScript& redeemScript)
 
 bool LegacyScriptPubKeyMan::AddCScriptWithDB(WalletBatch& batch, const CScript& redeemScript)
 {
-    const bool had_script = HaveCScript(CScriptID(redeemScript));
     if (!FillableSigningProvider::AddCScript(redeemScript))
         return false;
-    if (!had_script) m_storage.InvalidateExposureHistory();
     if (batch.WriteCScript(Hash160(redeemScript), redeemScript)) {
         m_storage.UnsetBlankWalletFlag(batch);
         return true;

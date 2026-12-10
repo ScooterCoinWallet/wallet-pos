@@ -281,6 +281,10 @@ def prove_incremental_history(tip, initial_coin):
     # reconstruction both observable in the log and measurable in RPC timings.
     require("performance fixture starts with a confirmed spendable output",
             rpc("P", "gettxout", *initial_coin[:2], False) is not None)
+    # Avoid measuring intentional invalidation when a tiny harness keypool is
+    # topped up. New keys still invalidate history; this refill happens before
+    # the zero-rebuild insertion window and leaves enough keys for the fixture.
+    rpc("P", "keypoolrefill", 300)
     rpc("P", "listexposure")  # warm the cache before measuring insertions
     debug = base.RUN / "P" / "regtest" / "debug.log"
     offset = debug.stat().st_size

@@ -8,7 +8,6 @@ import ctypes
 import hashlib
 import http.client
 import json
-import math
 import os
 import secrets
 import socket
@@ -125,8 +124,8 @@ class Measurement:
         else:
             raise RuntimeError("measurement daemon did not become ready")
         info = self.rpc("getblockchaininfo")
-        self.check(f"{profile} selected in RPC", info["softforks"]["pqmldsa"]["pq_profiles"] == [profile],
-                   repr(info["softforks"]["pqmldsa"]["pq_profiles"]))
+        reported_profiles = [entry["name"] for entry in info["softforks"]["pqmldsa"]["pq_profiles"]]
+        self.check(f"{profile} selected in RPC", reported_profiles == [profile], repr(reported_profiles))
         self.check(f"{profile} starts with no peers", self.rpc("getpeerinfo") == [])
 
     def stop(self):
@@ -176,15 +175,21 @@ class Measurement:
         return proof <= target
 
     def make_pos_block(self, previous_hash, height, txs=(), signal=False):
-        stake = self.stakes.pop(0)
         previous = self.rpc("getblockheader", previous_hash)
-        ntime = (max(self.now, previous["time"], previous["mediantime"]) // 16 + 1) * 16
-        for _ in range(96):
-            if self.kernel_ok(self.rpc("getblock", previous_hash), ntime, stake):
-                break
-            ntime += 16
+        previous_block = self.rpc("getblock", previous_hash)
+        initial_time = (max(self.now, previous["time"], previous["mediantime"]) // 16 + 1) * 16
+        for _ in range(8):
+            stake = self.stakes.pop(0)
+            ntime = initial_time
+            for _ in range(96):
+                if self.kernel_ok(previous_block, ntime, stake):
+                    break
+                ntime += 16
+            else:
+                continue
+            break
         else:
-            raise RuntimeError("no synthetic PoS kernel found")
+            raise RuntimeError("no synthetic PoS kernel found in eight stake candidates")
         self.set_time(ntime)
         coinbase = CTransaction()
         coinbase.nVersion = 2
@@ -270,8 +275,9 @@ class Measurement:
         block_hash, raw = self.make_pos_block(previous_hash, height, txs, signal)
         self.deliver(raw)
         self.check(f"block {height} active", self.rpc("getbestblockhash") == block_hash, block_hash)
+        block_txids = {tx["txid"] for tx in self.rpc("getblock", block_hash, 2)["tx"]}
         for tx in txs:
-            self.check(f"block {height} contains {tx.hash}", self.rpc("getrawmempool") == [] or tx.hash not in self.rpc("getrawmempool"))
+            self.check(f"block {height} contains {tx.hash}", tx.hash in block_txids)
         return block_hash
 
     def pow_prefix(self):
@@ -287,15 +293,16 @@ class Measurement:
                     self.stake_heights[coin[:2]] = (height, block_hash)
                     coins.append(coin)
         self.check("synthetic PoW coins available", len(coins) >= 30)
+        self.stakes = coins[1:]
         self.now = max(self.now, self.rpc("getblockheader", hashes[-1])["time"])
         self.set_time(self.now)
         return hashes[-1], coins
 
     def activate(self, tip):
         for height in range(111, 120):
-            tip = self.mine(tip, height, signal=height in (111, 112, 113))
+            tip = self.mine(tip, height, signal=height in (112, 113, 114))
         deployment = self.rpc("getblockchaininfo")["softforks"]["pqmldsa"]
-        self.check("PQ deployment ACTIVE at height 119", deployment["bip9"]["status"] == "active")
+        self.check("PQ deployment ACTIVE at height 119", deployment["bip9"]["status"] == "active", repr(deployment))
         return tip
 
     @staticmethod
@@ -311,30 +318,29 @@ class Measurement:
         size, offset = cls.compact_size(data, offset)
         return offset + size
 
-    @classmethod
-    def independent_weight(cls, raw):
+    def independent_weight(self, raw):
         """Parse raw bytes and reconstruct the no-witness serialization directly."""
         check_offset = 4
-        input_count, offset = cls.compact_size(raw, check_offset)
+        input_count, offset = self.compact_size(raw, check_offset)
         marker_offset = None
         if input_count == 0:
             marker_offset = check_offset
-            cls.check("witness marker and flag", raw[offset] == 1)
-            input_count, offset = cls.compact_size(raw, offset + 1)
+            self.check("witness marker and flag", raw[offset] == 1)
+            input_count, offset = self.compact_size(raw, offset + 1)
         vin_start = marker_offset + 2 if marker_offset is not None else check_offset
         for _ in range(input_count):
-            offset = cls.skip_script(raw, offset + 36)
+            offset = self.skip_script(raw, offset + 36)
             offset += 4
-        output_count, offset = cls.compact_size(raw, offset)
+        output_count, offset = self.compact_size(raw, offset)
         for _ in range(output_count):
-            offset = cls.skip_script(raw, offset + 8)
+            offset = self.skip_script(raw, offset + 8)
         witness_start = offset
         if marker_offset is not None:
             for _ in range(input_count):
-                items, offset = cls.compact_size(raw, offset)
+                items, offset = self.compact_size(raw, offset)
                 for _ in range(items):
-                    _, offset = cls.skip_script(raw, offset)
-        cls.check("raw parser consumed exactly one transaction", offset + 4 == len(raw))
+                    offset = self.skip_script(raw, offset)
+        self.check("raw parser consumed exactly one transaction", offset + 4 == len(raw))
         stripped = raw[:4] + raw[vin_start:witness_start] + raw[offset:]
         return len(raw), len(stripped), 3 * len(stripped) + len(raw)
 
@@ -350,7 +356,8 @@ class Measurement:
                "size": size, "base_size": base, "weight": weight, "vsize": (weight + 3) // 4}
         if old_formula:
             parameters = PROFILES[profile]
-            row["old_formula_weight"] = parameters["old_base"] + (inputs - 1) * parameters["old_extra"]
+            row["old_formula_weight"] = (parameters["old_base"] + (inputs - 1) * parameters["old_extra"]
+                                          - (52 if output_kind == "p2wpkh" else 0))
             row["expected_new_weight"] = row["old_formula_weight"] + 2 * inputs
             self.check(f"{profile} {name} has +2 WU profile-item cost per input",
                        weight == row["expected_new_weight"],
@@ -455,8 +462,17 @@ class Measurement:
 
         classical_coin = (funding.hash, classical_index, value)
         classical = self.transaction([classical_coin], [(value - 200000, self.p2pk)])
-        sighash = SegwitV0SignatureHash(p2pkh, classical, 0, SIGHASH_ALL, value)
-        set_witness(classical, 0, [self.key.sign_ecdsa(sighash) + bytes([SIGHASH_ALL]), self.pubkey])
+        # DER length can vary by one byte. Grind the synthetic output value so
+        # the classical reference does not make repeat-run JSON comparisons noisy.
+        for _ in range(256):
+            sighash = SegwitV0SignatureHash(p2pkh, classical, 0, SIGHASH_ALL, value)
+            signature = self.key.sign_ecdsa(sighash)
+            if len(signature) == 71:
+                break
+            classical.vout[0].nValue -= 1
+        else:
+            raise RuntimeError("could not stabilize synthetic ECDSA signature length")
+        set_witness(classical, 0, [signature + bytes([SIGHASH_ALL]), self.pubkey])
         accepted = self.rpc("testmempoolaccept", [ToHex(classical)])[0]
         self.check(f"{profile} classical P2WPKH accepted", accepted["allowed"], repr(accepted))
         self.rpc("sendrawtransaction", ToHex(classical))
@@ -482,10 +498,10 @@ class Measurement:
             one = rows[1]
             variant = next(row for row in self.measurements if row["profile"] == profile and row["name"] == "native-p2wpkh-k1")
             wrapped = next(row for row in self.measurements if row["profile"] == profile and row["name"] == "wrapped-p2pk-k1")
-            self.check(f"{profile} P2WPKH output delta", one["weight"] - variant["weight"] == 36)
-            self.check(f"{profile} wrapped input delta", wrapped["weight"] - one["weight"] == 144)
-            self.log(f"FORMULA {profile} native P2WPKH output: W(k) = {base - 36} + (k - 1) * {extra}")
-            self.log(f"FORMULA {profile} wrapped P2PK output: W(k) = {base + 144} + (k - 1) * {extra}")
+            self.check(f"{profile} P2WPKH output delta", one["weight"] - variant["weight"] == 52)
+            self.check(f"{profile} wrapped input delta", wrapped["weight"] - one["weight"] == 140)
+            self.log(f"FORMULA {profile} native P2WPKH output: W(k) = {base - 52} + (k - 1) * {extra}")
+            self.log(f"FORMULA {profile} wrapped P2PK output: W(k) = {base + 140} + (k - 1) * {extra}")
 
     def finish(self):
         self.formulas()
@@ -496,7 +512,7 @@ class Measurement:
 
 def interfaces():
     output = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
-    return [line.split(": ", 1)[1].split("@", 1)[0] for line in output.splitlines()]
+    return [line.split(": ")[1].split("@", 1)[0] for line in output.splitlines()]
 
 
 def main():

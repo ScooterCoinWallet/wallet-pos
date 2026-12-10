@@ -124,7 +124,34 @@ PQ_MLDSA and the enabled profile flag. Each case uses a valid, confirmed,
 single-input native spend. The classical reference is a valid P2WPKH ECDSA
 input. Benchmark results are recorded below after the pinned, repeated runs.
 
-<!-- BENCH_RESULTS -->
+Machine and build for the final results:
+
+- AMD Ryzen Threadripper 1920X, x86_64, 8 logical CPUs exposed to WSL;
+- kernel `6.18.58.1-microsoft-standard-WSL2`;
+- `g++ -std=c++17 -O1 -g0 -DHAVE_CONFIG_H`, statically linked against the same
+  liboqs and consensus/util libraries as the rebuilt P node;
+- `taskset -c 0`, 2001 iterations per run, three runs per case;
+- `/proc/loadavg` was `1.89 3.66 4.18` immediately before and after every
+  accepted run. The runner first waited through the higher load left by other
+  jobs, and would discard and retry any run whose following 1-minute load was
+  above 2.
+
+All values below are nanoseconds; p95/p99 use the nearest-rank percentile.
+
+| Case | Run | Median | p95 | p99 | Min | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 native k=1 | 1 | 108,283 | 168,648 | 197,458 | 102,208 | 341,019 |
+| ML-DSA-44 native k=1 | 2 | 108,186 | 171,980 | 199,026 | 102,306 | 307,800 |
+| ML-DSA-44 native k=1 | 3 | 104,952 | 172,470 | 200,496 | 102,306 | 409,027 |
+| ML-DSA-65 native k=1 | 1 | 168,158 | 229,502 | 283,987 | 159,044 | 585,124 |
+| ML-DSA-65 native k=1 | 2 | 160,809 | 241,653 | 278,500 | 158,946 | 398,934 |
+| ML-DSA-65 native k=1 | 3 | 167,570 | 235,676 | 274,874 | 159,142 | 379,433 |
+| P2WPKH ECDSA reference | 1 | 90,253 | 133,272 | 182,367 | 87,214 | 507,021 |
+| P2WPKH ECDSA reference | 2 | 91,330 | 135,623 | 176,193 | 87,312 | 261,253 |
+| P2WPKH ECDSA reference | 3 | 90,155 | 130,920 | 165,218 | 87,214 | 282,517 |
+
+The median ranges are 0.105–0.108 ms for ML-DSA-44, 0.161–0.168 ms for
+ML-DSA-65 and 0.090–0.091 ms for the classical reference on this machine.
 
 Only one CPU architecture is available for this campaign. The planning study's
 requirement for confirmation on two architectures therefore remains open.

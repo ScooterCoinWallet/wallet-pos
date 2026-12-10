@@ -19,9 +19,10 @@ be added without changing the inventory format.
 - `p2pk`: the output script itself contains the public key. This includes owned PoW
   coinbase and PoS coinstake outputs.
 - `bare_multisig`: a bare multisig output publishes all participant keys. The stock
-  wallet deliberately excludes top-level bare multisig from `IsMine`; this inventory
-  includes it only when this wallet controls every participant key, without changing
-  normal `IsMine` or coin-selection behavior.
+  wallet deliberately excludes top-level bare multisig from spendable `IsMine`;
+  the inventory includes wholly controlled and watch-only instances without
+  changing normal coin-selection behavior. Every participant key is reveal
+  evidence, including partially owned and watch-only participants.
 - `revealed_key`: this wallet has a transaction spending another owned output with
   the same scriptPubKey or an associated classical key, owns a P2PK or
   bare-multisig output publishing that key, or has signed a message with it.
@@ -46,9 +47,11 @@ be added without changing the inventory format.
 
 Only this wallet's recorded outputs, spends and message-signing markers are
 considered. A key disclosed exclusively by an external wallet or an exported
-xpub/descriptor is outside this module's evidence. Unspent owned P2PK and wholly
-owned bare-multisig outputs seed reveal history immediately, so a sibling
-hash-committed output on the same key is never incorrectly called `hidden`.
+xpub/descriptor is outside this module's evidence. Unspent owned P2PK and every
+wallet-relevant bare-multisig output seed reveal history immediately, so a sibling
+hash-committed output on the same key is never incorrectly called `hidden`. The
+sweep destination check also consults the persisted message marker directly, so
+a message-signed identity key is refused even when it has never had an output.
 
 ## `listexposure`
 
@@ -140,10 +143,17 @@ Reveal history is monotonic: a published key cannot become hidden again. The wal
 therefore builds it lazily and updates it incrementally for each newly inserted
 wallet transaction. `listtransactions`, `listsinceblock`, `listunspent` and
 `listexposure` share the cached history instead of rebuilding it per listed entry.
-Message-marker changes invalidate the cache explicitly. Transactions without an
-owned classifiable output skip warning classification entirely. Full rebuilds are
-logged as `Exposure history rebuilt`; the integration suite requires no such line
-while inserting 220 transactions, listing 500 entries or rescanning.
+Message-marker changes and every successful import path invalidate the cache;
+new keys, watch-only scripts, multisig scripts and HD-seed changes are covered.
+Adding a parent also reprocesses already-cached children through `mapTxSpends`,
+so out-of-order insertion cannot lose a spend reveal. Transactions without an
+owned output skip warning classification entirely, but there is no script-type
+prefilter: watch-only bare multisig and revealed nonstandard scripts can warn.
+Full rebuilds are logged as `Exposure history rebuilt`. The integration suite
+requires no such line while inserting 220 transactions, listing 500 entries or
+rescanning, and then requires exactly one rebuild after a deliberate message-
+marker invalidation. The cache suite covers imports, child-before-parent
+insertion, unfunded message-signed destinations and partial/watch-only multisig.
 
 ## Isolated regtest
 

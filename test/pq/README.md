@@ -102,7 +102,7 @@ each regtest datadir, so keep the fresh, separate workdirs shown above when
 changing profiles. Reusing an existing datadir with another profile requires
 `-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
 `--suite all` runs consensus, wallet
-and all four phase-0 suites sequentially for the selected profile. Use
+and all five phase-0 suites sequentially for the selected profile. Use
 `--suite consensus`, `--suite wallet` or `--suite fas0` for one group.
 `--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
@@ -122,13 +122,14 @@ pgrep: 0 daemons after wallet
 SUMMARY 47/47 checks passed; exit=0
 SUMMARY 124/124 checks passed; exit=0
 SUMMARY 52/52 checks passed; exit=0
-SUMMARY 523/523 checks passed; exit=0
+SUMMARY 35/35 checks passed; exit=0
+SUMMARY 524/524 checks passed; exit=0
 pgrep: 0 daemons at run.sh exit
 run.sh suite=all profile=mldsa65 exit=0
 ```
 
-The four phase-0 summaries are, in order, `fas0_policy_test.py`,
-`fas0_exposure_test.py`, `fas0_signing_test.py` and
+The five phase-0 summaries are, in order, `fas0_policy_test.py`,
+`fas0_exposure_test.py`, `fas0_signing_test.py`, `fas0_cache_test.py` and
 `fas0_integration_test.py`. The integration count includes 220 raw-transaction
 signing checks used by its large-wallet history-cache fixture. All phase-0 files
 also accept direct `run-01 --profile mldsa65|mldsa44` arguments.
@@ -198,11 +199,14 @@ The `fas0` group contains:
    warnings.
 3. `fas0_signing_test.py` (52 checks): funded/unfunded message signing, opt-in,
    persistent markers, export warnings and staking-only authorization.
-4. `fas0_integration_test.py` (523 checks): two stakes on one reused key,
+4. `fas0_cache_test.py` (35 checks): import-driven cache invalidation,
+   child-before-parent insertion, unfunded message-signed sweep destinations,
+   partial/watch-only bare-multisig reveals and receive warnings.
+5. `fas0_integration_test.py` (524 checks): two stakes on one reused key,
    cross-form funded-key signing, `message_signed` inventory and receive
    warnings, sibling reveals from unspent public-key scripts, used-output sweep
    with keypool-invariant dry runs, and 220 incremental inserts followed by
-   `listtransactions 500` and a rescan.
+   `listtransactions 500`, a rescan and exactly one deliberate lazy rebuild.
 
 See `doc/pq-phase0-wallet.md` for the plan-to-rule-to-test map. These suites are
 wallet-only and do not change the consensus matrix.

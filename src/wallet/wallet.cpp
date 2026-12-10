@@ -31,6 +31,7 @@
 #include <util/rbf.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/exposure.h>
 #include <wallet/fees.h>
 #include <pos.h>
 #include <miner.h>
@@ -889,6 +890,12 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, bool fFlushOnClose)
 
     // Break debit/credit balance caches:
     wtx.MarkDirty();
+
+    if (fInsertedNew) {
+        for (const unsigned int i : GetExposureWarningOutputs(*this, wtx)) {
+            WalletLogPrintf("Exposure warning: %s at %s:%u\n", ExposureWarningMessage(), hash.ToString(), i);
+        }
+    }
 
     // Notify UI of new or updated transaction
     NotifyTransactionChanged(this, hash, fInsertedNew ? CT_NEW : CT_UPDATED);

@@ -1,0 +1,151 @@
+# Phase 0: wallet-local public-key exposure
+
+This document describes wallet-only inventory and migration helpers. They do not
+change consensus, block validation, staking rules or relay policy. The implementation
+uses only the loaded wallet's transaction history and its own unspent outputs. It
+never scans another wallet and never queries an external system.
+
+A published classical public key can never become hidden again. Moving funds to a
+fresh output removes the exposed UTXOs; it does not erase the key from prior
+transactions, blocks or message signatures.
+
+## Exposure classes
+
+`src/wallet/exposure.cpp` contains the single classifier used by `listexposure`,
+`sweepkeyoutputs` and the receive-warning paths. Classes are not mutually exclusive.
+The class enumerators and their names are centralized so a later local-only class can
+be added without changing the inventory format.
+
+- `p2pk`: the output script itself contains the public key. This includes owned PoW
+  coinbase and PoS coinstake outputs.
+- `bare_multisig`: a bare multisig output publishes all participant keys.
+- `revealed_key`: this wallet has a transaction spending another owned output with
+  the same scriptPubKey or an associated classical key. The `revealed_by` field gives
+  the known spending txid. Matching by key also connects P2PKH, P2WPKH and
+  P2SH-P2WPKH forms. P2SH/P2WSH outputs are marked revealed when their output script
+  has been spent or when a known associated key has been revealed.
+- `stake_key`: an associated key controlled an owned input of a coinstake in this
+  wallet's history. This is how the wallet can determine that the key signed a PoS
+  block without scanning unrelated chain data. The coinstake txid is also the reveal
+  evidence.
+- `hidden`: a P2PKH, P2WPKH, P2SH or P2WSH commitment for which this wallet has no
+  matching spend history. This is wallet-local knowledge, not a claim that nobody
+  else has disclosed the key or script.
+- `pq`: a native v1/32 witness program, or a known P2SH redeem script of that form.
+  These outputs are reported separately rather than called classically exposed or
+  hidden.
+
+Only this wallet's recorded spends are considered. A key disclosed exclusively by an
+external wallet, an exported xpub/descriptor or a message signature is outside this
+module's evidence. Message-signing history can be added later as another class in the
+central enumerator and history builder.
+
+## `listexposure`
+
+```text
+listexposure ( include_outputs minconf )
+```
+
+`include_outputs` defaults to `true`; `minconf` defaults to `1`. The result contains a
+unique `output_count` and `total_amount`, plus an object for every class. Each class
+has `count`, `amount` and, when requested, `outputs`. An output belonging to several
+classes appears in each corresponding class and contributes to each class total.
+Output details include txid, vout, address when representable, amount, confirmations,
+classes, reveal evidence, spendability, solvability, immaturity and lock state.
+Immature and manually locked coins remain visible in the inventory.
+
+The RPC is read-only: it creates no addresses, changes no destination metadata and
+writes no wallet records.
+
+## `sweepkeyoutputs`
+
+```text
+sweepkeyoutputs "address" "destination" ( options )
+```
+
+The source address identifies one classical key. The RPC builds one transaction
+spending **all** of this wallet's mature, trusted and unlocked UTXOs for that key in
+these forms:
+
+- P2PK;
+- P2PKH;
+- P2WPKH;
+- known P2SH-P2WPKH.
+
+It explicitly includes UTXOs marked `used` by `avoid_reuse`, rather than relying on
+normal coin selection to include them. Bare multisig, other script forms and PQ
+outputs are not treated as single-key UTXOs. The destination amount is the total
+input amount minus the fee, so there is no change output back to the exposed key.
+
+The RPC refuses:
+
+- an unknown or watch-only source key;
+- a destination already revealed/used by this wallet, including another script form
+  of an exposed key;
+- a P2PK or bare-multisig destination script;
+- every matching immature output, with an additional explicit message for an
+  immature coinstake (`stake-locked`);
+- every matching manually locked output, naming its txid:vout;
+- unsafe unconfirmed outputs and outputs the wallet cannot sign;
+- a PQ source, which requires its dedicated PQ spending path;
+- a locked wallet and a `staking only` unlock. A normal unlock is required even for
+  a dry run because the result is a fully signed transaction.
+
+The options object accepts:
+
+- `broadcast` (default `true`);
+- `conf_target`;
+- `estimate_mode` (`UNSET`, `ECONOMICAL` or `CONSERVATIVE`);
+- `feeRate` in the chain currency per kB, mutually exclusive with the preceding fee
+  estimation options.
+
+With `"broadcast": false`, the result contains signed `hex`; nothing is added to the
+wallet or mempool. Otherwise the transaction is committed and broadcast. Both forms
+return the txid, fee, input amount and complete input list.
+
+## Receive warnings
+
+Receiving is never blocked. When a newly added wallet transaction pays one of this
+wallet's outputs classified as `p2pk` or `revealed_key`, the wallet writes one
+`debug.log` line containing only the warning and its txid:vout. Received entries in
+`gettransaction` and `listtransactions`, and affected `listunspent` entries, contain:
+
+```json
+"exposure_warning": "received to an address whose public key is already revealed"
+```
+
+A fresh hidden destination omits the field. `listsinceblock` uses the common
+transaction serializer and therefore carries the same per-entry field. No global
+`getwalletinfo` warning is set: there is no existing persistent per-wallet warning
+state in this code base, and deriving a global value on every call would duplicate
+the per-output report without adding evidence.
+
+## Isolated regtest
+
+The checks use synthetic keys and values only. Build P and U and the harness as in
+`doc/pq-regtest-build.md` and `test/pq/README.md`. Set `PQ_WORK` to the private build
+workspace, then run this suite directly (the conductor will wire it into `run.sh`
+during phase-0 integration):
+
+```bash
+timeout 900 unshare -Urn bash -c '
+    ip link set lo up
+    export PQ_U_DAEMON="$PQ_WORK/bin/U/scootercoind"
+    export PQ_U_CLI="$PQ_WORK/bin/U/scootercoin-cli"
+    export PQ_P_DAEMON="$PQ_WORK/bin/P/scootercoind"
+    export PQ_P_CLI="$PQ_WORK/bin/P/scootercoin-cli"
+    export PQ_WORKDIR="$PQ_WORK/exposure-run"
+    python3 -B -u "$PQ_WORK/p-source/test/pq/fas0_exposure_test.py" run-01
+'
+```
+
+`PQ_WORKDIR` must not already exist. Expected output ends with
+`SUMMARY n/n checks passed; exit=0`. The suite checks loopback-only interfaces and
+peers at both ends, stops nodes over RPC and requires `pgrep` to report zero leftover
+`scootercoind` processes.
+
+Fixtures include P2PK coinbase and raw outputs, bare multisig, address reuse, all four
+single-key sweep forms, a hidden address, a PQ output after the existing regtest
+activation, and a real wallet-produced coinstake. Raw transactions are signed through
+`signrawtransactionwithwallet`, so the bare-multisig fixture does not depend on normal
+wallet send policy.

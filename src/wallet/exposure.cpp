@@ -1,0 +1,229 @@
+// Copyright (c) 2026 The ScooterCoin developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <wallet/exposure.h>
+
+#include <script/sign.h>
+#include <wallet/scriptpubkeyman.h>
+#include <wallet/wallet.h>
+
+namespace {
+
+template <typename T>
+void RememberReveal(std::map<T, uint256>& reveals, const T& value, const uint256& txid)
+{
+    if (reveals.emplace(value, txid).second) return;
+}
+
+template <typename T>
+bool FindReveal(const std::map<T, uint256>& reveals, const T& value, uint256& txid)
+{
+    const auto it = reveals.find(value);
+    if (it == reveals.end()) return false;
+    txid = it->second;
+    return true;
+}
+
+bool IsPqOutput(const CWallet& wallet, const CScript& script)
+{
+    if (IsPqWitnessScript(script)) return true;
+    std::vector<std::vector<unsigned char>> solutions;
+    if (Solver(script, solutions) != TX_SCRIPTHASH || solutions.size() != 1) return false;
+    const auto provider = wallet.GetSolvingProvider(script);
+    CScript redeem_script;
+    return provider && provider->GetCScript(CScriptID(uint160(solutions[0])), redeem_script) && IsPqWitnessScript(redeem_script);
+}
+
+} // namespace
+
+const char* ExposureClassName(ExposureClass exposure_class)
+{
+    switch (exposure_class) {
+    case ExposureClass::P2PK: return "p2pk";
+    case ExposureClass::BARE_MULTISIG: return "bare_multisig";
+    case ExposureClass::REVEALED_KEY: return "revealed_key";
+    case ExposureClass::STAKE_KEY: return "stake_key";
+    case ExposureClass::HIDDEN: return "hidden";
+    case ExposureClass::PQ: return "pq";
+    }
+    return "unknown";
+}
+
+const std::vector<ExposureClass>& AllExposureClasses()
+{
+    static const std::vector<ExposureClass> classes{
+        ExposureClass::P2PK,
+        ExposureClass::BARE_MULTISIG,
+        ExposureClass::REVEALED_KEY,
+        ExposureClass::STAKE_KEY,
+        ExposureClass::HIDDEN,
+        ExposureClass::PQ,
+    };
+    return classes;
+}
+
+const char* ExposureWarningMessage()
+{
+    return "received to an address whose public key is already revealed";
+}
+
+std::set<CKeyID> WalletOutputKeys(const CWallet& wallet, const CScript& script)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    std::set<CKeyID> keys;
+    const auto provider = wallet.GetSolvingProvider(script);
+    if (provider) {
+        const auto affected = GetAffectedKeys(script, *provider);
+        keys.insert(affected.begin(), affected.end());
+    }
+
+    // Keep direct forms classifiable even for a watch-only or incomplete provider.
+    std::vector<std::vector<unsigned char>> solutions;
+    const txnouttype type = Solver(script, solutions);
+    if (type == TX_PUBKEY && solutions.size() == 1) {
+        keys.insert(CPubKey(solutions[0]).GetID());
+    } else if ((type == TX_PUBKEYHASH || type == TX_WITNESS_V0_KEYHASH) && solutions.size() == 1 && solutions[0].size() == 20) {
+        keys.insert(CKeyID(uint160(solutions[0])));
+    } else if (type == TX_MULTISIG) {
+        for (size_t i = 1; i + 1 < solutions.size(); ++i) {
+            keys.insert(CPubKey(solutions[i]).GetID());
+        }
+    }
+    return keys;
+}
+
+ExposureHistory::ExposureHistory(const CWallet& wallet)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    for (const auto& item : wallet.mapWallet) {
+        const uint256& spending_txid = item.first;
+        const CWalletTx& spending_wtx = item.second;
+        if (spending_wtx.tx->IsCoinBase()) continue;
+        for (const CTxIn& input : spending_wtx.tx->vin) {
+            const auto previous = wallet.mapWallet.find(input.prevout.hash);
+            if (previous == wallet.mapWallet.end() || input.prevout.n >= previous->second.tx->vout.size()) continue;
+            const CScript& spent_script = previous->second.tx->vout[input.prevout.n].scriptPubKey;
+            if (wallet.IsMine(spent_script) == ISMINE_NO) continue;
+
+            RememberReveal(revealed_scripts, spent_script, spending_txid);
+            for (const CKeyID& key : WalletOutputKeys(wallet, spent_script)) {
+                RememberReveal(revealed_keys, key, spending_txid);
+                if (spending_wtx.IsCoinStake()) RememberReveal(stake_keys, key, spending_txid);
+            }
+        }
+    }
+}
+
+std::set<ExposureClass> ClassifyOutputExposure(const CWallet& wallet, const ExposureHistory& history,
+                                               const CScript& script, uint256* revealed_by)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    std::set<ExposureClass> classes;
+    uint256 script_reveal;
+    uint256 key_reveal;
+    if (revealed_by) *revealed_by = uint256();
+
+    if (IsPqOutput(wallet, script)) {
+        classes.insert(ExposureClass::PQ);
+        return classes;
+    }
+
+    std::vector<std::vector<unsigned char>> solutions;
+    const txnouttype type = Solver(script, solutions);
+    if (type == TX_PUBKEY) classes.insert(ExposureClass::P2PK);
+    if (type == TX_MULTISIG) classes.insert(ExposureClass::BARE_MULTISIG);
+
+    const bool hash_committed = type == TX_PUBKEYHASH || type == TX_WITNESS_V0_KEYHASH ||
+                                type == TX_SCRIPTHASH || type == TX_WITNESS_V0_SCRIPTHASH;
+    const bool script_revealed = FindReveal(history.revealed_scripts, script, script_reveal);
+    bool key_revealed = false;
+    bool stake_key = false;
+    for (const CKeyID& key : WalletOutputKeys(wallet, script)) {
+        uint256 candidate;
+        if (FindReveal(history.revealed_keys, key, candidate)) {
+            key_revealed = true;
+            key_reveal = candidate;
+        }
+        if (history.stake_keys.count(key)) stake_key = true;
+    }
+
+    if (script_revealed || key_revealed) classes.insert(ExposureClass::REVEALED_KEY);
+    if (stake_key) classes.insert(ExposureClass::STAKE_KEY);
+    if (hash_committed && !script_revealed && !key_revealed) classes.insert(ExposureClass::HIDDEN);
+
+    if (revealed_by) {
+        if (script_revealed) {
+            *revealed_by = script_reveal;
+        } else if (key_revealed) {
+            *revealed_by = key_reveal;
+        }
+    }
+    return classes;
+}
+
+std::vector<ExposureOutput> ListWalletExposure(const CWallet& wallet, int min_conf)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    const ExposureHistory history(wallet);
+    std::vector<ExposureOutput> outputs;
+    for (const auto& item : wallet.mapWallet) {
+        const CWalletTx& wtx = item.second;
+        const int depth = wtx.GetDepthInMainChain();
+        if (depth < min_conf || depth < 0) continue;
+        if (depth == 0 && !wtx.InMempool()) continue;
+        for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
+            const CTxOut& txout = wtx.tx->vout[i];
+            if (wallet.IsSpent(item.first, i)) continue;
+            const isminetype mine = wallet.IsMine(txout);
+            if (mine == ISMINE_NO) continue;
+
+            ExposureOutput output;
+            output.outpoint = COutPoint(item.first, i);
+            output.txout = txout;
+            output.has_address = ExtractDestination(txout.scriptPubKey, output.address);
+            output.confirmations = depth;
+            output.spendable = (mine & ISMINE_SPENDABLE) != ISMINE_NO && !IsPqOutput(wallet, txout.scriptPubKey);
+            const auto provider = wallet.GetSolvingProvider(txout.scriptPubKey);
+            output.solvable = provider && IsSolvable(*provider, txout.scriptPubKey) && !IsPqOutput(wallet, txout.scriptPubKey);
+            output.immature = wtx.IsImmature();
+            output.stake_locked = wtx.IsImmatureCoinStake();
+            output.locked = wallet.IsLockedCoin(item.first, i);
+            output.classes = ClassifyOutputExposure(wallet, history, txout.scriptPubKey, &output.revealed_by);
+            outputs.push_back(std::move(output));
+        }
+    }
+    return outputs;
+}
+
+bool IsClassicalSingleKeyScript(const CWallet& wallet, const CScript& script)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    std::vector<std::vector<unsigned char>> solutions;
+    const txnouttype type = Solver(script, solutions);
+    if (type == TX_PUBKEY || type == TX_PUBKEYHASH || type == TX_WITNESS_V0_KEYHASH) return true;
+    if (type != TX_SCRIPTHASH) return false;
+    const auto provider = wallet.GetSolvingProvider(script);
+    CScript redeem_script;
+    if (!provider || !provider->GetCScript(CScriptID(uint160(solutions[0])), redeem_script)) return false;
+    std::vector<std::vector<unsigned char>> redeem_solutions;
+    return Solver(redeem_script, redeem_solutions) == TX_WITNESS_V0_KEYHASH;
+}
+
+bool HasExposureWarning(const CWallet& wallet, const ExposureHistory& history, const CScript& script)
+{
+    const auto classes = ClassifyOutputExposure(wallet, history, script);
+    return classes.count(ExposureClass::P2PK) || classes.count(ExposureClass::REVEALED_KEY);
+}
+
+std::vector<unsigned int> GetExposureWarningOutputs(const CWallet& wallet, const CWalletTx& wtx)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    const ExposureHistory history(wallet);
+    std::vector<unsigned int> outputs;
+    for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
+        const CScript& script = wtx.tx->vout[i].scriptPubKey;
+        if (wallet.IsMine(script) != ISMINE_NO && HasExposureWarning(wallet, history, script)) outputs.push_back(i);
+    }
+    return outputs;
+}

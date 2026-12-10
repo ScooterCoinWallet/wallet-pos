@@ -30,6 +30,7 @@
 #include <util/vector.h>
 #include <validation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/exposure.h>
 #include <wallet/feebumper.h>
 #include <wallet/rpcwallet.h>
 #include <wallet/wallet.h>
@@ -136,6 +137,228 @@ LegacyScriptPubKeyMan& EnsureLegacyScriptPubKeyMan(CWallet& wallet, bool also_cr
         throw JSONRPCError(RPC_WALLET_ERROR, "This type of wallet does not support this command");
     }
     return *spk_man;
+}
+
+static UniValue ExposureOutputToJSON(const ExposureOutput& output)
+{
+    UniValue entry(UniValue::VOBJ);
+    entry.pushKV("txid", output.outpoint.hash.GetHex());
+    entry.pushKV("vout", (int)output.outpoint.n);
+    if (output.has_address) entry.pushKV("address", EncodeDestination(output.address));
+    entry.pushKV("amount", ValueFromAmount(output.txout.nValue));
+    entry.pushKV("confirmations", output.confirmations);
+    entry.pushKV("spendable", output.spendable);
+    entry.pushKV("solvable", output.solvable);
+    entry.pushKV("immature", output.immature);
+    entry.pushKV("locked", output.locked);
+    UniValue classes(UniValue::VARR);
+    for (const ExposureClass exposure_class : output.classes) classes.push_back(ExposureClassName(exposure_class));
+    entry.pushKV("classes", classes);
+    if (!output.revealed_by.IsNull()) entry.pushKV("revealed_by", output.revealed_by.GetHex());
+    return entry;
+}
+
+static UniValue listexposure(const JSONRPCRequest& request)
+{
+    std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
+    const CWallet* const pwallet = wallet.get();
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+
+    RPCHelpMan{
+        "listexposure",
+        "\nReport classical public-key exposure for this wallet's own unspent outputs only.\n"
+        "A revealed key can never become hidden again; moving funds does not undo publication.\n",
+        {
+            {"include_outputs", RPCArg::Type::BOOL, /* default */ "true", "Include output details in every class"},
+            {"minconf", RPCArg::Type::NUM, /* default */ "1", "Minimum confirmations"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::ELISION, "", "Per-class counts, amounts and optional output lists"},
+        }},
+        RPCExamples{HelpExampleCli("listexposure", "") + HelpExampleRpc("listexposure", "")},
+    }.Check(request);
+
+    const bool include_outputs = request.params[0].isNull() || request.params[0].get_bool();
+    const int min_conf = request.params[1].isNull() ? 1 : request.params[1].get_int();
+    if (min_conf < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "minconf cannot be negative");
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    auto locked_chain = pwallet->chain().lock();
+    LOCK(pwallet->cs_wallet);
+    const std::vector<ExposureOutput> outputs = ListWalletExposure(*pwallet, min_conf);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("output_count", (int)outputs.size());
+    CAmount total_amount = 0;
+    for (const ExposureOutput& output : outputs) total_amount += output.txout.nValue;
+    result.pushKV("total_amount", ValueFromAmount(total_amount));
+    UniValue class_results(UniValue::VOBJ);
+    for (const ExposureClass exposure_class : AllExposureClasses()) {
+        int count = 0;
+        CAmount amount = 0;
+        UniValue output_list(UniValue::VARR);
+        for (const ExposureOutput& output : outputs) {
+            if (!output.classes.count(exposure_class)) continue;
+            ++count;
+            amount += output.txout.nValue;
+            if (include_outputs) output_list.push_back(ExposureOutputToJSON(output));
+        }
+        UniValue summary(UniValue::VOBJ);
+        summary.pushKV("count", count);
+        summary.pushKV("amount", ValueFromAmount(amount));
+        if (include_outputs) summary.pushKV("outputs", output_list);
+        class_results.pushKV(ExposureClassName(exposure_class), summary);
+    }
+    result.pushKV("classes", class_results);
+    return result;
+}
+
+static UniValue sweepkeyoutputs(const JSONRPCRequest& request)
+{
+    std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
+    CWallet* const pwallet = wallet.get();
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+
+    RPCHelpMan{
+        "sweepkeyoutputs",
+        "\nSpend every mature, unlocked classical single-key UTXO owned by this wallet for the source key.\n"
+        "This includes P2PK, P2PKH, P2WPKH and P2SH-P2WPKH outputs, including outputs marked used by avoid_reuse.\n"
+        "The destination must be a fresh, unrevealed address. Immature, locked, stake-locked and PQ outputs are refused.\n"
+        "Set broadcast=false in options to return a signed transaction without adding it to the wallet or mempool.\n" +
+        HELP_REQUIRING_PASSPHRASE,
+        {
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Any address form of the source key"},
+            {"destination", RPCArg::Type::STR, RPCArg::Optional::NO, "Fresh destination address"},
+            {"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "Sweep options",
+                {
+                    {"broadcast", RPCArg::Type::BOOL, /* default */ "true", "Commit and broadcast the signed transaction"},
+                    {"conf_target", RPCArg::Type::NUM, /* default */ "wallet default", "Confirmation target in blocks"},
+                    {"estimate_mode", RPCArg::Type::STR, /* default */ "UNSET", "UNSET, ECONOMICAL or CONSERVATIVE"},
+                    {"feeRate", RPCArg::Type::AMOUNT, /* default */ "wallet default", "Fee rate in " + CURRENCY_UNIT + "/kB"},
+                }, "options"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::ELISION, "", "The txid, fee, input list, and signed hex when broadcast=false"},
+        }},
+        RPCExamples{HelpExampleCli("sweepkeyoutputs", "\"source\" \"destination\" '{\"broadcast\":false}'")},
+    }.Check(request);
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    auto locked_chain = pwallet->chain().lock();
+    LOCK(pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+
+    const CTxDestination source = DecodeDestination(request.params[0].get_str());
+    const CTxDestination destination = DecodeDestination(request.params[1].get_str());
+    if (!IsValidDestination(source) || !IsValidDestination(destination)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid source or destination address");
+    }
+    const CScript source_script = GetScriptForDestination(source);
+    const CScript destination_script = GetScriptForDestination(destination);
+    const ExposureHistory history(*pwallet);
+    const auto source_classes = ClassifyOutputExposure(*pwallet, history, source_script);
+    if (source_classes.count(ExposureClass::PQ)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ outputs are not classical-key outputs and cannot be swept by this RPC");
+    }
+    const auto destination_classes = ClassifyOutputExposure(*pwallet, history, destination_script);
+    if (destination_classes.count(ExposureClass::P2PK) || destination_classes.count(ExposureClass::BARE_MULTISIG)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Destination must not be P2PK or bare multisig");
+    }
+    if (destination_classes.count(ExposureClass::REVEALED_KEY) || pwallet->GetDestData(destination, "used", nullptr)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Destination is already revealed or used by this wallet");
+    }
+
+    const std::set<CKeyID> source_keys = WalletOutputKeys(*pwallet, source_script);
+    if (source_keys.empty()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Source address has no classical key known to this wallet");
+
+    std::vector<ExposureOutput> selected;
+    CAmount input_amount = 0;
+    for (const ExposureOutput& output : ListWalletExposure(*pwallet, 0)) {
+        if (output.classes.count(ExposureClass::PQ)) continue;
+        bool same_key = false;
+        for (const CKeyID& key : WalletOutputKeys(*pwallet, output.txout.scriptPubKey)) {
+            if (source_keys.count(key)) same_key = true;
+        }
+        if (!same_key || !IsClassicalSingleKeyScript(*pwallet, output.txout.scriptPubKey)) continue;
+        const std::string outpoint = output.outpoint.hash.GetHex() + ":" + ToString(output.outpoint.n);
+        if (output.stake_locked) throw JSONRPCError(RPC_WALLET_ERROR, "Stake-locked output is immature: " + outpoint);
+        if (output.immature) throw JSONRPCError(RPC_WALLET_ERROR, "Immature output cannot be swept: " + outpoint);
+        if (output.locked) throw JSONRPCError(RPC_WALLET_ERROR, "Locked output cannot be swept: " + outpoint);
+        if (!output.spendable) throw JSONRPCError(RPC_WALLET_ERROR, "Output is not spendable with this wallet's keys: " + outpoint);
+        const CWalletTx* wtx = pwallet->GetWalletTx(output.outpoint.hash);
+        if (!wtx || (output.confirmations == 0 && !wtx->IsTrusted(*locked_chain))) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Unsafe unconfirmed output cannot be swept: " + outpoint);
+        }
+        selected.push_back(output);
+        input_amount += output.txout.nValue;
+    }
+    if (selected.empty()) throw JSONRPCError(RPC_WALLET_ERROR, "No classical single-key UTXOs found for the source key");
+
+    CCoinControl coin_control;
+    coin_control.fAllowOtherInputs = false;
+    coin_control.m_avoid_address_reuse = false;
+    coin_control.m_avoid_partial_spends = false;
+    coin_control.m_min_depth = 0;
+    for (const ExposureOutput& output : selected) coin_control.Select(output.outpoint);
+
+    bool broadcast = true;
+    if (!request.params[2].isNull()) {
+        const UniValue& options = request.params[2];
+        RPCTypeCheckArgument(options, UniValue::VOBJ);
+        RPCTypeCheckObj(options, {
+            {"broadcast", UniValueType(UniValue::VBOOL)},
+            {"conf_target", UniValueType(UniValue::VNUM)},
+            {"estimate_mode", UniValueType(UniValue::VSTR)},
+            {"feeRate", UniValueType()},
+        });
+        if (options.exists("broadcast")) broadcast = options["broadcast"].get_bool();
+        if (options.exists("feeRate")) {
+            coin_control.m_feerate = CFeeRate(AmountFromValue(options["feeRate"]));
+            coin_control.fOverrideFeeRate = true;
+        }
+        if (options.exists("conf_target")) {
+            if (options.exists("feeRate")) throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both conf_target and feeRate");
+            coin_control.m_confirm_target = ParseConfirmTarget(options["conf_target"], pwallet->chain().estimateMaxBlocks());
+        }
+        if (options.exists("estimate_mode")) {
+            if (options.exists("feeRate")) throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both estimate_mode and feeRate");
+            if (!FeeModeFromString(options["estimate_mode"].get_str(), coin_control.m_fee_mode)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
+            }
+        }
+    }
+
+    CTransactionRef tx;
+    CAmount fee = 0;
+    int change_position = -1;
+    std::string fail_reason;
+    const std::vector<CRecipient> recipients{{destination_script, input_amount, true}};
+    if (!pwallet->CreateTransaction(*locked_chain, recipients, tx, fee, change_position, fail_reason, coin_control, true)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Sweep transaction creation failed: " + fail_reason);
+    }
+    std::set<COutPoint> expected;
+    std::set<COutPoint> actual;
+    for (const ExposureOutput& output : selected) expected.insert(output.outpoint);
+    for (const CTxIn& input : tx->vin) actual.insert(input.prevout);
+    if (actual != expected) throw JSONRPCError(RPC_WALLET_ERROR, "Sweep transaction did not include every output on the source key");
+
+    if (broadcast) pwallet->CommitTransaction(tx, {}, {});
+    UniValue inputs(UniValue::VARR);
+    for (const ExposureOutput& output : selected) {
+        UniValue input(UniValue::VOBJ);
+        input.pushKV("txid", output.outpoint.hash.GetHex());
+        input.pushKV("vout", (int)output.outpoint.n);
+        input.pushKV("amount", ValueFromAmount(output.txout.nValue));
+        inputs.push_back(input);
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", tx->GetHash().GetHex());
+    result.pushKV("fee", ValueFromAmount(fee));
+    result.pushKV("input_amount", ValueFromAmount(input_amount));
+    result.pushKV("inputs", inputs);
+    result.pushKV("broadcast", broadcast);
+    if (!broadcast) result.pushKV("hex", EncodeHexTx(*tx, pwallet->chain().rpcSerializationFlags()));
+    return result;
 }
 
 static void WalletTxToJSON(interfaces::Chain& chain, interfaces::Chain::Lock& locked_chain, const CWalletTx& wtx, UniValue& entry)
@@ -1408,6 +1631,7 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
  */
 static void ListTransactions(interfaces::Chain::Lock& locked_chain, const CWallet* const pwallet, const CWalletTx& wtx, int nMinDepth, bool fLong, UniValue& ret, const isminefilter& filter_ismine, const std::string* filter_label) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
 {
+    const ExposureHistory exposure_history(*pwallet);
     CAmount nFee;
     std::list<COutputEntry> listReceived;
     std::list<COutputEntry> listSent;
@@ -1476,6 +1700,9 @@ static void ListTransactions(interfaces::Chain::Lock& locked_chain, const CWalle
                 entry.pushKV("label", label);
             }
             entry.pushKV("vout", r.vout);
+            if (HasExposureWarning(*pwallet, exposure_history, wtx.tx->vout[r.vout].scriptPubKey)) {
+                entry.pushKV("exposure_warning", ExposureWarningMessage());
+            }
             if (fLong)
                 WalletTxToJSON(pwallet->chain(), locked_chain, wtx, entry);
             ret.push_back(entry);
@@ -1541,6 +1768,7 @@ UniValue listtransactions(const JSONRPCRequest& request)
                                 "for all other categories"},
                             {RPCResult::Type::STR, "label", "A comment for the address/transaction, if any"},
                             {RPCResult::Type::NUM, "vout", "the vout value"},
+                            {RPCResult::Type::STR, "exposure_warning", "Present on received outputs whose public key is already revealed"},
                             {RPCResult::Type::STR_AMOUNT, "fee", "The amount of the fee in " + CURRENCY_UNIT + ". This is negative and only available for the\n"
                                  "'send' category of transactions."},
                         },
@@ -1657,6 +1885,7 @@ static UniValue listsinceblock(const JSONRPCRequest& request)
                                 {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT + ". This is negative for the 'send' category, and is positive\n"
                                     "for all other categories"},
                                 {RPCResult::Type::NUM, "vout", "the vout value"},
+                            {RPCResult::Type::STR, "exposure_warning", "Present on received outputs whose public key is already revealed"},
                                 {RPCResult::Type::STR_AMOUNT, "fee", "The amount of the fee in " + CURRENCY_UNIT + ". This is negative and only available for the\n"
                                      "'send' category of transactions."},
                             },
@@ -1803,6 +2032,7 @@ static UniValue gettransaction(const JSONRPCRequest& request)
                                 {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT},
                                 {RPCResult::Type::STR, "label", "A comment for the address/transaction, if any"},
                                 {RPCResult::Type::NUM, "vout", "the vout value"},
+                            {RPCResult::Type::STR, "exposure_warning", "Present on received outputs whose public key is already revealed"},
                                 {RPCResult::Type::STR_AMOUNT, "fee", "The amount of the fee in " + CURRENCY_UNIT + ". This is negative and only available for the \n"
                                     "'send' category of transactions."},
                                 {RPCResult::Type::BOOL, "abandoned", "'true' if the transaction has been abandoned (inputs are respendable). Only available for the \n"
@@ -3042,6 +3272,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
                         {
                             {RPCResult::Type::STR_HEX, "txid", "the transaction id"},
                             {RPCResult::Type::NUM, "vout", "the vout value"},
+                            {RPCResult::Type::STR, "exposure_warning", "Present on received outputs whose public key is already revealed"},
                             {RPCResult::Type::STR, "address", "the scootercoin address"},
                             {RPCResult::Type::STR, "label", "The associated label, or \"\" for the default label"},
                             {RPCResult::Type::STR, "scriptPubKey", "the script key"},
@@ -3142,6 +3373,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
     LOCK(pwallet->cs_wallet);
 
     const bool avoid_reuse = pwallet->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
+    const ExposureHistory exposure_history(*pwallet);
 
     for (const COutput& out : vecOutputs) {
         CTxDestination address;
@@ -3211,6 +3443,9 @@ static UniValue listunspent(const JSONRPCRequest& request)
             }
         }
         if (avoid_reuse) entry.pushKV("reused", reused);
+        if (HasExposureWarning(*pwallet, exposure_history, scriptPubKey)) {
+            entry.pushKV("exposure_warning", ExposureWarningMessage());
+        }
         entry.pushKV("safe", out.fSafe);
         results.push_back(entry);
     }
@@ -4496,6 +4731,7 @@ static const CRPCCommand commands[] =
     { "wallet",             "importwallet",                     &importwallet,                  {"filename"} },
     { "wallet",             "keypoolrefill",                    &keypoolrefill,                 {"newsize"} },
     { "wallet",             "listaddressgroupings",             &listaddressgroupings,          {} },
+    { "wallet",             "listexposure",                       &listexposure,                    {"include_outputs","minconf"} },
     { "wallet",             "listlabels",                       &listlabels,                    {"purpose"} },
     { "wallet",             "listlockunspent",                  &listlockunspent,               {} },
     { "wallet",             "listreceivedbyaddress",            &listreceivedbyaddress,         {"minconf","include_empty","include_watchonly","address_filter"} },
@@ -4512,6 +4748,7 @@ static const CRPCCommand commands[] =
     { "wallet",             "sendmany",                         &sendmany,                      {"dummy","amounts","minconf","comment","subtractfeefrom","replaceable","conf_target","estimate_mode"} },
     { "wallet",             "getnewpqaddress",                    &getnewpqaddress,                {} },
     { "wallet",             "spendpqoutput",                      &spendpqoutput,                 {"txid","vout","address","fee"} },
+    { "wallet",             "sweepkeyoutputs",                    &sweepkeyoutputs,               {"address","destination","options"} },
     { "wallet",             "sendtoaddress",                    &sendtoaddress,                 {"address","amount","comment","comment_to","subtractfeefromamount","replaceable","conf_target","estimate_mode","avoid_reuse"} },
     { "wallet",             "sethdseed",                        &sethdseed,                     {"newkeypool","seed"} },
     { "wallet",             "setlabel",                         &setlabel,                      {"address","label"} },

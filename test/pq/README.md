@@ -97,7 +97,11 @@ timeout 900 "$P_SOURCE/test/pq/run.sh" \
 
 The profile defaults to `mldsa65`. `--profile mldsa65|mldsa44` is forwarded to
 every Python suite. The consensus suite starts every P node with the matching
-`-pqprofile`; U never receives that option. `--suite all` runs consensus, wallet
+`-pqprofile`; U never receives that option. The daemon locks this selection to
+each regtest datadir, so keep the fresh, separate workdirs shown above when
+changing profiles. Reusing an existing datadir with another profile requires
+`-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
+`--suite all` runs consensus, wallet
 and all four phase-0 suites sequentially for the selected profile. Use
 `--suite consensus`, `--suite wallet` or `--suite fas0` for one group.
 `--workdir` must not already exist. CLI paths

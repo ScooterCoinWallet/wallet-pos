@@ -128,10 +128,11 @@ which validation derives from the consensus parameters in one place
 profile flags enables no profile: every PQ spend then fails with
 `SCRIPT_ERR_PQ_PROFILE_DISABLED`, so a missing set can never default to all
 profiles. Because the profile flags are part of the script flags, the script
-execution cache also keys on the enabled set. The generic signing helpers in
-`src/script/sign.cpp` verify with `STANDARD_SCRIPT_VERIFY_FLAGS`, which carry
-no profile flags, so they cannot complete a PQ input; PQ inputs are signed by
-the wallet's own PQ path.
+execution cache also keys on the enabled set. The generic raw-transaction/PSBT
+signing and completeness paths in `src/script/sign.cpp` add the chain's enabled
+profile flags to the standard flags and forward PQ signature checks. They accept
+a valid three-item PQ witness only for an enabled profile; the wallet's own PQ
+path creates these witnesses.
 
 On regtest the set is chosen per run with `-pqprofile=mldsa65|mldsa44`
 (default `mldsa65`); exactly one profile is enabled. An unknown value, a
@@ -139,6 +140,18 @@ repeated option or any use on another chain is a startup error. Other chains
 keep the deployment unscheduled with `{ML-DSA-65}` as the set.
 `getblockchaininfo` reports the enabled profiles as
 `softforks.pqmldsa.pq_profiles`. The option is listed under `-help-debug`.
+
+The first start writes the selected set to the network-specific marker
+`regtest/pq_profile`. A later ordinary start with a different profile fails
+with this error (with the stored and requested profile names substituted):
+
+```text
+Regtest PQ profile mismatch: this datadir uses <stored>, but -pqprofile selects <requested>. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested profile.
+```
+
+To change profiles, either use a fresh datadir or restart with `-reindex`, which
+rebuilds the chain and rewrites the marker. An invalid marker also fails closed;
+`-reindex` is the explicit recovery path.
 
 ### Native and P2SH-wrapped witness programs
 
@@ -170,6 +183,22 @@ positive and negative cases, unknown and cross-profile witnesses, and the
 `-pqprofile` parsing. Build it with the same pinned liboqs prefix and wallet options, replacing
 `--disable-tests` with `--enable-tests`, then run
 `src/test/test_bitcoin --run_test=pq_mldsa_tests`.
+
+### Known prototype limitations
+
+- PQ signature verifications are deliberately not cached. The measured
+  single-input `VerifyScript` costs are in `test/pq/MEASURE.md`; those
+  microbenchmarks cover only one x86_64 CPU architecture, not full-block, IBD or
+  sync performance.
+- With `-assumevalid`, skipped P2SH/witness checks let a wrapped PQ coinstake
+  input with a non-revealing scriptSig evade the coinstake ban. Do not use
+  `-assumevalid` when validating this prototype's wrapped-stake restrictions.
+- The marker is written in text mode and the temporary file is not fsynced
+  before rename. A marker created by a Windows build may be rejected as invalid
+  by a Linux build because of its CRLF line ending; use `-reindex` to rewrite it.
+- A datadir created before the marker existed adopts the selected profile on its
+  first start with the new binary, without revalidating already-connected
+  blocks. Use a fresh datadir when switching such a datadir to another profile.
 
 Run regtest nodes only with loopback binding, DNS seeding and discovery
 disabled, and explicit loopback-only peers inside `unshare -Urn`. Stop them via

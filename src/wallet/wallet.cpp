@@ -42,7 +42,7 @@
 #include <boost/algorithm/string/replace.hpp>
 
 extern "C" {
-#include <oqs/sig_ml_dsa.h>
+#include <oqs/sig.h>
 }
 
 const std::map<uint64_t,std::string> WALLET_FLAG_CAVEATS{
@@ -3690,31 +3690,66 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
     }
 }
 
-static CScript PqWalletScript(const valtype& pubkey)
+struct PqOqsSigDeleter {
+    void operator()(OQS_SIG* sig) const { OQS_SIG_free(sig); }
+};
+using PqOqsSig = std::unique_ptr<OQS_SIG, PqOqsSigDeleter>;
+
+static PqOqsSig NewPqWalletSig(const PqProfile& profile)
 {
-    return CScript() << OP_1 << PqMldsa44Program(pubkey);
+    PqOqsSig sig(OQS_SIG_new(profile.algorithm));
+    if (!sig || sig->length_public_key != profile.pubkey_size || sig->length_signature != profile.signature_size) {
+        return nullptr;
+    }
+    return sig;
+}
+
+static const PqProfile* EnabledPqWalletProfile()
+{
+    const uint32_t enabled_mask = Params().GetConsensus().pqEnabledProfiles;
+    const PqProfile* enabled = nullptr;
+    for (const auto& profile : PqProfiles()) {
+        if ((enabled_mask & PqProfileMaskBit(profile.id)) == 0) continue;
+        // Regtest currently selects exactly one profile. Do not choose silently
+        // if a future chain configuration enables more than one.
+        if (enabled) return nullptr;
+        enabled = &profile;
+    }
+    return enabled;
+}
+
+static CScript PqWalletScript(unsigned char profile_id, const valtype& pubkey)
+{
+    return CScript() << OP_1 << PqProgram(profile_id, pubkey);
 }
 
 static bool ValidPqWalletKey(const PqWalletKey& key)
 {
-    if (key.pubkey.size() != OQS_SIG_ml_dsa_44_length_public_key ||
-        key.secret.size() != OQS_SIG_ml_dsa_44_length_secret_key) return false;
+    const PqProfile* profile = GetPqProfile(key.profile);
+    if (!profile) return false;
+    auto sig = NewPqWalletSig(*profile);
+    if (!sig || key.pubkey.size() != profile->pubkey_size || key.secret.size() != sig->length_secret_key) return false;
 
     const unsigned char message[] = "ScooterCoin/PQWallet/key-check";
-    valtype signature(OQS_SIG_ml_dsa_44_length_signature);
+    valtype signature(profile->signature_size);
     size_t size = 0;
-    return OQS_SIG_ml_dsa_44_sign(signature.data(), &size, message, sizeof(message) - 1,
-                                 key.secret.data()) == OQS_SUCCESS &&
+    return OQS_SIG_sign(sig.get(), signature.data(), &size, message, sizeof(message) - 1,
+                        key.secret.data()) == OQS_SUCCESS &&
            size == signature.size() &&
-           OQS_SIG_ml_dsa_44_verify(message, sizeof(message) - 1, signature.data(), size,
-                                   key.pubkey.data()) == OQS_SUCCESS;
+           OQS_SIG_verify(sig.get(), message, sizeof(message) - 1, signature.data(), size,
+                          key.pubkey.data()) == OQS_SUCCESS;
 }
 
 bool CWallet::LoadPqKey(PqWalletKey key)
 {
     AssertLockHeld(cs_wallet);
+    if (key.profile == 0) {
+        // The 1B pqkey01 record stored only pubkey and secret. Such legacy
+        // records are ML-DSA-44; there are no real wallets containing them.
+        key.profile = PQ_PROFILE_ID_MLDSA44;
+    }
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !ValidPqWalletKey(key)) return false;
-    auto script = PqWalletScript(key.pubkey);
+    auto script = PqWalletScript(key.profile, key.pubkey);
     return m_pq_keys.emplace(std::move(script), std::move(key)).second;
 }
 
@@ -3723,7 +3758,7 @@ bool CWallet::AddPqKey(PqWalletKey key)
     AssertLockHeld(cs_wallet);
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST || IsCrypted() ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || !ValidPqWalletKey(key)) return false;
-    auto script = PqWalletScript(key.pubkey);
+    auto script = PqWalletScript(key.profile, key.pubkey);
     auto existing = m_pq_keys.find(script);
     if (existing != m_pq_keys.end()) return existing->second.secret == key.secret;
     if (!WalletBatch(*database).WritePqKey(key)) return false;
@@ -3735,10 +3770,24 @@ bool CWallet::AddPqKey(PqWalletKey key)
 bool CWallet::GeneratePqAddress(CTxDestination& dest)
 {
     AssertLockHeld(cs_wallet);
-    PqWalletKey key{valtype(OQS_SIG_ml_dsa_44_length_public_key), CPrivKey(OQS_SIG_ml_dsa_44_length_secret_key)};
-    if (OQS_SIG_ml_dsa_44_keypair(key.pubkey.data(), key.secret.data()) != OQS_SUCCESS ||
-        !ExtractDestination(PqWalletScript(key.pubkey), dest)) return false;
+    const PqProfile* profile = EnabledPqWalletProfile();
+    if (!profile) return false;
+    auto sig = NewPqWalletSig(*profile);
+    if (!sig) return false;
+    PqWalletKey key;
+    key.profile = profile->id;
+    key.pubkey = valtype(profile->pubkey_size);
+    key.secret = CPrivKey(sig->length_secret_key);
+    if (OQS_SIG_keypair(sig.get(), key.pubkey.data(), key.secret.data()) != OQS_SUCCESS ||
+        !ExtractDestination(PqWalletScript(key.profile, key.pubkey), dest)) return false;
     return AddPqKey(std::move(key));
+}
+
+const PqWalletKey* CWallet::GetPqKey(const CScript& script) const
+{
+    AssertLockHeld(cs_wallet);
+    const auto it = m_pq_keys.find(script);
+    return it == m_pq_keys.end() ? nullptr : &it->second;
 }
 
 const std::map<CScript, PqWalletKey>& CWallet::GetPqKeys() const
@@ -3747,22 +3796,31 @@ const std::map<CScript, PqWalletKey>& CWallet::GetPqKeys() const
     return m_pq_keys;
 }
 
-bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout) const
+bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::string& error) const
 {
     AssertLockHeld(cs_wallet);
+    error.clear();
     if (tx.vin.size() != 1) return false;
     CScript effectiveScript;
     if (!GetEffectiveWitnessProgram(prevout.scriptPubKey, tx.vin.front().scriptSig, effectiveScript) ||
         !IsPqWitnessScript(effectiveScript)) return false;
     auto it = m_pq_keys.find(effectiveScript);
     if (it == m_pq_keys.end()) return false;
+    const PqProfile* profile = GetPqProfile(it->second.profile);
+    if (!profile) return false;
+    if ((Params().GetConsensus().pqEnabledProfiles & PqProfileMaskBit(profile->id)) == 0) {
+        error = std::string("PQ key profile ") + profile->name + " is not enabled on this chain";
+        return false;
+    }
+    auto sig = NewPqWalletSig(*profile);
+    if (!sig) return false;
     const auto bip143 = SignatureHash(effectiveScript, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
-    const auto sighash = PqMldsa44SignatureHash(bip143);
-    valtype signature(OQS_SIG_ml_dsa_44_length_signature);
+    const auto sighash = PqSignatureHash(profile->id, bip143);
+    valtype signature(profile->signature_size);
     size_t size = 0;
-    if (OQS_SIG_ml_dsa_44_sign(signature.data(), &size, sighash.begin(), sighash.size(),
-                              it->second.secret.data()) != OQS_SUCCESS || size != signature.size()) return false;
-    tx.vin.front().scriptWitness.stack = {it->second.pubkey, std::move(signature)};
+    if (OQS_SIG_sign(sig.get(), signature.data(), &size, sighash.begin(), sighash.size(),
+                     it->second.secret.data()) != OQS_SUCCESS || size != signature.size()) return false;
+    tx.vin.front().scriptWitness.stack = {valtype{profile->id}, it->second.pubkey, std::move(signature)};
     return true;
 }
 

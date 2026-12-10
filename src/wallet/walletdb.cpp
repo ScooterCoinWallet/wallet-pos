@@ -81,11 +81,12 @@ bool WalletBatch::EraseTx(uint256 hash)
     return EraseIC(std::make_pair(DBKeys::TX, hash));
 }
 
-static const std::string PQ_KEY_RECORD{"pqkey01"};
+static const std::string LEGACY_PQ_KEY_RECORD{"pqkey01"};
+static const std::string PQ_KEY_RECORD{"pqkey02"};
 
 bool WalletBatch::WritePqKey(const PqWalletKey& key)
 {
-    return WriteIC(std::make_pair(PQ_KEY_RECORD, key.pubkey), key.secret, false);
+    return WriteIC(std::make_pair(PQ_KEY_RECORD, key.pubkey), std::make_pair(key.profile, key.secret), false);
 }
 
 bool WalletBatch::WriteKeyMetadata(const CKeyMetadata& meta, const CPubKey& pubkey, const bool overwrite)
@@ -220,10 +221,16 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             std::string strAddress;
             ssKey >> strAddress;
             ssValue >> pwallet->m_address_book[DecodeDestination(strAddress)].purpose;
-        } else if (strType == PQ_KEY_RECORD) {
+        } else if (strType == LEGACY_PQ_KEY_RECORD) {
             PqWalletKey key;
             ssKey >> key.pubkey;
             ssValue >> key.secret;
+            // LoadPqKey assigns ML-DSA-44 to these pre-profile records.
+            return ssKey.empty() && ssValue.empty() && pwallet->LoadPqKey(std::move(key));
+        } else if (strType == PQ_KEY_RECORD) {
+            PqWalletKey key;
+            ssKey >> key.pubkey;
+            ssValue >> key.profile >> key.secret;
             return ssKey.empty() && ssValue.empty() && pwallet->LoadPqKey(std::move(key));
         } else if (strType == DBKeys::TX) {
             uint256 hash;
@@ -437,7 +444,7 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 
 bool WalletBatch::IsKeyType(const std::string& strType)
 {
-    return (strType == PQ_KEY_RECORD || strType == DBKeys::KEY ||
+    return (strType == LEGACY_PQ_KEY_RECORD || strType == PQ_KEY_RECORD || strType == DBKeys::KEY ||
             strType == DBKeys::MASTER_KEY || strType == DBKeys::CRYPTED_KEY);
 }
 

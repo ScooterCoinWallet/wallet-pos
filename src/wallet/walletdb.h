@@ -172,8 +172,10 @@ public:
  * Optionally (on by default) it will flush to disk on close.
  * Every 1000 writes will automatically trigger a flush to disk.
  */
-// The database record name and dump marker both identify profile 0x01.
+// Profile zero is accepted only while reading legacy records, which predate
+// explicit profile storage. New records always persist a known profile id.
 struct PqWalletKey {
+    unsigned char profile{0};
     std::vector<unsigned char> pubkey;
     CPrivKey secret;
 };

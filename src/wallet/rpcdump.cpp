@@ -591,15 +591,39 @@ UniValue importwallet(const JSONRPCRequest& request)
             boost::split(vstr, line, boost::is_any_of(" "));
             if (vstr.size() < 2)
                 continue;
+            const PqProfile* pq_profile = nullptr;
+            size_t pubkey_index = 1;
+            size_t secret_index = 2;
             if (vstr[0] == "pq01") {
-                if (vstr.size() != 3 || vstr[1].size() != 2 * 1312 || vstr[2].size() != 2 * 2560 ||
-                    !IsHex(vstr[1]) || !IsHex(vstr[2])) {
-                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid profile 01 PQ key in wallet dump");
+                // Legacy text records had no profile field and are ML-DSA-44.
+                pq_profile = GetPqProfile(PQ_PROFILE_ID_MLDSA44);
+                if (vstr.size() != 3) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid legacy PQ key in wallet dump");
                 }
-                auto secret = ParseHex(vstr[2]);
-                pq_keys.push_back({ParseHex(vstr[1]), CPrivKey(secret.begin(), secret.end())});
+            } else if (vstr[0] == "pq02") {
+                if (vstr.size() != 4) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ key in wallet dump");
+                }
+                pq_profile = GetPqProfileByName(vstr[1]);
+                if (!pq_profile) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQ profile in wallet dump");
+                }
+                pubkey_index = 2;
+                secret_index = 3;
+            }
+            if (pq_profile) {
+                if (vstr[pubkey_index].size() != 2 * pq_profile->pubkey_size ||
+                    !IsHex(vstr[pubkey_index]) || !IsHex(vstr[secret_index])) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ key in wallet dump");
+                }
+                auto secret = ParseHex(vstr[secret_index]);
+                PqWalletKey key;
+                key.profile = pq_profile->id;
+                key.pubkey = ParseHex(vstr[pubkey_index]);
+                key.secret = CPrivKey(secret.begin(), secret.end());
+                pq_keys.push_back(std::move(key));
                 memory_cleanse(secret.data(), secret.size());
-                memory_cleanse(&vstr[2][0], vstr[2].size());
+                memory_cleanse(&vstr[secret_index][0], vstr[secret_index].size());
                 memory_cleanse(&line[0], line.size());
                 continue;
             }
@@ -631,8 +655,10 @@ UniValue importwallet(const JSONRPCRequest& request)
         file.close();
         if (!pq_keys.empty()) {
             for (auto& key : pq_keys) {
+                const PqProfile* profile = GetPqProfile(key.profile);
                 if (!pwallet->AddPqKey(std::move(key))) {
-                    throw JSONRPCError(RPC_WALLET_ERROR, "Could not import profile 01 PQ wallet key");
+                    throw JSONRPCError(RPC_WALLET_ERROR,
+                        strprintf("Could not import %s PQ wallet key", profile ? profile->name : "unknown-profile"));
                 }
             }
             nTimeBegin = 0; // PQ records do not encode birth time; rescan from genesis.
@@ -873,8 +899,10 @@ UniValue dumpwallet(const JSONRPCRequest& request)
     }
     file << "\n";
     for (const auto& entry : pwallet->GetPqKeys()) {
+        const PqProfile* profile = GetPqProfile(entry.second.profile);
+        if (!profile) throw JSONRPCError(RPC_WALLET_ERROR, "Cannot dump PQ key with unknown profile");
         auto secret = HexStr(entry.second.secret);
-        file << "pq01 " << HexStr(entry.second.pubkey) << ' ' << secret << '\n';
+        file << "pq02 " << profile->name << ' ' << HexStr(entry.second.pubkey) << ' ' << secret << '\n';
         memory_cleanse(&secret[0], secret.size());
     }
     file << "# End of dump\n";

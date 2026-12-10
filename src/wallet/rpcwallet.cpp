@@ -589,8 +589,11 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
 {
     const auto wallet = GetWalletForJSONRPCRequest(request);
     if (!EnsureWalletIsAvailable(wallet.get(), request.fHelp)) return NullUniValue;
-    RPCHelpMan{"getnewpqaddress", "\nCreate a synthetic ML-DSA-44 address for isolated regtest.", {},
-        RPCResult{RPCResult::Type::STR, "", "The new witness v1 address."}, RPCExamples{""}}.Check(request);
+    RPCHelpMan{"getnewpqaddress", "\nCreate a synthetic address for the chain's enabled PQ witness profile on isolated regtest.", {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {{RPCResult::Type::STR, "address", "The new witness v1 address."},
+             {RPCResult::Type::STR, "pq_profile", "The enabled profile used for the key and program."}}},
+        RPCExamples{""}}.Check(request);
 
     LOCK(wallet->cs_wallet);
     CTxDestination dest;
@@ -599,16 +602,24 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ keys require an unencrypted private-key regtest wallet");
     }
     if (!wallet->GeneratePqAddress(dest)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Could not create and save PQ key");
+        throw JSONRPCError(RPC_WALLET_ERROR, "Could not create and save a key for the enabled PQ profile");
     }
-    return EncodeDestination(dest);
+    const PqWalletKey* key = wallet->GetPqKey(GetScriptForDestination(dest));
+    const PqProfile* profile = key ? GetPqProfile(key->profile) : nullptr;
+    if (!profile) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Saved PQ key has no known profile");
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("address", EncodeDestination(dest));
+    result.pushKV("pq_profile", profile->name);
+    return result;
 }
 
 static UniValue spendpqoutput(const JSONRPCRequest& request)
 {
     const auto wallet = GetWalletForJSONRPCRequest(request);
     if (!EnsureWalletIsAvailable(wallet.get(), request.fHelp)) return NullUniValue;
-    RPCHelpMan{"spendpqoutput", "\nSpend one confirmed regtest PQ output to a legacy address.",
+    RPCHelpMan{"spendpqoutput", "\nSpend one confirmed regtest PQ output to a legacy address using the key's stored profile.\nThe profile must be enabled on this chain; the witness is [profile, pubkey, signature].",
         {{"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Funding transaction ID."},
          {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Funding output index."},
          {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Legacy destination."},
@@ -647,8 +658,10 @@ static UniValue spendpqoutput(const JSONRPCRequest& request)
     CMutableTransaction tx;
     tx.vin.emplace_back(outpoint);
     tx.vout.emplace_back(prevout.nValue - fee, GetScriptForDestination(dest));
-    if (!wallet->SignPqInput(tx, prevout)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "No usable key for this PQ output");
+    std::string signing_error;
+    if (!wallet->SignPqInput(tx, prevout, signing_error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            signing_error.empty() ? "No usable key for this PQ output" : signing_error);
     }
     auto signed_tx = MakeTransactionRef(std::move(tx));
     std::string error;
@@ -3278,6 +3291,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
                             {RPCResult::Type::STR, "address", "the scootercoin address"},
                             {RPCResult::Type::STR, "label", "The associated label, or \"\" for the default label"},
                             {RPCResult::Type::STR, "scriptPubKey", "the script key"},
+                            {RPCResult::Type::STR, "pq_profile", "the stored PQ key profile, only present for wallet-owned PQ outputs"},
                             {RPCResult::Type::STR_AMOUNT, "amount", "the transaction output amount in " + CURRENCY_UNIT},
                             {RPCResult::Type::NUM, "confirmations", "The number of confirmations"},
                             {RPCResult::Type::STR_HEX, "redeemScript", "The redeemScript if scriptPubKey is P2SH"},
@@ -3433,6 +3447,10 @@ static UniValue listunspent(const JSONRPCRequest& request)
         }
 
         entry.pushKV("scriptPubKey", HexStr(scriptPubKey.begin(), scriptPubKey.end()));
+        if (const PqWalletKey* key = pwallet->GetPqKey(scriptPubKey)) {
+            const PqProfile* profile = GetPqProfile(key->profile);
+            if (profile) entry.pushKV("pq_profile", profile->name);
+        }
         entry.pushKV("amount", ValueFromAmount(out.tx->tx->vout[out.i].nValue));
         entry.pushKV("confirmations", out.nDepth);
         entry.pushKV("spendable", out.fSpendable);
@@ -4188,6 +4206,7 @@ UniValue getaddressinfo(const JSONRPCRequest& request)
                         {RPCResult::Type::BOOL, "iswitness", "If the address is a witness address."},
                         {RPCResult::Type::NUM, "witness_version", /* optional */ true, "The version number of the witness program."},
                         {RPCResult::Type::STR_HEX, "witness_program", /* optional */ true, "The hex value of the witness program."},
+                        {RPCResult::Type::STR, "pq_profile", /* optional */ true, "The stored PQ key profile, when this wallet owns the PQ address."},
                         {RPCResult::Type::STR, "script", /* optional */ true, "The output script type. Only if isscript is true and the redeemscript is known. Possible\n"
             "                                                         types: nonstandard, pubkey, pubkeyhash, scripthash, multisig, nulldata, witness_v0_keyhash,\n"
                             "witness_v0_scripthash, witness_unknown."},
@@ -4243,6 +4262,10 @@ UniValue getaddressinfo(const JSONRPCRequest& request)
 
     CScript scriptPubKey = GetScriptForDestination(dest);
     ret.pushKV("scriptPubKey", HexStr(scriptPubKey.begin(), scriptPubKey.end()));
+    if (const PqWalletKey* key = pwallet->GetPqKey(scriptPubKey)) {
+        const PqProfile* profile = GetPqProfile(key->profile);
+        if (profile) ret.pushKV("pq_profile", profile->name);
+    }
 
     std::unique_ptr<SigningProvider> provider = pwallet->GetSolvingProvider(scriptPubKey);
 

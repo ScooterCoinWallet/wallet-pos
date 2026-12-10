@@ -2,6 +2,7 @@
 # Run the PQ wallet and native-staker matrix, normally via: ./run.sh --suite wallet --u U --p P --workdir WORK
 """Exercise PQ wallet operations, backup/restore and native stakers on isolated regtest."""
 
+import argparse
 import json
 import os
 import re
@@ -24,7 +25,7 @@ VB = f"pqmldsa:1:{pq.MAX_TIME}"
 CORE = ("U", "P")
 
 
-def start(node, kind, port, staking=False, backup=None):
+def start(node, kind, port, staking=False, backup=None, profile=None):
     datadir = base.RUN / node
     datadir.mkdir(mode=0o700, exist_ok=True)
     wallets = datadir / "regtest" / "wallets"
@@ -48,7 +49,9 @@ def start(node, kind, port, staking=False, backup=None):
     ]
     if kind == "P":
         args.append(f"-vbparams={VB}")
-    log(f"START {node} {kind} loopback p2p={port} rpc={cfg['rpc']} staking={int(staking)}")
+        args.append(f"-pqprofile={profile or pq.PROFILE_NAME}")
+    log(f"START {node} {kind} loopback p2p={port} rpc={cfg['rpc']} staking={int(staking)} "
+        f"pqprofile={profile or pq.PROFILE_NAME if kind == 'P' else 'unsupported'}")
     with (datadir / "console.log").open("ab") as output:
         base.procs[node] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
 
@@ -174,8 +177,11 @@ def spend(node, txid, index, address):
     result = cli(node, "spendpqoutput", txid, index, address, "0.001")
     tx = tx_from_pool(node, result)
     stack = tx.wit.vtxinwit[0].scriptWitness.stack
-    require(f"{node} wallet created the native ML-DSA-44 spend",
-            tx.hash == result and list(map(len, stack)) == [1312, 2420], f"txid={result} witness lengths={list(map(len, stack))}")
+    expected_lengths = [1, pq.ACTIVE_PROFILE["pubkey"], pq.ACTIVE_PROFILE["signature"]]
+    require(f"{node} wallet created the native {pq.PROFILE_NAME} three-item spend",
+            tx.hash == result and list(map(len, stack)) == expected_lengths and
+            stack[0] == bytes([pq.PROFILE]),
+            f"txid={result} witness lengths={list(map(len, stack))} profile={stack[0].hex()}")
     outcome = rpc("U", "testmempoolaccept", [rpc(node, "getrawtransaction", result)])[0]
     require("U uses old relay policy for the PQ spend", not outcome["allowed"], repr(outcome))
     return tx
@@ -193,12 +199,16 @@ def main():
     require("U does not report the PQ deployment", "pqmldsa" not in rpc("U", "getblockchaininfo")["softforks"])
     pq.deployment("defined")
 
-    address = cli("P", "getnewpqaddress")
-    info = cli("P", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version"))
+    created = cli("P", "getnewpqaddress")
+    address = created["address"]
+    require("getnewpqaddress reports the chain's enabled profile",
+            created["pq_profile"] == pq.PROFILE_NAME, repr(created))
+    info = cli("P", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version", "pq_profile"))
     old = cli("U", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version"))
     script = info["scriptPubKey"]
     require("P owns the same v1/32 address that U decodes without ownership",
             info["ismine"] and not old["ismine"] and old["scriptPubKey"] == script and script.startswith("5120") and len(script) == 68)
+    require("getaddressinfo reports the stored key profile", info["pq_profile"] == pq.PROFILE_NAME, repr(info))
     cli("U", "getnewpqaddress", expected=89)
 
     def descriptor(pub):
@@ -248,6 +258,10 @@ def main():
     txs = [tx_from_pool("P", txid) for txid in funding]
     tip = pq.extend(tip, 120, "P", "wallet-funding", txs)
     outputs = [(txid, output_in_wallet("P", txid, script)) for txid in funding]
+    listed = rpc("P", "listunspent", 1, 9999999, [address])
+    require("listunspent reports the stored profile on every PQ output",
+            len(listed) == len(outputs) and all(out["pq_profile"] == pq.PROFILE_NAME for out in listed),
+            repr([{key: out.get(key) for key in ("txid", "vout", "pq_profile")} for out in listed]))
     for txid, index in outputs:
         cli("P", "gettransaction", txid, fields=("txid", "amount", "confirmations"))
         cli("U", "gettransaction", txid, expected=5)
@@ -256,7 +270,43 @@ def main():
             require(f"{node} funding output {txid}:{index} in validated chain",
                     out and out["scriptPubKey"]["hex"] == script, f"exit=0 confirmations={out['confirmations']}")
 
-    for height in range(121, 220):
+    # Run this before any PQ spend: both auxiliary nodes can then validate the
+    # same chain even though they enable different profiles.
+    start("profile44", "P", 29205, profile="mldsa44")
+    pq.add_peer("profile44", "P")
+    pq.agree(tip, ("profile44",))
+    cross_created = cli("profile44", "getnewpqaddress")
+    cross_address = cross_created["address"]
+    require("profile44 source key reports ML-DSA-44", cross_created["pq_profile"] == "mldsa44")
+    cross_funding = cli("P", "sendtoaddress", cross_address, 1)
+    cross_tx = tx_from_pool("P", cross_funding)
+    tip = pq.extend(tip, 121, "P", "wallet-cross-profile-funding", (cross_tx,))
+    pq.agree(tip, ("profile44",))
+    cross_index = output_in_wallet("profile44", cross_funding,
+                                   cli("profile44", "getaddressinfo", cross_address)["scriptPubKey"])
+    cross_backup = base.RUN / "synthetic-profile44-wallet.bdb"
+    cli("profile44", "backupwallet", cross_backup)
+
+    start("profile65", "P", 29206, backup=cross_backup, profile="mldsa65")
+    require("profile65 target starts with a separate fresh chain datadir", rpc("profile65", "getblockcount") == 0)
+    pq.add_peer("profile65", "P")
+    pq.agree(tip, ("profile65",))
+    cross_info = cli("profile65", "getaddressinfo", cross_address)
+    require("ML-DSA-65 wallet retains restored ML-DSA-44 key profile",
+            cross_info["ismine"] and cross_info["pq_profile"] == "mldsa44")
+    cross_destination = rpc("U", "getnewaddress", "", "legacy")
+    rejected = cli("profile65", "spendpqoutput", cross_funding, cross_index, cross_destination, "0.001", expected=4)
+    require("ML-DSA-44 key refuses to sign on an ML-DSA-65 chain",
+            "PQ key profile mldsa44 is not enabled on this chain" in rejected, rejected)
+    require("disabled-profile refusal leaves the funding output unspent",
+            rpc("profile65", "gettxout", cross_funding, cross_index, False) is not None and
+            rpc("P", "gettxout", cross_funding, cross_index, False) is not None)
+    stop("profile44")
+    stop("profile65")
+    pq.NODES.pop("profile44")
+    pq.NODES.pop("profile65")
+
+    for height in range(122, 220):
         if height == 214:
             base.stake_pool.extend((split.hash, i, 8 * pq.COIN) for i in range(len(split.vout)))
         tip = pq.extend(tip, height, "P", f"maturity-{height}")
@@ -272,11 +322,12 @@ def main():
     backup = base.RUN / "synthetic-wallet.bdb"
     cli("P", "dumpwallet", dump, fields=("filename",))
     cli("P", "backupwallet", backup)
-    def pq_record_count():
-        with dump.open() as stream:
-            return sum(line.startswith("pq01 ") for line in stream)
+    with dump.open() as stream:
+        pq_records = [line.split() for line in stream if line.startswith("pq02 ")]
     require("P created both synthetic backups (contents redacted)",
-            dump.stat().st_mode & 0o077 == 0 and backup.stat().st_mode & 0o077 == 0 and pq_record_count() == 1)
+            dump.stat().st_mode & 0o077 == 0 and backup.stat().st_mode & 0o077 == 0 and len(pq_records) == 1)
+    require("dumpwallet names the stored PQ profile (contents redacted)",
+            len(pq_records[0]) == 4 and pq_records[0][0] == "pq02" and pq_records[0][1] == pq.PROFILE_NAME)
 
     destination = rpc("U", "getnewaddress", "", "legacy")
     height = 221
@@ -289,9 +340,10 @@ def main():
             pq.agree(tip, (node,))
             if node == "restore-dump":
                 cli(node, "importwallet", dump)
-            restored = cli(node, "getaddressinfo", address, fields=("ismine", "scriptPubKey"))
-            require(f"{node} recovered PQ address and confirmed funding",
+            restored = cli(node, "getaddressinfo", address, fields=("ismine", "scriptPubKey", "pq_profile"))
+            require(f"{node} recovered PQ address, profile and confirmed funding",
                     restored["ismine"] and restored["scriptPubKey"] == script and
+                    restored["pq_profile"] == pq.PROFILE_NAME and
                     rpc(node, "gettransaction", txid)["confirmations"] > 0)
         tx = spend(node, txid, index, destination)
         height += 1
@@ -313,7 +365,12 @@ def on_timeout(signum, frame):
 
 
 if __name__ == "__main__":
-    run_id = sys.argv[1]
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    run_id = args.run_id
     if not re.fullmatch(r"run-[0-9]+", run_id):
         sys.exit("expected a fresh run-NN")
     signal.signal(signal.SIGTERM, on_timeout)

@@ -18,7 +18,10 @@ be added without changing the inventory format.
 
 - `p2pk`: the output script itself contains the public key. This includes owned PoW
   coinbase and PoS coinstake outputs.
-- `bare_multisig`: a bare multisig output publishes all participant keys.
+- `bare_multisig`: a bare multisig output publishes all participant keys. The stock
+  wallet deliberately excludes top-level bare multisig from `IsMine`; this inventory
+  includes it only when this wallet controls every participant key, without changing
+  normal `IsMine` or coin-selection behavior.
 - `revealed_key`: this wallet has a transaction spending another owned output with
   the same scriptPubKey or an associated classical key. The `revealed_by` field gives
   the known spending txid. Matching by key also connects P2PKH, P2WPKH and

@@ -8,6 +8,8 @@
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/wallet.h>
 
+#include <algorithm>
+
 namespace {
 
 template <typename T>
@@ -33,6 +35,16 @@ bool IsPqOutput(const CWallet& wallet, const CScript& script)
     const auto provider = wallet.GetSolvingProvider(script);
     CScript redeem_script;
     return provider && provider->GetCScript(CScriptID(uint160(solutions[0])), redeem_script) && IsPqWitnessScript(redeem_script);
+}
+
+bool IsWhollyOwnedBareMultisig(const CWallet& wallet, const CScript& script)
+{
+    std::vector<std::vector<unsigned char>> solutions;
+    if (Solver(script, solutions) != TX_MULTISIG) return false;
+    const LegacyScriptPubKeyMan* spk_man = wallet.GetLegacyScriptPubKeyMan();
+    if (!spk_man) return false;
+    const auto keys = WalletOutputKeys(wallet, script);
+    return !keys.empty() && std::all_of(keys.begin(), keys.end(), [&](const CKeyID& key) { return spk_man->HaveKey(key); });
 }
 
 } // namespace
@@ -175,7 +187,12 @@ std::vector<ExposureOutput> ListWalletExposure(const CWallet& wallet, int min_co
         for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
             const CTxOut& txout = wtx.tx->vout[i];
             if (wallet.IsSpent(item.first, i)) continue;
-            const isminetype mine = wallet.IsMine(txout);
+            isminetype mine = wallet.IsMine(txout);
+            if (mine == ISMINE_NO && IsWhollyOwnedBareMultisig(wallet, txout.scriptPubKey)) {
+                // The stock wallet deliberately excludes bare multisig from IsMine at TOP.
+                // Inventory it only when every participant key is controlled by this wallet.
+                mine = ISMINE_SPENDABLE;
+            }
             if (mine == ISMINE_NO) continue;
 
             ExposureOutput output;

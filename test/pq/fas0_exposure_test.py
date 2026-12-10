@@ -8,8 +8,12 @@ import subprocess
 import sys
 import time
 import traceback
+import base64
+import http.client
+import json
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import quote
 
 import pq_softfork_test as pq
 import pq_wallet_test as wallet
@@ -71,6 +75,20 @@ def rpc_error(method, *params):
     ok, message = base.rpc_try("P", method, *params)
     require(f"{method} is refused: {params[0] if params else ''}", not ok, str(message))
     return message
+
+
+def named_rpc(node, wallet_name, method, *params):
+    cfg = pq.NODES[node]
+    conn = http.client.HTTPConnection("127.0.0.1", cfg["rpc"], timeout=120)
+    auth = base64.b64encode(f"poc:{cfg['password']}".encode()).decode()
+    body = json.dumps({"jsonrpc": "1.0", "id": method, "method": method, "params": list(params)})
+    uri = "/wallet/" + quote(wallet_name, safe="")
+    conn.request("POST", uri, body, {"Authorization": "Basic " + auth, "Content-Type": "application/json"})
+    response = json.loads(conn.getresponse().read().decode())
+    conn.close()
+    if response.get("error"):
+        raise base.RPCError(response["error"])
+    return response["result"]
 
 
 def class_map(inventory, name):
@@ -333,22 +351,26 @@ def main():
     require("sweep destination is a fresh hidden output",
             any(item["txid"] == swept["txid"] and "hidden" in item["classes"] for item in remaining.values()))
 
-    # Encryption restarts the daemon. Recreate the same isolated node before lock checks.
-    wallet.cli("P", "encryptwallet", PASSPHRASE)
-    code = base.procs["P"].wait(timeout=30)
-    require("encryptwallet stopped P cleanly for restart", code == 0, f"exit={code}")
-    del base.procs["P"]
-    wallet.start("P", "P", 29302)
-    pq.add_peer("P", "U")
-    pq.agree(tip)
+    # The prototype deliberately refuses encryption after a PQ key exists. Use a
+    # separate encrypted wallet for lock authorization, then unload the default.
+    default_wallet_name = rpc("P", "getwalletinfo")["walletname"]
+    created = rpc("P", "createwallet", "locktest", False, False, PASSPHRASE, True)
+    require("separate encrypted avoid_reuse wallet is created", created["name"] == "locktest", repr(created))
+    lock_address = named_rpc("P", "locktest", "getnewaddress", "lock-test", "legacy")
+    lock_funding = named_rpc("P", default_wallet_name, "sendtoaddress", lock_address, 2)
+    named_rpc("P", default_wallet_name, "unloadwallet")
+    lock_tx = wallet.tx_from_pool("P", lock_funding)
+    tip = confirm(tip, (lock_tx,))
+    require("encrypted wallet owns its confirmed sweep fixture",
+            len(rpc("P", "listunspent", 1, 9999999, [lock_address])) == 1)
     rpc("P", "walletlock")
-    message = rpc_error("sweepkeyoutputs", locked, fresh, {"broadcast": False})
+    message = rpc_error("sweepkeyoutputs", lock_address, fresh, {"broadcast": False})
     require("locked wallet is refused before sweep construction", "Please enter the wallet passphrase" in message, message)
     rpc("P", "walletpassphrase", PASSPHRASE, 60, True)
-    message = rpc_error("sweepkeyoutputs", locked, fresh, {"broadcast": False})
+    message = rpc_error("sweepkeyoutputs", lock_address, fresh, {"broadcast": False})
     require("staking-only unlock cannot authorize a sweep", "unlocked for staking only" in message, message)
     rpc("P", "walletpassphrase", PASSPHRASE, 60, False)
-    unlocked_dryrun = rpc("P", "sweepkeyoutputs", locked, fresh, {"broadcast": False})
+    unlocked_dryrun = rpc("P", "sweepkeyoutputs", lock_address, fresh, {"broadcast": False})
     require("normal unlock permits a legitimate signed dryrun", not unlocked_dryrun["broadcast"] and len(unlocked_dryrun["inputs"]) == 1)
     rpc("P", "walletlock")
 

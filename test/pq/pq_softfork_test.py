@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-# Run the native ML-DSA-44 consensus matrix, normally via: ./run.sh --suite consensus --u U --p P --workdir WORK
-"""Exercise ML-DSA-44 consensus, policy, relay, reorg and sync on isolated regtest."""
+# Run the two-profile PQ consensus matrix, normally via: ./run.sh --suite consensus --profile mldsa65 --u U --p P --workdir WORK
+"""Exercise ML-DSA-44/65 consensus, policy, relay, reorg and sync on isolated regtest."""
 
+import argparse
 import ctypes
 import hashlib
 import os
@@ -26,11 +27,38 @@ COIN = base.COIN
 NODES = base.NODES
 rpc = base.rpc
 log = base.log
-PROFILE = 1
+# Mirror PqProfiles() in src/script/interpreter.cpp. The harness needs the
+# secret-key size only to allocate liboqs' synthetic, in-memory signing key.
+PROFILES = {
+    "mldsa44": {"name": "mldsa44", "id": 0x01, "algorithm": "ml_dsa_44", "pubkey": 1312,
+                "signature": 2420, "secret": 2560, "flag": 1 << 18},
+    "mldsa65": {"name": "mldsa65", "id": 0x02, "algorithm": "ml_dsa_65", "pubkey": 1952,
+                "signature": 3309, "secret": 4032, "flag": 1 << 19},
+}
 DOMAIN = b"ScooterCoin/PQWitness/v1"
 MAX_TIME = 9223372036854775807
 SIGNAL = 1 << 3
-BLOCK_FLAGS = (1 << 0) | (1 << 4) | (1 << 11) | (1 << 17)
+ERR_STACK = "PQ witness requires exactly three items"
+ERR_PROFILE_SIZE = "PQ witness requires a profile element of exactly one byte"
+ERR_UNKNOWN = "PQ witness profile is unknown"
+ERR_DISABLED = "PQ witness profile is not enabled on this chain"
+ERR_ELEMENT = "PQ witness requires the exact public key and signature lengths"
+ERR_COMMITMENT = "PQ profile/public key does not match the witness program"
+ERR_SIGNATURE = "PQ signature verification failed"
+
+
+def set_profile(name):
+    if name not in PROFILES:
+        raise ValueError(f"unknown PQ profile: {name}")
+    global ACTIVE_PROFILE, OTHER_PROFILE, PROFILE, PROFILE_NAME, BLOCK_FLAGS
+    PROFILE_NAME = name
+    ACTIVE_PROFILE = PROFILES[name]
+    OTHER_PROFILE = PROFILES["mldsa44" if name == "mldsa65" else "mldsa65"]
+    PROFILE = ACTIVE_PROFILE["id"]
+    BLOCK_FLAGS = (1 << 0) | (1 << 4) | (1 << 11) | (1 << 17) | ACTIVE_PROFILE["flag"]
+
+
+set_profile(os.environ.get("PQ_PROFILE", "mldsa65"))
 
 
 def daemon_for(kind):
@@ -44,25 +72,32 @@ def cli_for(kind):
 
 
 class MlDsaKey:
-    def __init__(self):
+    def __init__(self, profile=None):
+        self.profile = profile or ACTIVE_PROFILE
         self.api = ctypes.CDLL(str(OQS_HARNESS))
         pointer = ctypes.c_void_p
-        self.api.OQS_SIG_ml_dsa_44_keypair.argtypes = [pointer, pointer]
-        self.api.OQS_SIG_ml_dsa_44_sign.argtypes = [pointer, ctypes.POINTER(ctypes.c_size_t), pointer, ctypes.c_size_t, pointer]
-        self.public = ctypes.create_string_buffer(1312)
-        self.secret = ctypes.create_string_buffer(2560)
-        assert self.api.OQS_SIG_ml_dsa_44_keypair(self.public, self.secret) == 0
+        algorithm = self.profile["algorithm"]
+        self.keypair = getattr(self.api, f"OQS_SIG_{algorithm}_keypair")
+        self.sign = getattr(self.api, f"OQS_SIG_{algorithm}_sign")
+        self.keypair.argtypes = [pointer, pointer]
+        self.sign.argtypes = [pointer, ctypes.POINTER(ctypes.c_size_t), pointer, ctypes.c_size_t, pointer]
+        self.public = ctypes.create_string_buffer(self.profile["pubkey"])
+        self.secret = ctypes.create_string_buffer(self.profile["secret"])
+        assert self.keypair(self.public, self.secret) == 0
 
-    def script(self, profile=PROFILE):
+    def script(self, profile=None):
+        profile = self.profile["id"] if profile is None else profile
         return CScript([OP_1, hashlib.sha256(bytes([profile]) + self.public.raw).digest()])
 
-    def witness(self, tx, index, script, amount, profile=PROFILE):
-        digest = hash256(DOMAIN + bytes([profile]) + SegwitV0SignatureHash(script, tx, index, SIGHASH_ALL, amount))
-        sig = ctypes.create_string_buffer(2420)
+    def witness(self, tx, index, script, amount, profile=None, hash_profile=None):
+        profile = self.profile["id"] if profile is None else profile
+        hash_profile = profile if hash_profile is None else hash_profile
+        digest = hash256(DOMAIN + bytes([hash_profile]) + SegwitV0SignatureHash(script, tx, index, SIGHASH_ALL, amount))
+        sig = ctypes.create_string_buffer(self.profile["signature"])
         size = ctypes.c_size_t()
-        assert self.api.OQS_SIG_ml_dsa_44_sign(sig, ctypes.byref(size), digest, len(digest), self.secret) == 0
+        assert self.sign(sig, ctypes.byref(size), digest, len(digest), self.secret) == 0
         assert size.value == len(sig)
-        return [self.public.raw, sig.raw]
+        return [bytes([profile]), self.public.raw, sig.raw]
 
 
 def set_witness(tx, index, stack):
@@ -146,7 +181,10 @@ def start(node, kind, ordinal, vbparams=None):
     conf.chmod(0o600)
     if vbparams:
         args.append(f"-vbparams={vbparams}")
-    log(f"start {node} as {kind}: p2p=127.0.0.1:{p2p} rpc=127.0.0.1:{port} vbparams={vbparams or 'default'}")
+    if kind == "P":
+        args.append(f"-pqprofile={PROFILE_NAME}")
+    log(f"start {node} as {kind}: p2p=127.0.0.1:{p2p} rpc=127.0.0.1:{port} "
+        f"vbparams={vbparams or 'default'} pqprofile={PROFILE_NAME if kind == 'P' else 'unsupported'}")
     base.procs[node] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def ready():
@@ -194,6 +232,9 @@ def deployment(status, node="P"):
     data = rpc(node, "getblockchaininfo")["softforks"]["pqmldsa"]
     require(f"{node} tip height {height}, next block deployment {status}",
             data["bip9"]["status"] == status, repr(data))
+    require(f"{node} reports only enabled profile {PROFILE_NAME}",
+            len(data["pq_profiles"]) == 1 and data["pq_profiles"][0]["name"] == PROFILE_NAME
+            and data["pq_profiles"][0]["id"] == PROFILE, repr(data["pq_profiles"]))
 
 
 def make_block(prev, height, tag, txs=(), signal=False, kernel=None, extra=None, kernel_script=P2PK, input_overrides=None):
@@ -240,10 +281,14 @@ def extend(prev, height, node, tag, txs=(), signal=False, agree_nodes=True, kern
     return block.hash
 
 
-def pool(tx, label, expected):
+def pool(tx, label, expected, p_reason=None):
     for node, allowed in expected.items():
         data = rpc(node, "testmempoolaccept", [ToHex(tx)])[0]
         require(f"{node} mempool {label} allowed={allowed}", data["allowed"] == allowed, repr(data))
+        if node == "P" and not allowed and p_reason:
+            actual_reason = data.get("reject-reason", "")
+            require(f"P mempool {label} reject reason: {p_reason}",
+                    p_reason in actual_reason, repr(data))
         if not allowed:
             ok, reason = base.rpc_try(node, "sendrawtransaction", ToHex(tx))
             require(f"{node} cannot source relay for {label}",
@@ -297,6 +342,66 @@ def mixed_wrapped_spend(classical_coin, pq_coin, redeem, fee):
     return spend
 
 
+def new_profile_cases(key, other_key):
+    """Eight negative fixtures per form, all with a committed program and signature."""
+    cases = []
+    for unknown in (0x00, 0x03, 0xff):
+        cases.append({"label": f"unknown-profile-{unknown:02x}", "script": key.script(unknown),
+                      "signer": key, "witness_profile": unknown, "reason": ERR_UNKNOWN})
+    cases.extend([
+        {"label": "empty-profile", "script": key.script(), "signer": key,
+         "witness_profile": PROFILE, "shape": "empty-profile", "reason": ERR_PROFILE_SIZE},
+        {"label": "two-byte-profile", "script": key.script(), "signer": key,
+         "witness_profile": PROFILE, "shape": "two-byte-profile", "reason": ERR_PROFILE_SIZE},
+        {"label": f"disabled-{other_key.profile['name']}", "script": other_key.script(), "signer": other_key,
+         "witness_profile": other_key.profile["id"], "reason": ERR_DISABLED},
+        {"label": "old-two-item-witness", "script": key.script(), "signer": key,
+         "witness_profile": PROFILE, "shape": "old-two-item", "reason": ERR_STACK},
+        {"label": f"{other_key.profile['name']}-lengths-labelled-{key.profile['name']}",
+         "script": other_key.script(PROFILE), "signer": other_key,
+         "witness_profile": PROFILE, "reason": ERR_ELEMENT},
+    ])
+    return cases
+
+
+def profile_case_spend(spec, prevout, form, fee):
+    if form == "wrapped":
+        spend = wrapped_spend(prevout, spec["script"], fee)
+    else:
+        spend = unsigned_spend(prevout, fee)
+    witness = spec["signer"].witness(spend, 0, spec["script"], prevout[2],
+                                     profile=spec["witness_profile"])
+    shape = spec.get("shape")
+    if shape == "empty-profile":
+        witness[0] = b""
+    elif shape == "two-byte-profile":
+        witness[0] = bytes([PROFILE, 0])
+    elif shape == "old-two-item":
+        witness = witness[1:]
+    set_witness(spend, 0, witness)
+    return spend
+
+
+def exercise_profile_case(spec, form, prevout, fee, height, active):
+    """P rejects by the expected rule; U accepts, then follows P's valid repair branch."""
+    label = f"{form}-{spec['label']}"
+    spend = profile_case_spend(spec, prevout, form, fee)
+    pool(spend, label, {"P": False, "U": False}, p_reason=spec["reason"])
+    bad_stake = base.stake_pool.pop(0)
+    bad = make_block(active, height + 1, label, (spend,), kernel=bad_stake)
+    send_block("P", bad, "invalid", spec["reason"], mandatory=True)
+    send_block("U", bad)
+    first = extend(active, height + 1, "P", f"{label}-repair-1", agree_nodes=False, kernel=bad_stake)
+    active = extend(first, height + 2, "P", f"{label}-repair-2")
+    height += 2
+    require(f"U reorganized away from {label}", base.block_status("U", bad.hash) == "valid-fork")
+    require(f"P still marks {label} invalid", base.block_status("P", bad.hash) == "invalid")
+    for node in ("P", "U"):
+        require(f"{node} restored {form} input after {spec['label']}",
+                base.gettxout(node, prevout[0], prevout[1]) is not None)
+    return height, active
+
+
 def measure(name, tx, got, script, amount):
     stripped = len(tx.serialize_without_witness())
     size = len(tx.serialize_with_witness())
@@ -340,15 +445,20 @@ def main():
     require("P confirms legacy PoS without signal", rpc("P", "getblock", common)["flags"] == "proof-of-stake")
     deployment("started")
 
+    log(f"PQ consensus profile: {PROFILE_NAME} (id={PROFILE:#04x})")
     key = MlDsaKey()
     alternate = MlDsaKey()
+    other_key = MlDsaKey(OTHER_PROFILE)
+    profile_cases = new_profile_cases(key, other_key)
     pq_script = key.script()
     fee = 100_000
     pkh_desc = rpc("U", "getdescriptorinfo", f"wpkh({base.PUB.hex()})")["descriptor"]
     address = rpc("U", "deriveaddresses", pkh_desc)[0]
     wpkh = bytes.fromhex(rpc("U", "validateaddress", address)["scriptPubKey"])
     p2pkh = b"\x76\xa9\x14" + wpkh[2:] + b"\x88\xac"
-    outputs = [(10 * COIN, pq_script)] * 10 + [(10 * COIN, key.script(2))]
+    outputs = [(10 * COIN, pq_script)] * 10 + [(10 * COIN, key.script(OTHER_PROFILE["id"]))]
+    outputs += [(COIN, spec["script"]) for spec in profile_cases]
+    native_change_index = len(outputs)
     fund = base.make_tx([(funding[0], funding[1], P2PK)],
                         outputs + [(funding[2] - sum(v for v, _ in outputs) - fee, P2PK)])
     pool(fund, "funding before activation (RPC probe only)", {"P": False, "U": True})
@@ -383,10 +493,18 @@ def main():
     log(f"policy minrelaytxfee_sat_per_kvb={sat_per_k}")
     coin = outpoint(fund, 0)
     pq = unsigned_spend(coin, 0)
-    estimated_vsize = len(pq.serialize_without_witness()) + (2 + 1 + 3 + 1312 + 3 + 2420 + 3) // 4
-    pq.vout[0].nValue = coin[2] - max(1, estimated_vsize * sat_per_k // 1000)
+    for _ in range(8):
+        set_witness(pq, 0, key.witness(pq, 0, pq_script, coin[2]))
+        stripped = len(pq.serialize_without_witness())
+        vsize = (3 * stripped + len(pq.serialize_with_witness()) + 3) // 4
+        pay = max(1, vsize * sat_per_k // 1000)
+        if pq.vout[0].nValue == coin[2] - pay:
+            break
+        pq.vout[0].nValue = coin[2] - pay
+    else:
+        raise RuntimeError("PQ fee did not stabilize")
     set_witness(pq, 0, key.witness(pq, 0, pq_script, coin[2]))
-    pool(pq, "valid ML-DSA spend", {"P": True, "U": False})
+    pool(pq, f"valid {PROFILE_NAME} spend", {"P": True, "U": False})
     relay_to_u(pq)
 
     # Preserve the signalling branch on A while both test nodes switch to B.
@@ -441,22 +559,23 @@ def main():
     block_data = {tx["txid"]: tx for tx in rpc("P", "getblock", good.hash, 2)["tx"]}
     cpu = next(l.split(":", 1)[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name"))
     log(f"CPU {cpu}")
-    measure("ML-DSA-44", pq, block_data[pq.hash], pq_script, coin[2])
+    measure(ACTIVE_PROFILE["algorithm"].replace("ml_dsa_", "ML-DSA-").upper(), pq,
+            block_data[pq.hash], pq_script, coin[2])
     measure("P2WPKH", ecdsa, block_data[ecdsa.hash], wpkh, ecdsa_coin[2])
 
     height, active = 123, good.hash
     malformed = (
-        ("missing-signature", "witness requires"),
-        ("wrong-signature", "signature verification failed"),
-        ("altered-output", "signature verification failed"),
-        ("wrong-key", "key/profile does not match"),
-        ("wrong-length", "witness requires"),
-        ("extra-item", "witness requires"),
-        ("wrong-signed-amount", "signature verification failed"),
-        ("wrong-signed-script", "signature verification failed"),
-        ("wrong-profile", "key/profile does not match"),
-        ("wrong-signed-profile", "signature verification failed"),
-        ("classical-only", "witness requires"),
+        ("missing-signature", ERR_STACK),
+        ("wrong-signature", ERR_SIGNATURE),
+        ("altered-output", ERR_SIGNATURE),
+        ("wrong-key", ERR_COMMITMENT),
+        ("wrong-length", ERR_ELEMENT),
+        ("extra-item", ERR_STACK),
+        ("wrong-signed-amount", ERR_SIGNATURE),
+        ("wrong-signed-script", ERR_SIGNATURE),
+        ("wrong-profile", ERR_COMMITMENT),
+        ("wrong-signed-profile", ERR_SIGNATURE),
+        ("classical-only", ERR_ELEMENT),
     )
     for i, (label, reason) in enumerate(malformed, 1):
         if label == "wrong-profile":
@@ -470,25 +589,25 @@ def main():
         script = fund.vout[index].scriptPubKey
         witness = key.witness(spend, 0, pq_script if label != "wrong-signed-script" else alternate.script(),
                               prevout[2] + (label == "wrong-signed-amount"),
-                              profile=2 if label == "wrong-signed-profile" else PROFILE)
+                              hash_profile=OTHER_PROFILE["id"] if label == "wrong-signed-profile" else PROFILE)
         if label == "missing-signature":
-            witness = []
+            witness = witness[:2]
         elif label == "wrong-signature":
-            sig = witness[1]
-            witness[1] = sig[:-1] + bytes([sig[-1] ^ 1])
+            sig = witness[2]
+            witness[2] = sig[:-1] + bytes([sig[-1] ^ 1])
         elif label == "altered-output":
             spend.vout[0].nValue -= 1
         elif label == "wrong-key":
             witness = alternate.witness(spend, 0, script, prevout[2])
         elif label == "wrong-length":
-            witness[0] = witness[0][:-1]
+            witness[1] = witness[1][:-1]
         elif label == "extra-item":
             witness.append(b"classical")
         elif label == "classical-only":
             sighash = SegwitV0SignatureHash(script, spend, 0, SIGHASH_ALL, prevout[2])
-            witness = [base.PUB, base.KEY.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])]
+            witness = [bytes([PROFILE]), base.PUB, base.KEY.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])]
         set_witness(spend, 0, witness)
-        pool(spend, label, {"P": False, "U": False})
+        pool(spend, label, {"P": False, "U": False}, p_reason=reason)
         # P rejects the bad block, so its stake remains unspent on the shared parent.
         # Reuse that exact mature coin for the competing repair block at the same height.
         bad_stake = base.stake_pool.pop(0)
@@ -504,19 +623,27 @@ def main():
             require(f"{node} restored input after {label}",
                     base.gettxout(node, prevout[0], prevout[1]) is not None)
 
+    # New profile rules are exercised against committed programs and signatures,
+    # not merely against malformed data that would fail for an unrelated reason.
+    for offset, spec in enumerate(profile_cases):
+        height, active = exercise_profile_case(spec, "native", outpoint(fund, 11 + offset),
+                                               fee, height, active)
+
     # Fund native-equivalent P2SH-wrapped programs only after ACTIVE. Output 12
-    # uses profile 2 for the commitment failure; outputs 13-16 exercise mixed
-    # spends and both coinstake positions. Output 17 is the classical input.
+    # uses the other known profile for the commitment failure; outputs 13-16
+    # exercise mixed spends and both coinstake positions. Output 17 is the
+    # classical input. Outputs 18 onward are the new wrapped profile cases.
     wrapped_redeem = pq_script
     wrapped_script = p2sh_script(wrapped_redeem)
-    wrong_profile_redeem = key.script(2)
+    wrong_profile_redeem = key.script(OTHER_PROFILE["id"])
     wrong_profile_wrapped = p2sh_script(wrong_profile_redeem)
     wrapped_outputs = [(COIN, wrapped_script)] * 12
     wrapped_outputs.append((COIN, wrong_profile_wrapped))
     wrapped_outputs += [(COIN, wrapped_script)] * 4
     wrapped_outputs.append((COIN, P2PK))
-    wrapped_change = fund.vout[11].nValue - sum(value for value, _ in wrapped_outputs) - fee
-    wrapped_fund = base.make_tx([(fund.hash, 11, P2PK)],
+    wrapped_outputs += [(COIN, p2sh_script(spec["script"])) for spec in profile_cases]
+    wrapped_change = fund.vout[native_change_index].nValue - sum(value for value, _ in wrapped_outputs) - fee
+    wrapped_fund = base.make_tx([(fund.hash, native_change_index, P2PK)],
                                 wrapped_outputs + [(wrapped_change, P2PK)])
     pool(wrapped_fund, "wrapped PQ funding after ACTIVE", {"P": True, "U": True})
     require("U admits wrapped PQ funding", rpc("U", "sendrawtransaction", ToHex(wrapped_fund)) == wrapped_fund.hash)
@@ -544,18 +671,18 @@ def main():
     # over the outer P2SH script. The latter must not replace the effective
     # redeem script in the PQ sighash.
     wrapped_malformed = (
-        ("missing-signature", 1, "witness requires"),
-        ("wrong-signature", 2, "signature verification failed"),
-        ("wrong-key", 3, "key/profile does not match"),
-        ("wrong-length", 4, "witness requires"),
-        ("extra-item", 5, "witness requires"),
-        ("outer-script-signature", 6, "signature verification failed"),
-        ("altered-output", 7, "signature verification failed"),
-        ("wrong-signed-amount", 8, "signature verification failed"),
-        ("wrong-signed-script", 9, "signature verification failed"),
-        ("wrong-signed-profile", 10, "signature verification failed"),
-        ("classical-only", 11, "witness requires"),
-        ("wrong-profile", 12, "key/profile does not match"),
+        ("missing-signature", 1, ERR_STACK),
+        ("wrong-signature", 2, ERR_SIGNATURE),
+        ("wrong-key", 3, ERR_COMMITMENT),
+        ("wrong-length", 4, ERR_ELEMENT),
+        ("extra-item", 5, ERR_STACK),
+        ("outer-script-signature", 6, ERR_SIGNATURE),
+        ("altered-output", 7, ERR_SIGNATURE),
+        ("wrong-signed-amount", 8, ERR_SIGNATURE),
+        ("wrong-signed-script", 9, ERR_SIGNATURE),
+        ("wrong-signed-profile", 10, ERR_SIGNATURE),
+        ("classical-only", 11, ERR_ELEMENT),
+        ("wrong-profile", 12, ERR_COMMITMENT),
     )
     for i, (label, index, reason) in enumerate(wrapped_malformed, 1):
         prevout = outpoint(wrapped_fund, index)
@@ -567,26 +694,26 @@ def main():
             sign_script = alternate.script()
         witness = key.witness(spend, 0, sign_script,
                               prevout[2] + (label == "wrong-signed-amount"),
-                              profile=2 if label == "wrong-signed-profile" else PROFILE)
+                              hash_profile=OTHER_PROFILE["id"] if label == "wrong-signed-profile" else PROFILE)
         if label == "missing-signature":
-            witness = []
+            witness = witness[:2]
         elif label == "wrong-signature":
-            sig = witness[1]
-            witness[1] = sig[:-1] + bytes([sig[-1] ^ 1])
+            sig = witness[2]
+            witness[2] = sig[:-1] + bytes([sig[-1] ^ 1])
         elif label == "altered-output":
             spend.vout[0].nValue -= 1
         elif label == "wrong-key":
             witness = alternate.witness(spend, 0, redeem, prevout[2])
         elif label == "wrong-length":
-            witness[0] = witness[0][:-1]
+            witness[1] = witness[1][:-1]
         elif label == "extra-item":
             witness.append(b"classical")
         elif label == "classical-only":
             sighash = SegwitV0SignatureHash(redeem, spend, 0, SIGHASH_ALL, prevout[2])
-            witness = [base.PUB, base.KEY.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])]
+            witness = [bytes([PROFILE]), base.PUB, base.KEY.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])]
         set_witness(spend, 0, witness)
         wrapped_label = f"wrapped-{label}"
-        pool(spend, wrapped_label, {"P": False, "U": False})
+        pool(spend, wrapped_label, {"P": False, "U": False}, p_reason=reason)
         bad_stake = base.stake_pool.pop(0)
         bad = make_block(active, height + 1, wrapped_label, (spend,), kernel=bad_stake)
         send_block("P", bad, "invalid", reason, mandatory=True)
@@ -600,13 +727,17 @@ def main():
             require(f"{node} restored wrapped input after {label}",
                     base.gettxout(node, prevout[0], prevout[1]) is not None)
 
+    for offset, spec in enumerate(profile_cases):
+        height, active = exercise_profile_case(spec, "wrapped", outpoint(wrapped_fund, 18 + offset),
+                                               fee, height, active)
+
     # A classical input cannot hide an invalid wrapped PQ input in the same tx.
     classical_coin = outpoint(wrapped_fund, 17)
     mixed_bad = mixed_wrapped_spend(classical_coin, outpoint(wrapped_fund, 13), wrapped_redeem, fee)
     mixed_witness = key.witness(mixed_bad, 1, wrapped_redeem, outpoint(wrapped_fund, 13)[2])
-    mixed_witness[1] = mixed_witness[1][:-1] + bytes([mixed_witness[1][-1] ^ 1])
+    mixed_witness[2] = mixed_witness[2][:-1] + bytes([mixed_witness[2][-1] ^ 1])
     set_witness(mixed_bad, 1, mixed_witness)
-    pool(mixed_bad, "mixed classical and invalid wrapped PQ", {"P": False, "U": False})
+    pool(mixed_bad, "mixed classical and invalid wrapped PQ", {"P": False, "U": False}, p_reason=ERR_SIGNATURE)
     mixed_stake = base.stake_pool.pop(0)
     mixed_bad_block = make_block(active, height + 1, "mixed-invalid-wrapped", (mixed_bad,), kernel=mixed_stake)
     send_block("P", mixed_bad_block, "invalid", "signature verification failed", mandatory=True)
@@ -708,7 +839,13 @@ def main():
 
 
 if __name__ == "__main__":
-    run_id = sys.argv[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(PROFILES),
+                        default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    set_profile(args.profile)
+    run_id = args.run_id
     if not re.fullmatch(r"run-[0-9]+", run_id):
         sys.exit("expected a fresh run-NN identifier")
     workdir = Path(os.environ.get("PQ_WORKDIR", HERE)).resolve()
@@ -718,7 +855,7 @@ if __name__ == "__main__":
     with (base.RUN / "harness.log").open("x") as base._log:
         try:
             main()
-            status = 0
+            status = 0 if all(ok for _, ok in base.results) else 1
         except Exception:
             log(traceback.format_exc())
         finally:

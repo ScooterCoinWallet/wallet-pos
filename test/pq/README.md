@@ -1,8 +1,8 @@
 # Isolated PQ regtest harness
 
-This directory contains the branch's native and P2SH-wrapped ML-DSA-44
-regtest matrix. It uses only synthetic regtest keys and values. It is not a
-mainnet or testnet runner.
+This directory contains the branch's native and P2SH-wrapped ML-DSA-44 and
+ML-DSA-65 regtest matrix. Exactly one profile is enabled per run. It uses only
+synthetic regtest keys and values. It is not a mainnet or testnet runner.
 The dedicated `test/pq` directory keeps this prototype separate from the stock
 functional runner while reusing `test/functional/test_framework` unchanged.
 
@@ -89,26 +89,33 @@ reporting each digest match and ACVP vector count.
 ```bash
 timeout 900 "$P_SOURCE/test/pq/run.sh" \
     --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
-    --suite all --build-dir "$PQ_WORK/harness" --workdir "$PQ_WORK/run-01"
+    --suite all --profile mldsa65 --build-dir "$PQ_WORK/harness" --workdir "$PQ_WORK/run-65-01"
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite all --profile mldsa44 --build-dir "$PQ_WORK/harness" --workdir "$PQ_WORK/run-44-01"
 ```
 
-Use `--suite consensus` or `--suite wallet` for one suite. `--workdir` must not
-already exist. CLI paths default to `scootercoin-cli` beside each daemon;
+The profile defaults to `mldsa65`. `--profile mldsa65|mldsa44` is forwarded to
+both Python suites. The consensus suite starts every P node with the matching
+`-pqprofile`; U never receives that option. `--suite all` runs consensus and
+wallet sequentially for the selected profile. Use `--suite consensus` or
+`--suite wallet` for one suite. `--workdir` must not already exist. CLI paths
+default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
 The explicit `--oqs-harness` and `--verify-bench` options, and the equivalent
 `PQ_*` environment variables shown in `run.sh`, support other build layouts.
 `PQ_FUNCTIONAL_FRAMEWORK` overrides the default in-repo functional framework.
 
-Expected successful output includes both unchanged suite summaries and zero
-leftover daemons after each suite and at exit:
+Expected successful output includes the 821-check consensus summary for the
+selected profile, a successful wallet summary from the profile-aware wallet
+suite, and zero leftover daemons after each suite and at exit:
 
 ```text
-SUMMARY 532/532 checks passed; exit=0
-SUMMARY 355/355 checks passed; exit=0
+SUMMARY 821/821 checks passed; exit=0
 pgrep: 0 daemons after consensus
 pgrep: 0 daemons after wallet
 pgrep: 0 daemons at run.sh exit
-run.sh suite=all exit=0
+run.sh suite=all profile=mldsa65 exit=0
 ```
 
 Logs and node excerpts are below `WORKDIR/SUITE/run/run-01`. Exit 0 requires all
@@ -122,9 +129,18 @@ The consensus suite retains the native 1B negative matrix and requires each
 invalid spend to fail with the mandatory script-verify reason. It then funds
 P2SH-wrapped v1/32 programs after ACTIVE and checks:
 
-- valid native and wrapped spends are accepted in blocks by both P and U;
+- valid native and wrapped spends are accepted in blocks by both P and U for
+  the enabled profile, and `getblockchaininfo` reports exactly that profile;
 - all eleven native negative variants are also exercised in wrapped form, plus
   a signature over the outer P2SH script instead of the effective redeem script;
+- unknown profile bytes `0x00`, `0x03` and `0xff` are tested in native and
+  wrapped form with programs and signature messages committed to that byte;
+- empty and two-byte profile elements, the old two-item witness, a valid spend
+  of the known-but-not-enabled profile, and the other profile's key/signature
+  lengths labelled with the enabled profile byte are all tested in both forms;
+- each negative case checks P's exact mempool reject reason and block error;
+  U accepts the invalid block under its old anyone-can-spend consensus and then
+  reorgs to P's two-block valid repair branch;
 - P rejects every invalid wrapped block, U accepts it under the old
   anyone-can-spend semantics, and upgraded stake reorgs it away;
 - after every reorg the wrapped input is unspent again on both nodes;
@@ -136,14 +152,31 @@ P2SH-wrapped v1/32 programs after ACTIVE and checks:
 - the original nodes, branch builders, and fresh U/P nodes synced from genesis
   finish on the same tip with identical height and chainwork.
 
+### Reject reasons
+
+The checks occur in consensus order. Mempool responses wrap the PQ reason in
+`mandatory-script-verify-flag-failed`; block logs show the same script error.
+
+| Rule | Required P reject reason |
+|---|---|
+| Exactly three witness items | `PQ witness requires exactly three items` |
+| One-byte profile element | `PQ witness requires a profile element of exactly one byte` |
+| Known profile byte | `PQ witness profile is unknown` |
+| Profile enabled on this chain | `PQ witness profile is not enabled on this chain` |
+| Exact key/signature lengths | `PQ witness requires the exact public key and signature lengths` |
+| SHA256(profile \|\| pubkey) commitment | `PQ profile/public key does not match the witness program` |
+| Valid profile-bound signature | `PQ signature verification failed` |
+
 `pos_softfork_test.py` remains importable as the shared synthetic staker. The
 old standalone 1A marker scenario is not a suite because its fixed-height `poc`
 rule no longer exists on this branch.
 
 ## Isolation
 
-`run.sh` re-executes itself under `unshare -Urn` unless the namespace already
-contains only `lo`, then raises loopback before starting any node. Every node
+`run.sh` re-executes itself under `unshare -Urnpf --mount-proc` unless the
+namespace already contains only `lo`, then raises loopback before starting any
+node. The private PID namespace prevents a concurrent job's daemon from
+triggering this run's cleanup guard. Every node
 uses regtest, loopback-only bind/RPC settings, `-dnsseed=0`, `-discover=0`,
 `-listenonion=0` and `-onlynet=ipv4`. Peers are added explicitly on `127.0.0.1`.
 The suites check interfaces and `getpeerinfo` at start and end, stop nodes via

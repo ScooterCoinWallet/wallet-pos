@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run isolated PQ suites; example: ./run.sh --u U/scootercoind --p P/scootercoind --suite all --workdir WORK/run-01
+# Run isolated PQ suites; example: ./run.sh --u U/scootercoind --p P/scootercoind --suite all --profile mldsa65 --workdir WORK/run-01
 set -euo pipefail
 umask 077
 
@@ -7,6 +7,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 self=$here/run.sh
 original_args=("$@")
 suite=all
+profile=mldsa65
 u_daemon=${PQ_U_DAEMON:-}
 p_daemon=${PQ_P_DAEMON:-}
 u_cli=${PQ_U_CLI:-}
@@ -19,7 +20,8 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|wallet|all] [--build-dir HARNESS_BUILD]
+              [--suite consensus|wallet|all] [--profile mldsa65|mldsa44]
+              [--build-dir HARNESS_BUILD]
               [--u-cli U_CLI] [--p-cli P_CLI]
               [--oqs-harness OQS_HARNESS_SO] [--verify-bench PQ_VERIFY_BENCH]
 EOF
@@ -33,6 +35,7 @@ while [[ $# -gt 0 ]]; do
         --u-cli) u_cli=${2:?missing value for --u-cli}; shift 2 ;;
         --p-cli) p_cli=${2:?missing value for --p-cli}; shift 2 ;;
         --suite) suite=${2:?missing value for --suite}; shift 2 ;;
+        --profile) profile=${2:?missing value for --profile}; shift 2 ;;
         --workdir) workdir=${2:?missing value for --workdir}; shift 2 ;;
         --build-dir) build_dir=${2:?missing value for --build-dir}; shift 2 ;;
         --oqs-harness) oqs_harness=${2:?missing value for --oqs-harness}; shift 2 ;;
@@ -44,6 +47,7 @@ done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
 [[ $suite == consensus || $suite == wallet || $suite == all ]] || usage
+[[ $profile == mldsa65 || $profile == mldsa44 ]] || usage
 [[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
 
 u_daemon=$(readlink -f -- "$u_daemon")
@@ -61,7 +65,7 @@ done
 
 interfaces=$(ip -o link show | awk -F': ' '{print $2}')
 if [[ $interfaces != lo ]]; then
-    exec unshare -Urn "$self" "${original_args[@]}"
+    exec unshare -Urnpf --mount-proc "$self" "${original_args[@]}"
 fi
 [[ $interfaces == lo ]] || { echo "network namespace must contain loopback only" >&2; exit 1; }
 ip link set lo up
@@ -73,6 +77,7 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export PQ_U_DAEMON=$u_daemon PQ_P_DAEMON=$p_daemon
 export PQ_U_CLI=$u_cli PQ_P_CLI=$p_cli
 export PQ_OQS_HARNESS=$oqs_harness PQ_VERIFY_BENCH=$verify_bench
+export PQ_PROFILE=$profile
 mkdir -p -m 700 -- "$workdir"
 
 check_daemons() {
@@ -112,8 +117,8 @@ run_suite() {
     local suite_name=$1 script=$2 suite_status=0
     local suite_dir=$workdir/$suite_name
     mkdir -m 700 -- "$suite_dir"
-    echo "== PQ suite: $suite_name =="
-    PQ_WORKDIR=$suite_dir python3 -B -u "$here/$script" run-01 || suite_status=$?
+    echo "== PQ suite: $suite_name profile=$profile =="
+    PQ_WORKDIR=$suite_dir python3 -B -u "$here/$script" run-01 --profile "$profile" || suite_status=$?
     save_excerpts "$suite_name" "$suite_dir/run/run-01"
     check_interfaces "after $suite_name" || suite_status=1
     check_daemons "after $suite_name" || suite_status=1
@@ -129,5 +134,5 @@ if [[ $suite == wallet || $suite == all ]]; then
 fi
 check_interfaces "at run.sh exit" || status=1
 check_daemons "at run.sh exit" || status=1
-echo "run.sh suite=$suite exit=$status"
+echo "run.sh suite=$suite profile=$profile exit=$status"
 exit "$status"

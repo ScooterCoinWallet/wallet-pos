@@ -319,8 +319,13 @@ def main():
     check_class_consistency(inventory)
     all_outputs = exposure_outputs(inventory)
     stake_outputs = class_map(inventory, "stake_key")["outputs"]
+    coinstake_outpoints = {(coinstake["txid"], out["n"]) for out in coinstake["vout"][1:]}
+    reported_stake_outpoints = {(item["txid"], item["vout"]) for item in stake_outputs}
     require("stake_key is determined from this wallet's signed coinstake inputs",
-            bool(stake_outputs) and all("p2pk" in item["classes"] and item.get("revealed_by") == coinstake["txid"] for item in stake_outputs))
+            coinstake_outpoints and coinstake_outpoints.issubset(reported_stake_outpoints) and
+            all(item.get("revealed_by") == coinstake["txid"] for item in stake_outputs) and
+            all("p2pk" in item["classes"] for item in stake_outputs if (item["txid"], item["vout"]) in coinstake_outpoints),
+            repr(stake_outputs))
     require("pq class reports the v1/32 output separately with count and amount",
             class_map(inventory, "pq")["count"] == 1 and class_map(inventory, "pq")["amount"] == 1.25 and
             class_map(inventory, "pq")["outputs"][0]["txid"] == pq_funding and

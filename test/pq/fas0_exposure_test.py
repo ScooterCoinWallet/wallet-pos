@@ -278,8 +278,8 @@ def main():
         tip = confirm(tip)
     pq.deployment("active")
     pq_address = rpc("P", "getnewpqaddress")
-    pq_funding = rpc("P", "sendtoaddress", pq_address, 1.25)
-    tip = confirm(tip, (wallet.tx_from_pool("P", pq_funding),))
+    pq_funding, pq_tx = funding_tx(owned[4], [(5 * COIN // 4, script_for(pq_address))])
+    tip = confirm(tip, (pq_tx,))
     pq_info = rpc("P", "getaddressinfo", pq_address)
     pq_vout = next(out["n"] for out in rpc("P", "decoderawtransaction", rpc("P", "gettransaction", pq_funding)["hex"])["vout"]
                    if out["scriptPubKey"]["hex"] == pq_info["scriptPubKey"])

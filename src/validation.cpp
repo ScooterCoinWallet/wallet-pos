@@ -47,7 +47,9 @@
 #include <util/translation.h>
 #include <validationinterface.h>
 #include <warnings.h>
+#ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
+#endif
 #include <key.h>
 
 #include <string>

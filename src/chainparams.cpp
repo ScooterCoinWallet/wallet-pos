@@ -304,7 +304,7 @@ public:
         consensus.fPoSNoRetargeting = true;
         consensus.nRuleChangeActivationThreshold = 108; // 75% for testchains
         consensus.nMinerConfirmationWindow = 144; // Faster than normal for regtest (144 instead of 2016)
-        consensus.nLastPOWBlock = 0x7fffffff;
+        consensus.nLastPOWBlock = 110; // PQ soft-fork PoC: real PoS from height 111 on the isolated regtest chain
         consensus.nMPoSRewardRecipients = 10;
         consensus.nFirstMPoSBlock = 5000;
         consensus.nEnableHeaderSignatureHeight = 0;

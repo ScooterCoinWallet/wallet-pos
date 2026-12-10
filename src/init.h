@@ -6,11 +6,24 @@
 #ifndef BITCOIN_INIT_H
 #define BITCOIN_INIT_H
 
+#include <fs.h>
+#include <stdint.h>
 #include <memory>
 #include <string>
 #include <util/system.h>
 
 struct NodeContext;
+
+/** Network-specific marker recording the enabled PQ profile set on regtest. */
+static const char* const PQ_PROFILE_DATADIR_FILENAME = "pq_profile";
+
+/**
+ * Create or verify the regtest datadir's PQ profile marker. A mismatch is an
+ * error unless reindex is true, in which case the marker is rewritten. The
+ * caller must hold the datadir lock and, for a rewrite, have started reindexing.
+ */
+bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, bool reindex, std::string& error);
+
 namespace boost {
 class thread_group;
 } // namespace boost

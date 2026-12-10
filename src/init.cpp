@@ -49,6 +49,7 @@
 #include <ui_interface.h>
 #include <util/asmap.h>
 #include <util/moneystr.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <util/threadnames.h>
 #include <util/translation.h>
@@ -1194,6 +1195,83 @@ static bool LockDataDirectory(bool probeOnly)
     return true;
 }
 
+static std::string PqProfileSetDescription(uint32_t enabled_profiles)
+{
+    std::string description;
+    uint32_t known_profiles = 0;
+    for (const auto& profile : PqProfiles()) {
+        const uint32_t bit = PqProfileMaskBit(profile.id);
+        known_profiles |= bit;
+        if (enabled_profiles & bit) {
+            if (!description.empty()) description += ",";
+            description += profile.name;
+        }
+    }
+    if (enabled_profiles & ~known_profiles) {
+        if (!description.empty()) description += ",";
+        description += strprintf("unknown:0x%08x", enabled_profiles & ~known_profiles);
+    }
+    return description.empty() ? "none" : description;
+}
+
+static bool WritePqProfileDatadirMarker(const fs::path& marker, uint32_t enabled_profiles, std::string& error)
+{
+    fs::path temporary = marker;
+    temporary += ".tmp";
+    {
+        fsbridge::ofstream file(temporary, std::ios::out | std::ios::trunc);
+        file << "pq_enabled_profiles=" << enabled_profiles << "\n";
+        file.close();
+        if (!file) {
+            fs::remove(temporary);
+            error = "Unable to write the regtest PQ profile datadir marker";
+            return false;
+        }
+    }
+    if (!RenameOver(temporary, marker)) {
+        fs::remove(temporary);
+        error = "Unable to replace the regtest PQ profile datadir marker";
+        return false;
+    }
+    return true;
+}
+
+bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, bool reindex, std::string& error)
+{
+    error.clear();
+    const fs::path marker = datadir / PQ_PROFILE_DATADIR_FILENAME;
+    if (!fs::exists(marker)) {
+        return WritePqProfileDatadirMarker(marker, enabled_profiles, error);
+    }
+
+    fsbridge::ifstream file(marker);
+    std::string line;
+    std::string extra;
+    uint32_t stored_profiles = 0;
+    const std::string prefix = "pq_enabled_profiles=";
+    const bool valid = file.is_open() && std::getline(file, line) &&
+                       !std::getline(file, extra) &&
+                       line.compare(0, prefix.size(), prefix) == 0 &&
+                       ParseUInt32(line.substr(prefix.size()), &stored_profiles);
+    if (!valid) {
+        if (!reindex) {
+            error = "Invalid PQ profile marker in this regtest datadir. Use a fresh datadir or restart with -reindex to rebuild the chain and marker.";
+            return false;
+        }
+        return WritePqProfileDatadirMarker(marker, enabled_profiles, error);
+    }
+
+    if (stored_profiles != enabled_profiles && !reindex) {
+        error = strprintf("Regtest PQ profile mismatch: this datadir uses %s, but -pqprofile selects %s. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested profile.",
+                          PqProfileSetDescription(stored_profiles), PqProfileSetDescription(enabled_profiles));
+        return false;
+    }
+    if (stored_profiles != enabled_profiles) {
+        return WritePqProfileDatadirMarker(marker, enabled_profiles, error);
+    }
+    return true;
+}
+
 bool AppInitSanityChecks()
 {
     // ********************************************************* Step 4: sanity checks
@@ -1505,6 +1583,13 @@ bool AppInitMain(NodeContext& node)
 
     fReindex = gArgs.GetBoolArg("-reindex", false);
     bool fReindexChainState = gArgs.GetBoolArg("-reindex-chainstate", false);
+    const bool is_regtest = chainparams.NetworkIDString() == CBaseChainParams::REGTEST;
+    if (is_regtest && !fReindex) {
+        std::string profile_error;
+        if (!CheckPqProfileDatadir(GetDataDir(), chainparams.GetConsensus().pqEnabledProfiles, false, profile_error)) {
+            return InitError(profile_error);
+        }
+    }
 
     // cache size calculations
     int64_t nTotalCache = (gArgs.GetArg("-dbcache", nDefaultDbCache) << 20);
@@ -1561,6 +1646,12 @@ bool AppInitMain(NodeContext& node)
 
                 if (fReset) {
                     pblocktree->WriteReindexing(true);
+                    if (is_regtest) {
+                        std::string profile_error;
+                        if (!CheckPqProfileDatadir(GetDataDir(), chainparams.GetConsensus().pqEnabledProfiles, true, profile_error)) {
+                            return InitError(profile_error);
+                        }
+                    }
                     //If we're reindexing in prune mode, wipe away unusable block files and all undo data files
                     if (fPruneMode)
                         CleanupBlockRevFiles();

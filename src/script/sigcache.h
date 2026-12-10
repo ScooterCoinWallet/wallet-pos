@@ -40,6 +40,7 @@ public:
     }
 };
 
+// PQ verifies are deliberately not cached: weight bounds their count and the PQ harness documents their measured cost.
 class CachingTransactionSignatureChecker : public TransactionSignatureChecker
 {
 private:

@@ -4,7 +4,10 @@
 
 #include <chainparams.h>
 #include <chainparamsbase.h>
+#include <init.h>
 #include <script/interpreter.h>
+#include <script/sign.h>
+#include <script/signingprovider.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
 #include <test/util/transaction_utils.h>
@@ -419,6 +422,36 @@ BOOST_AUTO_TEST_CASE(cross_form_signature_replay)
     }
 }
 
+BOOST_AUTO_TEST_CASE(nonconsensus_profile_verification)
+{
+    // BasicTestingSetup selects main, whose enabled set is {ML-DSA-65}. The
+    // generic completeness and signrawtransaction paths must recognize a fully
+    // signed spend of that profile and still reject the disabled profile.
+    for (const auto& profile : PqProfiles()) {
+        const bool enabled = profile.id == PQ_PROFILE_ID_MLDSA65;
+        const TestPqKey key = MakeTestKey(profile);
+        const CScript effective = PqScript(profile.id, key.pubkey);
+        for (const auto& form : Forms(effective)) {
+            const CMutableTransaction credit = BuildCreditingTransaction(form.prevout, TEST_AMOUNT);
+            CMutableTransaction tx = BuildSpendingTransaction(form.scriptSig, CScriptWitness(), CTransaction(credit));
+            const valtype signature = SignPq(tx, effective, key);
+            tx.vin[0].scriptWitness = Witness({ProfileItem(profile.id), key.pubkey, signature});
+
+            const SignatureData extracted = DataFromTransaction(tx, 0, credit.vout[0]);
+            BOOST_CHECK_MESSAGE(extracted.complete == enabled,
+                                form.name << " " << profile.name << " generic completeness");
+
+            std::map<COutPoint, Coin> coins;
+            coins[tx.vin[0].prevout] = Coin(credit.vout[0], 1, false, false);
+            FillableSigningProvider provider;
+            std::map<int, std::string> input_errors;
+            BOOST_CHECK_MESSAGE(SignTransaction(tx, &provider, coins, SIGHASH_ALL, input_errors) == enabled,
+                                form.name << " " << profile.name << " generic signing");
+            BOOST_CHECK_EQUAL(input_errors.empty(), enabled);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(coinstake_classification)
 {
     // Classification is by the effective v1/32 program, so the stake ban, the
@@ -489,6 +522,46 @@ BOOST_AUTO_TEST_CASE(pqprofile_option)
     // Outside regtest the deployment stays unscheduled.
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+}
+
+BOOST_AUTO_TEST_CASE(pqprofile_datadir_guard)
+{
+    const fs::path datadir = GetDataDir() / "pqprofile-guard";
+    BOOST_REQUIRE(fs::create_directories(datadir));
+    const uint32_t bit44 = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA44);
+    const uint32_t bit65 = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA65);
+    std::string error;
+
+    // First start stores the selected set, and the same selection can restart.
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, false, error));
+    BOOST_CHECK(error.empty());
+    BOOST_CHECK(fs::exists(datadir / PQ_PROFILE_DATADIR_FILENAME));
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, false, error));
+
+    // A different profile cannot reinterpret already connected blocks, and a
+    // failed comparison leaves the original marker untouched.
+    BOOST_CHECK(!CheckPqProfileDatadir(datadir, bit44, false, error));
+    BOOST_CHECK(error.find("mldsa65") != std::string::npos);
+    BOOST_CHECK(error.find("mldsa44") != std::string::npos);
+    BOOST_CHECK(error.find("-reindex") != std::string::npos);
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, false, error));
+
+    // Once reindexing has started, the requested set replaces the marker and
+    // becomes the only accepted selection on subsequent ordinary starts.
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit44, true, error));
+    BOOST_CHECK(error.empty());
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit44, false, error));
+    BOOST_CHECK(!CheckPqProfileDatadir(datadir, bit65, false, error));
+
+    // Corruption also fails closed, with reindex as the explicit recovery path.
+    {
+        fsbridge::ofstream marker(datadir / PQ_PROFILE_DATADIR_FILENAME, std::ios::out | std::ios::trunc);
+        marker << "not-a-profile-marker\n";
+    }
+    BOOST_CHECK(!CheckPqProfileDatadir(datadir, bit44, false, error));
+    BOOST_CHECK(error.find("-reindex") != std::string::npos);
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, true, error));
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, false, error));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

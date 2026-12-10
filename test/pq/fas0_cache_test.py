@@ -149,7 +149,7 @@ def prove_import_invalidation(key_b, secret_a, secret_b, parent, child, proof):
                  text="already revealed or used", wallet_name=name)
 
 
-def prove_out_of_order_insert(secret_a, secret_b, parent, child, proof):
+def prove_out_of_order_insert(key_b, secret_a, secret_b, parent, child, proof):
     name = "cache-order"
     create_blank_wallet(name)
     named_rpc(name, "importprivkey", secret_a, "ordered-a", False)
@@ -221,7 +221,7 @@ def main():
     tip, parent, child, proof, bare, multisig, multisig_proof = make_fixtures(tip, owned, key_a, key_b)
 
     prove_import_invalidation(key_b, secret_a, secret_b, parent, child, proof)
-    prove_out_of_order_insert(secret_a, secret_b, parent, child, proof)
+    prove_out_of_order_insert(key_b, secret_a, secret_b, parent, child, proof)
     prove_partial_multisig_and_warning(secret_b, bare, multisig, multisig_proof)
     prove_unfunded_message_destination(key_b)
 

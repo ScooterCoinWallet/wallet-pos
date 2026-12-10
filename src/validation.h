@@ -139,6 +139,9 @@ struct BlockHasher
 };
 
 extern RecursiveMutex cs_main;
+
+// Call under the same chain lock used to construct and submit a wallet transaction.
+bool IsPqMldsaActive() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 extern CBlockPolicyEstimator feeEstimator;
 extern CTxMemPool mempool;
 typedef std::unordered_map<uint256, CBlockIndex*, BlockHasher> BlockMap;

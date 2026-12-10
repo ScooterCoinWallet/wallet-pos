@@ -146,6 +146,8 @@ template <class T>
 uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr);
 
 bool IsPqWitnessScript(const CScript& script);
+valtype PqMldsa44Program(const valtype& pubkey);
+uint256 PqMldsa44SignatureHash(const uint256& bip143);
 
 class BaseSignatureChecker
 {

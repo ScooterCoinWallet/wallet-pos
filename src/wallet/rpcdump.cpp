@@ -579,6 +579,7 @@ UniValue importwallet(const JSONRPCRequest& request)
         pwallet->chain().showProgress(strprintf("%s " + _("Importing...").translated, pwallet->GetDisplayName()), 0, false); // show progress dialog in GUI
         std::vector<std::tuple<CKey, int64_t, bool, std::string>> keys;
         std::vector<std::pair<CScript, int64_t>> scripts;
+        std::vector<PqWalletKey> pq_keys;
         while (file.good()) {
             pwallet->chain().showProgress("", std::max(1, std::min(50, (int)(((double)file.tellg() / (double)nFilesize) * 100))), false);
             std::string line;
@@ -590,6 +591,18 @@ UniValue importwallet(const JSONRPCRequest& request)
             boost::split(vstr, line, boost::is_any_of(" "));
             if (vstr.size() < 2)
                 continue;
+            if (vstr[0] == "pq01") {
+                if (vstr.size() != 3 || vstr[1].size() != 2 * 1312 || vstr[2].size() != 2 * 2560 ||
+                    !IsHex(vstr[1]) || !IsHex(vstr[2])) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid profile 01 PQ key in wallet dump");
+                }
+                auto secret = ParseHex(vstr[2]);
+                pq_keys.push_back({ParseHex(vstr[1]), CPrivKey(secret.begin(), secret.end())});
+                memory_cleanse(secret.data(), secret.size());
+                memory_cleanse(&vstr[2][0], vstr[2].size());
+                memory_cleanse(&line[0], line.size());
+                continue;
+            }
             CKey key = DecodeSecret(vstr[0]);
             if (key.IsValid()) {
                 int64_t nTime = ParseISO8601DateTime(vstr[1]);
@@ -616,6 +629,14 @@ UniValue importwallet(const JSONRPCRequest& request)
             }
         }
         file.close();
+        if (!pq_keys.empty()) {
+            for (auto& key : pq_keys) {
+                if (!pwallet->AddPqKey(std::move(key))) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Could not import profile 01 PQ wallet key");
+                }
+            }
+            nTimeBegin = 0; // PQ records do not encode birth time; rescan from genesis.
+        }
         // We now know whether we are importing private keys, so we can error if private keys are disabled
         if (keys.size() > 0 && pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
             pwallet->chain().showProgress("", 100, false); // hide progress dialog in GUI
@@ -850,8 +871,14 @@ UniValue dumpwallet(const JSONRPCRequest& request)
         }
     }
     file << "\n";
+    for (const auto& entry : pwallet->GetPqKeys()) {
+        auto secret = HexStr(entry.second.secret);
+        file << "pq01 " << HexStr(entry.second.pubkey) << ' ' << secret << '\n';
+        memory_cleanse(&secret[0], secret.size());
+    }
     file << "# End of dump\n";
     file.close();
+    if (!file) throw JSONRPCError(RPC_WALLET_ERROR, "Failed to write wallet dump");
 
     UniValue reply(UniValue::VOBJ);
     reply.pushKV("filename", filepath.string());

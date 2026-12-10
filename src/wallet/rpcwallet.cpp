@@ -4,6 +4,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <amount.h>
+#include <chainparams.h>
+#include <coins.h>
 #include <core_io.h>
 #include <interfaces/chain.h>
 #include <key_io.h>
@@ -26,6 +28,7 @@
 #include <util/system.h>
 #include <util/url.h>
 #include <util/vector.h>
+#include <validation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/feebumper.h>
 #include <wallet/rpcwallet.h>
@@ -357,6 +360,80 @@ static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet 
     }
     pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */);
     return tx;
+}
+
+static UniValue getnewpqaddress(const JSONRPCRequest& request)
+{
+    const auto wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet.get(), request.fHelp)) return NullUniValue;
+    RPCHelpMan{"getnewpqaddress", "\nCreate a synthetic ML-DSA-44 address for isolated regtest.", {},
+        RPCResult{RPCResult::Type::STR, "", "The new witness v1 address."}, RPCExamples{""}}.Check(request);
+
+    LOCK(wallet->cs_wallet);
+    CTxDestination dest;
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || wallet->IsCrypted() ||
+        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ keys require an unencrypted private-key regtest wallet");
+    }
+    if (!wallet->GeneratePqAddress(dest)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Could not create and save PQ key");
+    }
+    return EncodeDestination(dest);
+}
+
+static UniValue spendpqoutput(const JSONRPCRequest& request)
+{
+    const auto wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet.get(), request.fHelp)) return NullUniValue;
+    RPCHelpMan{"spendpqoutput", "\nSpend one confirmed regtest PQ output to a legacy address.",
+        {{"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Funding transaction ID."},
+         {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Funding output index."},
+         {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Legacy destination."},
+         {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Fee deducted from the output."}},
+        RPCResult{RPCResult::Type::STR_HEX, "", "The spending transaction ID."}, RPCExamples{""}}.Check(request);
+
+    wallet->BlockUntilSyncedToCurrentChain();
+    auto chain_lock = wallet->chain().lock();
+    LOCK(wallet->cs_wallet);
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !IsPqMldsaActive()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet payments require ACTIVE");
+    }
+    if (wallet->IsCrypted() || !wallet->GetBroadcastTransactions() || wallet->m_wallet_unlock_staking_only) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ spending requires an unlocked regtest wallet with broadcasting enabled");
+    }
+    const auto index = request.params[1].get_int64();
+    if (index < 0 || index > std::numeric_limits<uint32_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid funding output index");
+    }
+    const COutPoint outpoint(ParseHashV(request.params[0], "txid"), index);
+    const auto dest = DecodeDestination(request.params[2].get_str());
+    if (!IsValidDestination(dest) || boost::get<WitnessUnknown>(&dest)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "A legacy destination is required");
+    }
+    const auto fee = AmountFromValue(request.params[3]);
+    const auto* funding = wallet->GetWalletTx(outpoint.hash);
+    if (!funding || funding->GetDepthInMainChain() < 1 || outpoint.n >= funding->tx->vout.size() ||
+        wallet->IsLockedCoin(outpoint.hash, outpoint.n) || wallet->IsSpent(outpoint.hash, outpoint.n)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Funding output is missing, unconfirmed, locked or spent");
+    }
+    const auto& prevout = funding->tx->vout[outpoint.n];
+    if (fee <= 0 || fee >= prevout.nValue || fee > wallet->m_default_max_tx_fee) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ transaction fee");
+    }
+
+    CMutableTransaction tx;
+    tx.vin.emplace_back(outpoint);
+    tx.vout.emplace_back(prevout.nValue - fee, GetScriptForDestination(dest));
+    if (!wallet->SignPqInput(tx, prevout)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "No usable key for this PQ output");
+    }
+    auto signed_tx = MakeTransactionRef(std::move(tx));
+    std::string error;
+    if (!wallet->chain().broadcastTransaction(signed_tx, wallet->m_default_max_tx_fee, true, error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, error);
+    }
+    // The usual validation callbacks add the spend to wallet history on admission.
+    return signed_tx->GetHash().GetHex();
 }
 
 static UniValue sendtoaddress(const JSONRPCRequest& request)
@@ -4393,6 +4470,8 @@ static const CRPCCommand commands[] =
     { "wallet",             "removeprunedfunds",                &removeprunedfunds,             {"txid"} },
     { "wallet",             "rescanblockchain",                 &rescanblockchain,              {"start_height", "stop_height"} },
     { "wallet",             "sendmany",                         &sendmany,                      {"dummy","amounts","minconf","comment","subtractfeefrom","replaceable","conf_target","estimate_mode"} },
+    { "wallet",             "getnewpqaddress",                    &getnewpqaddress,                {} },
+    { "wallet",             "spendpqoutput",                      &spendpqoutput,                 {"txid","vout","address","fee"} },
     { "wallet",             "sendtoaddress",                    &sendtoaddress,                 {"address","amount","comment","comment_to","subtractfeefromamount","replaceable","conf_target","estimate_mode","avoid_reuse"} },
     { "wallet",             "sethdseed",                        &sethdseed,                     {"newkeypool","seed"} },
     { "wallet",             "setlabel",                         &setlabel,                      {"address","label"} },

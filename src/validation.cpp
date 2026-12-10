@@ -1970,6 +1970,12 @@ static bool PqActiveAfter(const CBlockIndex* prev, const Consensus::Params& para
            VersionBitsState(prev, params, Consensus::DEPLOYMENT_PQ_MLDSA, versionbitscache) == ThresholdState::ACTIVE;
 }
 
+bool IsPqMldsaActive()
+{
+    AssertLockHeld(cs_main);
+    return PqActiveAfter(::ChainActive().Tip(), Params().GetConsensus());
+}
+
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& consensusparams) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     AssertLockHeld(cs_main);
 

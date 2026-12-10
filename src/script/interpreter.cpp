@@ -1392,14 +1392,27 @@ bool GenericTransactionSignatureChecker<T>::CheckPqSignature(const valtype& sign
     // BIP143 SIGHASH_ALL binds the outpoints, sequence, outputs, amount and
     // complete native scriptPubKey. Domain and implied profile are also signed.
     const auto bip143 = SignatureHash(spentScript, *txTo, nIn, SIGHASH_ALL, amount, SigVersion::WITNESS_V0, txdata);
+    const auto sighash = PqMldsa44SignatureHash(bip143);
+    return OQS_SIG_ml_dsa_44_verify(sighash.begin(), sighash.size(), signature.data(),
+                                    signature.size(), pubkey.data()) == OQS_SUCCESS;
+}
+
+uint256 PqMldsa44SignatureHash(const uint256& bip143)
+{
     CHash256 hasher;
     hasher.Write(PQ_SIGHASH_DOMAIN, sizeof(PQ_SIGHASH_DOMAIN) - 1);
     hasher.Write(&PQ_PROFILE_MLDSA44, 1);
     hasher.Write(bip143.begin(), bip143.size());
     uint256 sighash;
     hasher.Finalize(sighash.begin());
-    return OQS_SIG_ml_dsa_44_verify(sighash.begin(), sighash.size(), signature.data(),
-                                    signature.size(), pubkey.data()) == OQS_SUCCESS;
+    return sighash;
+}
+
+valtype PqMldsa44Program(const valtype& pubkey)
+{
+    valtype program(PQ_PROGRAM_BYTES);
+    CSHA256().Write(&PQ_PROFILE_MLDSA44, 1).Write(pubkey.data(), pubkey.size()).Finalize(program.data());
+    return program;
 }
 
 template <class T>
@@ -1571,9 +1584,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             if (stack.size() != 2 || stack[0].size() != PQ_PUBKEY_BYTES || stack[1].size() != PQ_SIGNATURE_BYTES) {
                 return set_error(serror, SCRIPT_ERR_PQ_WITNESS_SHAPE);
             }
-            unsigned char committed[PQ_PROGRAM_BYTES];
-            CSHA256().Write(&PQ_PROFILE_MLDSA44, 1).Write(stack[0].data(), stack[0].size()).Finalize(committed);
-            if (!std::equal(program.begin(), program.end(), committed)) {
+            if (program != PqMldsa44Program(stack[0])) {
                 return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_COMMITMENT);
             }
             if (!checker.CheckPqSignature(stack[1], stack[0], *spentScript)) {

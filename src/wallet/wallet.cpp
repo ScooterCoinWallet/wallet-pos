@@ -7,6 +7,7 @@
 
 #include <amount.h>
 #include <chain.h>
+#include <chainparams.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <fs.h>
@@ -38,6 +39,10 @@
 #include <assert.h>
 
 #include <boost/algorithm/string/replace.hpp>
+
+extern "C" {
+#include <oqs/sig_ml_dsa.h>
+}
 
 const std::map<uint64_t,std::string> WALLET_FLAG_CAVEATS{
     {WALLET_FLAG_AVOID_REUSE,
@@ -586,6 +591,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK(cs_wallet);
+        if (!m_pq_keys.empty()) return false;
         mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(*database);
         if (!encrypted_batch->TxnBegin()) {
@@ -1271,6 +1277,10 @@ isminetype CWallet::IsMine(const CTxDestination& dest) const
 
 isminetype CWallet::IsMine(const CScript& script) const
 {
+    if (IsPqWitnessScript(script)) {
+        LOCK(cs_wallet);
+        if (m_pq_keys.count(script)) return ISMINE_SPENDABLE;
+    }
     isminetype result = ISMINE_NO;
     for (const auto& spk_man_pair : m_spk_managers) {
         result = std::max(result, spk_man_pair.second->IsMine(script));
@@ -2320,6 +2330,8 @@ void CWallet::AvailableCoins(interfaces::Chain::Lock& locked_chain, std::vector<
             bool solvable = provider ? IsSolvable(*provider, wtx.tx->vout[i].scriptPubKey) : false;
             bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable));
 
+            // Listed as wallet-owned, but spendable only through the dedicated PQ RPC.
+            if (IsPqWitnessScript(wtx.tx->vout[i].scriptPubKey)) spendable = solvable = false;
             vCoins.push_back(COutput(&wtx, i, nDepth, spendable, solvable, safeTx, (coinControl && coinControl->fAllowWatchOnly)));
 
             // Checks the sum amount of all UTXO's.
@@ -2364,6 +2376,10 @@ void CWallet::AvailableCoinsForStaking(interfaces::Chain::Lock& locked_chain, st
         for (unsigned int i = 0; i < pcoin->tx->vout.size(); i++) {
             if (!IsSpent(wtxid, i)) {
                 isminetype mine = IsMine(pcoin->tx->vout[i]);
+                if (mine != ISMINE_NO && IsPqWitnessScript(pcoin->tx->vout[i].scriptPubKey)) {
+                    LogPrint(BCLog::COINSTAKE, "Skipping mature PQ wallet output %s:%u for staking\n", wtxid.ToString(), i);
+                    continue;
+                }
                 if (mine != ISMINE_NO && !IsLockedCoin((*it).first, i) && (pcoin->tx->vout[i].nValue > 0)) {
                     std::vector<valtype> solutions;
                     auto whichtype = Solver(pcoin->tx->vout[i].scriptPubKey, solutions);
@@ -2990,6 +3006,14 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
     ReserveDestination reservedest(this, change_type);
     int nChangePosRequest = nChangePosInOut;
     unsigned int nSubtractFeeFromAmount = 0;
+    if (Params().NetworkIDString() == CBaseChainParams::REGTEST &&
+        (std::any_of(vecSend.begin(), vecSend.end(), [](const CRecipient& recipient) {
+            return IsPqWitnessScript(recipient.scriptPubKey);
+        }) || IsPqWitnessScript(GetScriptForDestination(coin_control.destChange))) &&
+        !IsPqMldsaActive()) {
+        strFailReason = "PQ wallet payments require ACTIVE";
+        return false;
+    }
     for (const auto& recipient : vecSend)
     {
         if (nValue < 0 || recipient.nAmount < 0)
@@ -3622,6 +3646,79 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
     }
 }
 
+static CScript PqWalletScript(const valtype& pubkey)
+{
+    return CScript() << OP_1 << PqMldsa44Program(pubkey);
+}
+
+static bool ValidPqWalletKey(const PqWalletKey& key)
+{
+    if (key.pubkey.size() != OQS_SIG_ml_dsa_44_length_public_key ||
+        key.secret.size() != OQS_SIG_ml_dsa_44_length_secret_key) return false;
+
+    const unsigned char message[] = "ScooterCoin/PQWallet/key-check";
+    valtype signature(OQS_SIG_ml_dsa_44_length_signature);
+    size_t size = 0;
+    return OQS_SIG_ml_dsa_44_sign(signature.data(), &size, message, sizeof(message) - 1,
+                                 key.secret.data()) == OQS_SUCCESS &&
+           size == signature.size() &&
+           OQS_SIG_ml_dsa_44_verify(message, sizeof(message) - 1, signature.data(), size,
+                                   key.pubkey.data()) == OQS_SUCCESS;
+}
+
+bool CWallet::LoadPqKey(PqWalletKey key)
+{
+    AssertLockHeld(cs_wallet);
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !ValidPqWalletKey(key)) return false;
+    auto script = PqWalletScript(key.pubkey);
+    return m_pq_keys.emplace(std::move(script), std::move(key)).second;
+}
+
+bool CWallet::AddPqKey(PqWalletKey key)
+{
+    AssertLockHeld(cs_wallet);
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || IsCrypted() ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || !ValidPqWalletKey(key)) return false;
+    auto script = PqWalletScript(key.pubkey);
+    auto existing = m_pq_keys.find(script);
+    if (existing != m_pq_keys.end()) return existing->second.secret == key.secret;
+    if (!WalletBatch(*database).WritePqKey(key)) return false;
+    m_pq_keys.emplace(std::move(script), std::move(key));
+    MarkDirty();
+    return true;
+}
+
+bool CWallet::GeneratePqAddress(CTxDestination& dest)
+{
+    AssertLockHeld(cs_wallet);
+    PqWalletKey key{valtype(OQS_SIG_ml_dsa_44_length_public_key), CPrivKey(OQS_SIG_ml_dsa_44_length_secret_key)};
+    if (OQS_SIG_ml_dsa_44_keypair(key.pubkey.data(), key.secret.data()) != OQS_SUCCESS ||
+        !ExtractDestination(PqWalletScript(key.pubkey), dest)) return false;
+    return AddPqKey(std::move(key));
+}
+
+const std::map<CScript, PqWalletKey>& CWallet::GetPqKeys() const
+{
+    AssertLockHeld(cs_wallet);
+    return m_pq_keys;
+}
+
+bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout) const
+{
+    AssertLockHeld(cs_wallet);
+    if (tx.vin.size() != 1) return false;
+    auto it = m_pq_keys.find(prevout.scriptPubKey);
+    if (it == m_pq_keys.end()) return false;
+    const auto bip143 = SignatureHash(prevout.scriptPubKey, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
+    const auto sighash = PqMldsa44SignatureHash(bip143);
+    valtype signature(OQS_SIG_ml_dsa_44_length_signature);
+    size_t size = 0;
+    if (OQS_SIG_ml_dsa_44_sign(signature.data(), &size, sighash.begin(), sighash.size(),
+                              it->second.secret.data()) != OQS_SUCCESS || size != signature.size()) return false;
+    tx.vin.front().scriptWitness.stack = {it->second.pubkey, std::move(signature)};
+    return true;
+}
+
 DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
 {
     // Even if we don't use this lock in this function, we want to preserve
@@ -3633,6 +3730,9 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
 
     fFirstRunRet = false;
     DBErrors nLoadWalletRet = WalletBatch(*database,"cr+").LoadWallet(this);
+    if (!m_pq_keys.empty() && (IsCrypted() || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS))) {
+        return DBErrors::CORRUPT;
+    }
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
         if (database->Rewrite("\x04pool"))

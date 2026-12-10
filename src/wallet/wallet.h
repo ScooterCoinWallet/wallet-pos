@@ -628,6 +628,7 @@ class WalletRescanReserver; //forward declarations for ScanForWalletTransactions
  */
 class CWallet final : public WalletStorage, public interfaces::Chain::Notifications
 {
+    std::map<CScript, PqWalletKey> m_pq_keys GUARDED_BY(cs_wallet);
 private:
     CKeyingMaterial vMasterKey GUARDED_BY(cs_wallet);
 
@@ -1095,6 +1096,11 @@ public:
     CAmount GetChange(const CTransaction& tx) const;
     void chainStateFlushed(const CBlockLocator& loc) override;
 
+    bool GeneratePqAddress(CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool AddPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    const std::map<CScript, PqWalletKey>& GetPqKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool SignPqInput(CMutableTransaction& tx, const CTxOut& prevout) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     DBErrors LoadWallet(bool& fFirstRunRet);
     DBErrors ZapWalletTx(std::vector<CWalletTx>& vWtx);
     DBErrors ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256>& vHashOut) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

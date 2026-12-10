@@ -81,6 +81,13 @@ bool WalletBatch::EraseTx(uint256 hash)
     return EraseIC(std::make_pair(DBKeys::TX, hash));
 }
 
+static const std::string PQ_KEY_RECORD{"pqkey01"};
+
+bool WalletBatch::WritePqKey(const PqWalletKey& key)
+{
+    return WriteIC(std::make_pair(PQ_KEY_RECORD, key.pubkey), key.secret, false);
+}
+
 bool WalletBatch::WriteKeyMetadata(const CKeyMetadata& meta, const CPubKey& pubkey, const bool overwrite)
 {
     return WriteIC(std::make_pair(DBKeys::KEYMETA, pubkey), meta, overwrite);
@@ -213,6 +220,11 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             std::string strAddress;
             ssKey >> strAddress;
             ssValue >> pwallet->m_address_book[DecodeDestination(strAddress)].purpose;
+        } else if (strType == PQ_KEY_RECORD) {
+            PqWalletKey key;
+            ssKey >> key.pubkey;
+            ssValue >> key.secret;
+            return ssKey.empty() && ssValue.empty() && pwallet->LoadPqKey(std::move(key));
         } else if (strType == DBKeys::TX) {
             uint256 hash;
             ssKey >> hash;
@@ -425,7 +437,7 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 
 bool WalletBatch::IsKeyType(const std::string& strType)
 {
-    return (strType == DBKeys::KEY ||
+    return (strType == PQ_KEY_RECORD || strType == DBKeys::KEY ||
             strType == DBKeys::MASTER_KEY || strType == DBKeys::CRYPTED_KEY);
 }
 

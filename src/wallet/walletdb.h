@@ -172,6 +172,12 @@ public:
  * Optionally (on by default) it will flush to disk on close.
  * Every 1000 writes will automatically trigger a flush to disk.
  */
+// The database record name and dump marker both identify profile 0x01.
+struct PqWalletKey {
+    std::vector<unsigned char> pubkey;
+    CPrivKey secret;
+};
+
 class WalletBatch
 {
 private:
@@ -219,6 +225,7 @@ public:
     bool WriteTx(const CWalletTx& wtx);
     bool EraseTx(uint256 hash);
 
+    bool WritePqKey(const PqWalletKey& key);
     bool WriteKeyMetadata(const CKeyMetadata& meta, const CPubKey& pubkey, const bool overwrite);
     bool WriteKey(const CPubKey& vchPubKey, const CPrivKey& vchPrivKey, const CKeyMetadata &keyMeta);
     bool WriteCryptedKey(const CPubKey& vchPubKey, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata &keyMeta);

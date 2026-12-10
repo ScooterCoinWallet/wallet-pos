@@ -95,7 +95,7 @@ save_excerpts() {
         for node in U P fresh-U fresh-P A B; do
             log=$run_dir/$node/regtest/debug.log
             [[ -f $log ]] || continue
-            grep -E 'pqmldsa|ML-DSA-44|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
+            grep -E 'pqmldsa|ML-DSA-44|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
                 "$log" >"$run_dir/node-$node-excerpt.log" || true
         done
     else

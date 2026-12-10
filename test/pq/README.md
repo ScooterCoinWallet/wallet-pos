@@ -1,7 +1,8 @@
 # Isolated PQ regtest harness
 
-This directory contains the branch's native ML-DSA-44 regtest matrix. It uses
-only synthetic regtest keys and values. It is not a mainnet or testnet runner.
+This directory contains the branch's native and P2SH-wrapped ML-DSA-44
+regtest matrix. It uses only synthetic regtest keys and values. It is not a
+mainnet or testnet runner.
 The dedicated `test/pq` directory keeps this prototype separate from the stock
 functional runner while reusing `test/functional/test_framework` unchanged.
 
@@ -98,7 +99,7 @@ Expected successful output includes both unchanged suite summaries and zero
 leftover daemons after each suite and at exit:
 
 ```text
-SUMMARY 284/284 checks passed; exit=0
+SUMMARY 532/532 checks passed; exit=0
 SUMMARY 355/355 checks passed; exit=0
 pgrep: 0 daemons after consensus
 pgrep: 0 daemons after wallet
@@ -110,6 +111,26 @@ Logs and node excerpts are below `WORKDIR/SUITE/run/run-01`. Exit 0 requires all
 checks, RPC shutdown and daemon cleanup to pass. Test, isolation or cleanup
 failures return nonzero; usage errors return 2. An external `timeout` returns
 124, in which case rerun with another fresh workdir.
+
+## Consensus coverage
+
+The consensus suite retains the native 1B negative matrix and requires each
+invalid spend to fail with the mandatory script-verify reason. It then funds
+P2SH-wrapped v1/32 programs after ACTIVE and checks:
+
+- valid native and wrapped spends are accepted in blocks by both P and U;
+- all eleven native negative variants are also exercised in wrapped form, plus
+  a signature over the outer P2SH script instead of the effective redeem script;
+- P rejects every invalid wrapped block, U accepts it under the old
+  anyone-can-spend semantics, and upgraded stake reorgs it away;
+- after every reorg the wrapped input is unspent again on both nodes;
+- mixed classical+wrapped transactions require a valid PQ signature;
+- wrapped PQ outputs are rejected both as `prevoutStake` and as an extra
+  coinstake input. Both P and U reject the synthetic wrapped `prevoutStake`
+  fixture earlier during legacy block-signature recovery. For the extra-input
+  fixture, P reports the PQ coinstake ban while U accepts and then reorgs;
+- the original nodes, branch builders, and fresh U/P nodes synced from genesis
+  finish on the same tip with identical height and chainwork.
 
 `pos_softfork_test.py` remains importable as the shared synthetic staker. The
 old standalone 1A marker scenario is not a suite because its fixed-height `poc`

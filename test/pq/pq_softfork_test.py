@@ -73,10 +73,11 @@ def set_witness(tx, index, stack):
 
 
 class Block(base.PosBlock):
-    def __init__(self, prev, height, timestamp, stake, txs, tag, signal, kernel_script, extra):
+    def __init__(self, prev, height, timestamp, stake, txs, tag, signal, kernel_script, extra, input_overrides):
         self.version = 0x20000000 | (SIGNAL if signal else 0)
         self.kernel_script = kernel_script
         self.extra = extra
+        self.input_overrides = input_overrides or {}
         super().__init__(prev, height, timestamp, stake, txs, tag)
 
     def build(self):
@@ -93,7 +94,13 @@ class Block(base.PosBlock):
             total += more_amount
         subsidy = (150 * COIN) >> (self.height // 150)
         coinstake = base.make_tx(inputs, [(0, b""), (total + subsidy, P2PK)])
-        if any(not tx.wit.is_null() for tx in self.txs):
+        for input_index, (script_sig, witness) in self.input_overrides.items():
+            if script_sig is not None:
+                coinstake.vin[input_index].scriptSig = script_sig
+            if witness is not None:
+                set_witness(coinstake, input_index, witness)
+        coinstake.rehash()
+        if any(not tx.wit.is_null() for tx in [coinstake] + self.txs):
             root = base.merkle([0, 0] + [tx.calc_sha256(True) for tx in self.txs])
             commitment = hash256(ser_uint256(root) + ser_uint256(0))
             cb.vout.append(CTxOut(0, b"\x6a\x24\xaa\x21\xa9\xed" + commitment))
@@ -189,7 +196,7 @@ def deployment(status, node="P"):
             data["bip9"]["status"] == status, repr(data))
 
 
-def make_block(prev, height, tag, txs=(), signal=False, kernel=None, extra=None, kernel_script=P2PK):
+def make_block(prev, height, tag, txs=(), signal=False, kernel=None, extra=None, kernel_script=P2PK, input_overrides=None):
     stake = base.stake_pool.pop(0) if kernel is None else kernel
     parent = base.any_node("getblockheader", prev)
     now = max(base.last_time, parent["mediantime"], parent["time"]) // 16 * 16 + 16
@@ -203,10 +210,10 @@ def make_block(prev, height, tag, txs=(), signal=False, kernel=None, extra=None,
     base.set_time(now)
     for cfg in NODES.values():
         cfg["now"] = now
-    return Block(prev, height, now, stake, list(txs), tag, signal, kernel_script, extra)
+    return Block(prev, height, now, stake, list(txs), tag, signal, kernel_script, extra, input_overrides)
 
 
-def send_block(node, block, expected="active", reason=None):
+def send_block(node, block, expected="active", reason=None, mandatory=False):
     pos = (base.RUN / node / "regtest/debug.log").stat().st_size
     ack = base.deliver_block(node, block)
     status = base.block_status(node, block.hash)
@@ -220,6 +227,9 @@ def send_block(node, block, expected="active", reason=None):
     require(f"{node} {block.tag} is {expected}", status == expected)
     if reason:
         require(f"{node} {block.tag} reports {reason}", bool(relevant))
+    if mandatory:
+        require(f"{node} {block.tag} is a mandatory script failure",
+                any("mandatory-script-verify-flag-failed" in line for line in lines.splitlines()))
 
 
 def extend(prev, height, node, tag, txs=(), signal=False, agree_nodes=True, kernel=None):
@@ -262,6 +272,29 @@ def outpoint(tx, index):
 
 def unsigned_spend(coin, fee):
     return base.make_tx([(coin[0], coin[1], None)], [(coin[2] - fee, P2PK)])
+
+
+def p2sh_script(redeem):
+    # Use the same HASH160 primitive as CScriptID; some Python/OpenSSL builds
+    # do not expose RIPEMD-160 through hashlib.
+    encoded = subprocess.check_output([str(VERIFY_BENCH), "--p2sh", redeem.hex()], text=True, timeout=20).strip()
+    return CScript(bytes.fromhex(encoded))
+
+
+def wrapped_spend(coin, redeem, fee):
+    spend = unsigned_spend(coin, fee)
+    spend.vin[0].scriptSig = CScript([bytes(redeem)])
+    spend.rehash()
+    return spend
+
+
+def mixed_wrapped_spend(classical_coin, pq_coin, redeem, fee):
+    spend = base.make_tx(
+        [(classical_coin[0], classical_coin[1], P2PK), (pq_coin[0], pq_coin[1], None)],
+        [(classical_coin[2] + pq_coin[2] - fee, P2PK)])
+    spend.vin[1].scriptSig = CScript([bytes(redeem)])
+    spend.rehash()
+    return spend
 
 
 def measure(name, tx, got, script, amount):
@@ -460,7 +493,7 @@ def main():
         # Reuse that exact mature coin for the competing repair block at the same height.
         bad_stake = base.stake_pool.pop(0)
         bad = make_block(active, height + 1, label, (spend,), kernel=bad_stake)
-        send_block("P", bad, "invalid", reason)
+        send_block("P", bad, "invalid", reason, mandatory=True)
         send_block("U", bad)
         first = extend(active, height + 1, "P", f"repair-1-{i}", agree_nodes=False, kernel=bad_stake)
         active = extend(first, height + 2, "P", f"repair-2-{i}")
@@ -470,6 +503,172 @@ def main():
         for node in ("P", "U"):
             require(f"{node} restored input after {label}",
                     base.gettxout(node, prevout[0], prevout[1]) is not None)
+
+    # Fund native-equivalent P2SH-wrapped programs only after ACTIVE. Output 12
+    # uses profile 2 for the commitment failure; outputs 13-16 exercise mixed
+    # spends and both coinstake positions. Output 17 is the classical input.
+    wrapped_redeem = pq_script
+    wrapped_script = p2sh_script(wrapped_redeem)
+    wrong_profile_redeem = key.script(2)
+    wrong_profile_wrapped = p2sh_script(wrong_profile_redeem)
+    wrapped_outputs = [(COIN, wrapped_script)] * 12
+    wrapped_outputs.append((COIN, wrong_profile_wrapped))
+    wrapped_outputs += [(COIN, wrapped_script)] * 4
+    wrapped_outputs.append((COIN, P2PK))
+    wrapped_change = fund.vout[11].nValue - sum(value for value, _ in wrapped_outputs) - fee
+    wrapped_fund = base.make_tx([(fund.hash, 11, P2PK)],
+                                wrapped_outputs + [(wrapped_change, P2PK)])
+    pool(wrapped_fund, "wrapped PQ funding after ACTIVE", {"P": True, "U": True})
+    require("U admits wrapped PQ funding", rpc("U", "sendrawtransaction", ToHex(wrapped_fund)) == wrapped_fund.hash)
+    require("wrapped funding relays to P", base.relay_wait(wrapped_fund.hash, "P"))
+    height += 1
+    active = extend(active, height, "P", "wrapped-fund-active", (wrapped_fund,))
+    wrapped_fund_height = height
+    wrapped_fund_hash = active
+    for node in ("P", "U"):
+        require(f"{node} confirms wrapped PQ funding", base.gettxout(node, wrapped_fund.hash, 0) is not None)
+
+    # A valid wrapped spend uses the redeem script OP_1 <32> as its BIP143
+    # spent script. U must accept exactly the same block as P (soft-fork rule).
+    wrapped_valid = wrapped_spend(outpoint(wrapped_fund, 0), wrapped_redeem, fee)
+    set_witness(wrapped_valid, 0, key.witness(wrapped_valid, 0, wrapped_redeem, outpoint(wrapped_fund, 0)[2]))
+    wrapped_good = make_block(active, height + 1, "valid-wrapped-pq", (wrapped_valid,))
+    send_block("P", wrapped_good)
+    agree(wrapped_good.hash)
+    height, active = height + 1, wrapped_good.hash
+    for node in ("P", "U"):
+        require(f"{node} spent the valid wrapped input", base.gettxout(node, wrapped_fund.hash, 0) is None)
+    log(f"U and P accepted the same valid wrapped ML-DSA spend {wrapped_valid.hash}")
+
+    # Keep every native 1B negative variant in wrapped form, and add a signature
+    # over the outer P2SH script. The latter must not replace the effective
+    # redeem script in the PQ sighash.
+    wrapped_malformed = (
+        ("missing-signature", 1, "witness requires"),
+        ("wrong-signature", 2, "signature verification failed"),
+        ("wrong-key", 3, "key/profile does not match"),
+        ("wrong-length", 4, "witness requires"),
+        ("extra-item", 5, "witness requires"),
+        ("outer-script-signature", 6, "signature verification failed"),
+        ("altered-output", 7, "signature verification failed"),
+        ("wrong-signed-amount", 8, "signature verification failed"),
+        ("wrong-signed-script", 9, "signature verification failed"),
+        ("wrong-signed-profile", 10, "signature verification failed"),
+        ("classical-only", 11, "witness requires"),
+        ("wrong-profile", 12, "key/profile does not match"),
+    )
+    for i, (label, index, reason) in enumerate(wrapped_malformed, 1):
+        prevout = outpoint(wrapped_fund, index)
+        redeem = wrong_profile_redeem if label == "wrong-profile" else wrapped_redeem
+        outer = wrapped_fund.vout[index].scriptPubKey
+        spend = wrapped_spend(prevout, redeem, fee)
+        sign_script = outer if label == "outer-script-signature" else redeem
+        if label == "wrong-signed-script":
+            sign_script = alternate.script()
+        witness = key.witness(spend, 0, sign_script,
+                              prevout[2] + (label == "wrong-signed-amount"),
+                              profile=2 if label == "wrong-signed-profile" else PROFILE)
+        if label == "missing-signature":
+            witness = []
+        elif label == "wrong-signature":
+            sig = witness[1]
+            witness[1] = sig[:-1] + bytes([sig[-1] ^ 1])
+        elif label == "altered-output":
+            spend.vout[0].nValue -= 1
+        elif label == "wrong-key":
+            witness = alternate.witness(spend, 0, redeem, prevout[2])
+        elif label == "wrong-length":
+            witness[0] = witness[0][:-1]
+        elif label == "extra-item":
+            witness.append(b"classical")
+        elif label == "classical-only":
+            sighash = SegwitV0SignatureHash(redeem, spend, 0, SIGHASH_ALL, prevout[2])
+            witness = [base.PUB, base.KEY.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])]
+        set_witness(spend, 0, witness)
+        wrapped_label = f"wrapped-{label}"
+        pool(spend, wrapped_label, {"P": False, "U": False})
+        bad_stake = base.stake_pool.pop(0)
+        bad = make_block(active, height + 1, wrapped_label, (spend,), kernel=bad_stake)
+        send_block("P", bad, "invalid", reason, mandatory=True)
+        send_block("U", bad)
+        first = extend(active, height + 1, "P", f"wrapped-repair-1-{i}", agree_nodes=False, kernel=bad_stake)
+        active = extend(first, height + 2, "P", f"wrapped-repair-2-{i}")
+        height += 2
+        require(f"U reorganized away from {wrapped_label}", base.block_status("U", bad.hash) == "valid-fork")
+        require(f"P still marks {wrapped_label} invalid", base.block_status("P", bad.hash) == "invalid")
+        for node in ("P", "U"):
+            require(f"{node} restored wrapped input after {label}",
+                    base.gettxout(node, prevout[0], prevout[1]) is not None)
+
+    # A classical input cannot hide an invalid wrapped PQ input in the same tx.
+    classical_coin = outpoint(wrapped_fund, 17)
+    mixed_bad = mixed_wrapped_spend(classical_coin, outpoint(wrapped_fund, 13), wrapped_redeem, fee)
+    mixed_witness = key.witness(mixed_bad, 1, wrapped_redeem, outpoint(wrapped_fund, 13)[2])
+    mixed_witness[1] = mixed_witness[1][:-1] + bytes([mixed_witness[1][-1] ^ 1])
+    set_witness(mixed_bad, 1, mixed_witness)
+    pool(mixed_bad, "mixed classical and invalid wrapped PQ", {"P": False, "U": False})
+    mixed_stake = base.stake_pool.pop(0)
+    mixed_bad_block = make_block(active, height + 1, "mixed-invalid-wrapped", (mixed_bad,), kernel=mixed_stake)
+    send_block("P", mixed_bad_block, "invalid", "signature verification failed", mandatory=True)
+    send_block("U", mixed_bad_block)
+    first = extend(active, height + 1, "P", "mixed-repair-1", agree_nodes=False, kernel=mixed_stake)
+    active = extend(first, height + 2, "P", "mixed-repair-2")
+    height += 2
+    require("U reorganized away from mixed invalid wrapped spend",
+            base.block_status("U", mixed_bad_block.hash) == "valid-fork")
+    for node in ("P", "U"):
+        require(f"{node} restored mixed wrapped input", base.gettxout(node, wrapped_fund.hash, 13) is not None)
+        require(f"{node} restored mixed classical input", base.gettxout(node, classical_coin[0], classical_coin[1]) is not None)
+
+    mixed_good = mixed_wrapped_spend(classical_coin, outpoint(wrapped_fund, 14), wrapped_redeem, fee)
+    set_witness(mixed_good, 1, key.witness(mixed_good, 1, wrapped_redeem, outpoint(wrapped_fund, 14)[2]))
+    mixed_good_block = make_block(active, height + 1, "mixed-valid-wrapped", (mixed_good,))
+    send_block("P", mixed_good_block)
+    agree(mixed_good_block.hash)
+    height, active = height + 1, mixed_good_block.hash
+    for node in ("P", "U"):
+        require(f"{node} spent mixed valid wrapped input", base.gettxout(node, wrapped_fund.hash, 14) is None)
+        require(f"{node} spent mixed valid classical input", base.gettxout(node, classical_coin[0], classical_coin[1]) is None)
+
+    # Wrapped PQ is forbidden as an extra coinstake input even though the
+    # classical kernel is valid. U accepts under its old rules, then reorgs.
+    wrapped_extra = outpoint(wrapped_fund, 16)
+    base.stake_heights[wrapped_extra[:2]] = (wrapped_fund_height, wrapped_fund_hash)
+    wrapped_script_sig = CScript([bytes(wrapped_redeem)])
+    wrapped_coinstake = make_block(active, height + 1, "wrapped-pq-coinstake-extra",
+                                   extra=wrapped_extra, input_overrides={1: (wrapped_script_sig, [])})
+    pool(wrapped_coinstake.vtx[1], "wrapped coinstake cannot enter either mempool", {"P": False, "U": False})
+    send_block("P", wrapped_coinstake, "invalid", "bad-pqmldsa-coinstake-input")
+    send_block("U", wrapped_coinstake)
+    first = extend(active, height + 1, "P", "wrapped-stake-repair-1", agree_nodes=False)
+    active = extend(first, height + 2, "P", "wrapped-stake-repair-2")
+    height += 2
+    require("U reorganized away from the wrapped PQ coinstake",
+            base.block_status("U", wrapped_coinstake.hash) == "valid-fork")
+    for node in ("P", "U"):
+        require(f"{node} restored wrapped extra coinstake input",
+                base.gettxout(node, wrapped_extra[0], wrapped_extra[1]) is not None)
+
+    # The wrapped prevoutStake fixture is rejected by both nodes during legacy
+    # block-signature recovery before ConnectBlock can classify the input. The
+    # separate extra-input case above proves the PQ-specific coinstake ban.
+    wrapped_kernel_coin = outpoint(wrapped_fund, 15)
+    base.stake_heights[wrapped_kernel_coin[:2]] = (wrapped_fund_height, wrapped_fund_hash)
+    wrapped_kernel = make_block(active, height + 1, "wrapped-pq-kernel", kernel=wrapped_kernel_coin,
+                                kernel_script=None, input_overrides={0: (wrapped_script_sig, [])})
+    wrapped_probe = subprocess.check_output(
+        [str(VERIFY_BENCH), ToHex(wrapped_kernel.vtx[1]), wrapped_script.hex(), str(wrapped_kernel_coin[2]), "0"],
+        text=True, timeout=20).strip()
+    require("the exact wrapped PQ kernel script passes SCRIPT_VERIFY_NONE without a signature",
+            wrapped_probe.startswith("median_ns="), wrapped_probe)
+    send_block("P", wrapped_kernel, "unknown", "Failed signature check")
+    send_block("U", wrapped_kernel, "unknown", "Failed signature check")
+    first = extend(active, height + 1, "P", "wrapped-kernel-repair-1", agree_nodes=False)
+    active = extend(first, height + 2, "P", "wrapped-kernel-repair-2")
+    height += 2
+    for node in ("P", "U"):
+        require(f"{node} kept wrapped prevoutStake unspent",
+                base.gettxout(node, wrapped_kernel_coin[0], wrapped_kernel_coin[1]) is not None)
 
     kernel_coin = outpoint(fund, 1)
     base.stake_heights[kernel_coin[:2]] = (120, rpc("P", "getblockhash", 120))

@@ -116,6 +116,10 @@ enum
     // Making OP_CODESEPARATOR and FindAndDelete fail any non-segwit scripts
     //
     SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 16),
+
+    // TEST ONLY (PQ soft-fork PoC): a witness v1 program of 32 bytes must be spent
+    // with exactly one witness element equal to the fixed marker "poc".
+    SCRIPT_VERIFY_POC_V1_MARKER = (1U << 17),
 };
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError* serror);

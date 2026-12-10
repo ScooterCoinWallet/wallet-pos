@@ -1962,6 +1962,12 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // TEST ONLY (PQ soft-fork PoC): fixed activation height on the isolated regtest chain.
+    if (Params().NetworkIDString() == CBaseChainParams::REGTEST && pindex->nHeight >= 117 &&
+        (flags & SCRIPT_VERIFY_WITNESS)) {
+        flags |= SCRIPT_VERIFY_POC_V1_MARKER;
+    }
+
     return flags;
 }
 

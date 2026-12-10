@@ -1534,6 +1534,12 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
         }
+        if ((flags & SCRIPT_VERIFY_POC_V1_MARKER) && witversion == 1 && program.size() == 32) {
+            static const valtype marker{'p', 'o', 'c'};
+            if (stack.size() != 1 || stack[0] != marker) {
+                return set_error(serror, SCRIPT_ERR_POC_V1_MARKER);
+            }
+        }
         // Higher version witness scripts return true for future softfork compatibility
         return true;
     }

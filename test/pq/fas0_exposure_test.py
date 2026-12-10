@@ -183,9 +183,12 @@ def main():
 
     spend_destination = rpc("P", "getnewaddress", "spend-destination", "legacy")
     reveal_txid, reveal = sign_and_send(raw_tx(
-        [(fixture_txid, 2), (fixture_txid, 8)],
-        [(4 * COIN - FEE, script_for(spend_destination))]))
-    tip = confirm(tip, (reveal,))
+        [(fixture_txid, 2)],
+        [(2 * COIN - FEE, script_for(spend_destination))]))
+    sweep_reveal_txid, sweep_reveal = sign_and_send(raw_tx(
+        [(fixture_txid, 8)],
+        [(2 * COIN - FEE, script_for(spend_destination))]))
+    tip = confirm(tip, (reveal, sweep_reveal))
 
     # A new receipt to the already spent address must warn; a fresh address must not.
     debug = base.RUN / "P" / "regtest" / "debug.log"

@@ -91,18 +91,83 @@ do not set `LIBS` or `CXXFLAGS` manually. `--with-liboqs` requires an absolute
 install prefix produced by the helper. Linking fails if the required static
 library is absent.
 
-## Native and P2SH-wrapped witness programs
+## Witness profiles
 
-The regtest prototype applies the ML-DSA-44 rule to both native and
-P2SH-wrapped `OP_1 <32-byte program>` witness programs. In both forms the
-BIP143 spent script is the effective witness program itself: for a wrapped
-spend, that is the redeem script rather than the outer P2SH scriptPubKey. The
-normal P2SH hash and exact single-push scriptSig checks remain in force.
-Without `SCRIPT_VERIFY_PQ_MLDSA`, higher-version witness programs retain their
-old anyone-can-spend consensus semantics.
+A PQ spend of an `OP_1 <32-byte program>` output carries exactly three witness
+items, `[profile, pubkey, signature]`. `profile` is a single byte naming an
+entry of the profile table in `src/script/interpreter.cpp` (`PqProfiles()`),
+the only place that defines profile ids, liboqs algorithms and exact lengths:
 
-The C++ `pq_mldsa_tests` suite covers native and wrapped positive and negative
-cases. Build it with the same pinned liboqs prefix and wallet options, replacing
+| Byte   | Name      | Algorithm | Public key | Signature |
+|--------|-----------|-----------|------------|-----------|
+| `0x01` | `mldsa44` | ML-DSA-44 | 1312 B     | 2420 B    |
+| `0x02` | `mldsa65` | ML-DSA-65 | 1952 B     | 3309 B    |
+
+The program is `SHA256(profile || pubkey)`. The signed message is
+`SHA256d("ScooterCoin/PQWitness/v1" || profile || BIP143 SIGHASH_ALL hash)`.
+For profile `0x01` both are byte-identical to the earlier ML-DSA-44-only
+prototype; only the witness gained the explicit profile item.
+
+With `SCRIPT_VERIFY_PQ_MLDSA` the checks run in this order, each with its own
+script error: three stack items (`SCRIPT_ERR_PQ_WITNESS_STACK_SIZE`), a
+one-byte profile element (`SCRIPT_ERR_PQ_PROFILE_SIZE`), a known profile
+(`SCRIPT_ERR_PQ_PROFILE_UNKNOWN`), a profile enabled on this chain
+(`SCRIPT_ERR_PQ_PROFILE_DISABLED`), the profile's exact key and signature
+lengths (`SCRIPT_ERR_PQ_ELEMENT_SIZE`), the program commitment
+(`SCRIPT_ERR_PQ_PUBKEY_COMMITMENT`) and the ML-DSA signature
+(`SCRIPT_ERR_PQ_SIGNATURE`).
+
+### Enabled profiles
+
+`Consensus::Params::pqEnabledProfiles` holds the enabled set as a bitmask (bit
+n enables profile byte n). The interpreter receives it only as the script flags
+`SCRIPT_VERIFY_PQ_PROFILE_MLDSA44` and `SCRIPT_VERIFY_PQ_PROFILE_MLDSA65`,
+which validation derives from the consensus parameters in one place
+(`PqScriptFlagsAfter` in `src/validation.cpp`) whenever it sets
+`SCRIPT_VERIFY_PQ_MLDSA`. A caller that sets `SCRIPT_VERIFY_PQ_MLDSA` without
+profile flags enables no profile: every PQ spend then fails with
+`SCRIPT_ERR_PQ_PROFILE_DISABLED`, so a missing set can never default to all
+profiles. Because the profile flags are part of the script flags, the script
+execution cache also keys on the enabled set. The generic signing helpers in
+`src/script/sign.cpp` verify with `STANDARD_SCRIPT_VERIFY_FLAGS`, which carry
+no profile flags, so they cannot complete a PQ input; PQ inputs are signed by
+the wallet's own PQ path.
+
+On regtest the set is chosen per run with `-pqprofile=mldsa65|mldsa44`
+(default `mldsa65`); exactly one profile is enabled. An unknown value, a
+repeated option or any use on another chain is a startup error. Other chains
+keep the deployment unscheduled with `{ML-DSA-65}` as the set.
+`getblockchaininfo` reports the enabled profiles as
+`softforks.pqmldsa.pq_profiles`. The option is listed under `-help-debug`.
+
+### Native and P2SH-wrapped witness programs
+
+The same rule applies to native and P2SH-wrapped `OP_1 <32-byte program>`
+witness programs through the single `GetEffectiveWitnessProgram` path. In both
+forms the BIP143 spent script is the effective witness program itself: for a
+wrapped spend, that is the redeem script rather than the outer P2SH
+scriptPubKey. The normal P2SH hash and exact single-push scriptSig checks remain
+in force. Without `SCRIPT_VERIFY_PQ_MLDSA`, higher-version witness programs
+retain their old anyone-can-spend consensus semantics, so the rule only
+tightens.
+
+The coinstake and stake-prevout ban, the pre-ACTIVE mempool guard and the
+reorg cleanup classify a spend by its effective v1/32 program, not by the
+witness, so they cover every profile byte in native and wrapped form alike.
+
+### Standardness
+
+Policy does not limit v1 witness items: the per-item (80 B), item-count and
+script-size limits in `IsWitnessStandard` apply only to P2WSH (witness v0,
+32-byte program), and `MAX_SCRIPT_ELEMENT_SIZE` applies only to executed v0
+witness scripts. A native one-input, one-output ML-DSA-65 spend weighs about 5,650 weight
+units (376 for the base transaction plus 5,272 witness bytes),
+far below `MAX_STANDARD_TX_WEIGHT` (400,000). The wrapped scriptSig is a
+35-byte push, below the 1,650-byte scriptSig limit.
+
+The C++ `pq_mldsa_tests` suite covers both profiles, native and wrapped,
+positive and negative cases, unknown and cross-profile witnesses, and the
+`-pqprofile` parsing. Build it with the same pinned liboqs prefix and wallet options, replacing
 `--disable-tests` with `--enable-tests`, then run
 `src/test/test_bitcoin --run_test=pq_mldsa_tests`.
 

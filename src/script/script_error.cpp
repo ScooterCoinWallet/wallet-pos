@@ -71,12 +71,20 @@ const char* ScriptErrorString(const ScriptError serror)
             return "NOPx reserved for soft-fork upgrades";
         case SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM:
             return "Witness version reserved for soft-fork upgrades";
-        case SCRIPT_ERR_PQ_WITNESS_SHAPE:
-            return "ML-DSA-44 witness requires one 1312-byte key and one 2420-byte signature";
+        case SCRIPT_ERR_PQ_WITNESS_STACK_SIZE:
+            return "PQ witness requires exactly three items: profile, public key and signature";
+        case SCRIPT_ERR_PQ_PROFILE_SIZE:
+            return "PQ witness requires a profile element of exactly one byte";
+        case SCRIPT_ERR_PQ_PROFILE_UNKNOWN:
+            return "PQ witness profile is unknown";
+        case SCRIPT_ERR_PQ_PROFILE_DISABLED:
+            return "PQ witness profile is not enabled on this chain";
+        case SCRIPT_ERR_PQ_ELEMENT_SIZE:
+            return "PQ witness requires the exact public key and signature lengths of its profile";
         case SCRIPT_ERR_PQ_PUBKEY_COMMITMENT:
-            return "ML-DSA-44 key/profile does not match the witness program";
+            return "PQ profile/public key does not match the witness program";
         case SCRIPT_ERR_PQ_SIGNATURE:
-            return "ML-DSA-44 signature verification failed";
+            return "PQ signature verification failed";
         case SCRIPT_ERR_PUBKEYTYPE:
             return "Public key is neither compressed or uncompressed";
         case SCRIPT_ERR_CLEANSTACK:
@@ -104,4 +112,20 @@ const char* ScriptErrorString(const ScriptError serror)
         default: break;
     }
     return "unknown error";
+}
+
+bool IsPqScriptError(const ScriptError serror)
+{
+    switch (serror) {
+    case SCRIPT_ERR_PQ_WITNESS_STACK_SIZE:
+    case SCRIPT_ERR_PQ_PROFILE_SIZE:
+    case SCRIPT_ERR_PQ_PROFILE_UNKNOWN:
+    case SCRIPT_ERR_PQ_PROFILE_DISABLED:
+    case SCRIPT_ERR_PQ_ELEMENT_SIZE:
+    case SCRIPT_ERR_PQ_PUBKEY_COMMITMENT:
+    case SCRIPT_ERR_PQ_SIGNATURE:
+        return true;
+    default:
+        return false;
+    }
 }

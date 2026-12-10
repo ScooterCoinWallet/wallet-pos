@@ -81,6 +81,12 @@ struct Params {
     uint32_t nRuleChangeActivationThreshold;
     uint32_t nMinerConfirmationWindow;
     BIP9Deployment vDeployments[MAX_VERSION_BITS_DEPLOYMENTS];
+    /**
+     * PQ witness profiles accepted once DEPLOYMENT_PQ_MLDSA is ACTIVE, as a set:
+     * bit n enables witness profile byte n (see PqProfiles() in
+     * script/interpreter.h). Zero enables no profile, so every PQ spend fails.
+     */
+    uint32_t pqEnabledProfiles{0};
     /** Proof of work parameters */
     uint256 powLimit;
     bool fPowAllowMinDifficultyBlocks;

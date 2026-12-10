@@ -12,7 +12,10 @@
 #include <protocol.h>
 
 #include <memory>
+#include <string>
 #include <vector>
+
+class ArgsManager;
 
 struct SeedSpec6 {
     uint8_t addr[16];
@@ -127,5 +130,16 @@ const CChainParams &Params();
  * @throws std::runtime_error when the chain is not supported.
  */
 void SelectParams(const std::string& chain);
+
+/** Default regtest PQ witness profile name (see PqProfiles()). */
+static const char* const DEFAULT_PQ_PROFILE = "mldsa65";
+
+/**
+ * Parse -pqprofile into a consensus enabled-profile mask with exactly one
+ * profile. Without the option this is DEFAULT_PQ_PROFILE.
+ * @throws std::runtime_error for an unknown value, a repeated option, or any
+ *         use on a chain other than regtest.
+ */
+uint32_t ParsePqProfileArgs(const ArgsManager& args, const std::string& chain);
 
 #endif // BITCOIN_CHAINPARAMS_H

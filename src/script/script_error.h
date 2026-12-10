@@ -54,7 +54,12 @@ typedef enum ScriptError_t
     /* softfork safeness */
     SCRIPT_ERR_DISCOURAGE_UPGRADABLE_NOPS,
     SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM,
-    SCRIPT_ERR_PQ_WITNESS_SHAPE,
+    /* PQ witness rule, in check order */
+    SCRIPT_ERR_PQ_WITNESS_STACK_SIZE,
+    SCRIPT_ERR_PQ_PROFILE_SIZE,
+    SCRIPT_ERR_PQ_PROFILE_UNKNOWN,
+    SCRIPT_ERR_PQ_PROFILE_DISABLED,
+    SCRIPT_ERR_PQ_ELEMENT_SIZE,
     SCRIPT_ERR_PQ_PUBKEY_COMMITMENT,
     SCRIPT_ERR_PQ_SIGNATURE,
 
@@ -77,5 +82,8 @@ typedef enum ScriptError_t
 #define SCRIPT_ERR_LAST SCRIPT_ERR_ERROR_COUNT
 
 const char* ScriptErrorString(const ScriptError error);
+
+/** True for every error raised by the PQ witness rule (SCRIPT_VERIFY_PQ_MLDSA). */
+bool IsPqScriptError(const ScriptError error);
 
 #endif // BITCOIN_SCRIPT_SCRIPT_ERROR_H

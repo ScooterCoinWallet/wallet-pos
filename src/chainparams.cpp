@@ -8,6 +8,7 @@
 #include <chainparamsseeds.h>
 #include <consensus/merkle.h>
 #include <consensus/consensus.h>
+#include <script/interpreter.h>
 #include <tinyformat.h>
 #include <util/system.h>
 #include <util/strencodings.h>
@@ -85,6 +86,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
+        // The PQ deployment is never scheduled here (nTimeout 0). The profile set
+        // only matters if a future deployment activates it.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, 0};
+        consensus.pqEnabledProfiles = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA65);
 
         consensus.SCOOTRewardMatchStep = 40000;
         consensus.SCOOTRewardMatchHeight = 3 * consensus.SCOOTRewardMatchStep;
@@ -215,6 +220,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
+        // The PQ deployment is never scheduled here (nTimeout 0). The profile set
+        // only matters if a future deployment activates it.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, 0};
+        consensus.pqEnabledProfiles = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA65);
 
         // The best chain should have at least this much work.
         consensus.nMinimumChainWork = uint256S("0x0000000000000000000000000000000000000000000000000000000000000000");
@@ -312,6 +321,8 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         // Regtest PoC only. Other networks leave this deployment unscheduled.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, Consensus::BIP9Deployment::NO_TIMEOUT};
+        // Exactly one PQ witness profile, selected by -pqprofile (default ML-DSA-65).
+        consensus.pqEnabledProfiles = ParsePqProfileArgs(args, CBaseChainParams::REGTEST);
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 
@@ -422,6 +433,26 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
     }
 }
 
+uint32_t ParsePqProfileArgs(const ArgsManager& args, const std::string& chain)
+{
+    const PqProfile* profile = GetPqProfileByName(DEFAULT_PQ_PROFILE);
+    assert(profile);
+    if (args.IsArgSet("-pqprofile")) {
+        if (chain != CBaseChainParams::REGTEST) {
+            throw std::runtime_error("-pqprofile is only supported on regtest");
+        }
+        const std::vector<std::string> values = args.GetArgs("-pqprofile");
+        if (values.size() != 1) {
+            throw std::runtime_error("-pqprofile requires exactly one value");
+        }
+        profile = GetPqProfileByName(values.front());
+        if (!profile) {
+            throw std::runtime_error(strprintf("Invalid -pqprofile value '%s' (allowed: %s)", values.front(), PqProfileNames()));
+        }
+    }
+    return PqProfileMaskBit(profile->id);
+}
+
 static std::unique_ptr<const CChainParams> globalChainParams;
 
 const CChainParams &Params() {
@@ -431,6 +462,8 @@ const CChainParams &Params() {
 
 std::unique_ptr<const CChainParams> CreateChainParams(const std::string& chain)
 {
+    // Rejects -pqprofile outside regtest and invalid values before any chain is used.
+    ParsePqProfileArgs(gArgs, chain);
     if (chain == CBaseChainParams::MAIN)
         return std::unique_ptr<CChainParams>(new CMainParams());
     else if (chain == CBaseChainParams::TESTNET)

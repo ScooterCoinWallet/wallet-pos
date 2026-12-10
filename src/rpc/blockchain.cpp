@@ -24,6 +24,7 @@
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <script/descriptor.h>
+#include <script/interpreter.h>
 #include <streams.h>
 #include <sync.h>
 #include <txdb.h>
@@ -1267,6 +1268,21 @@ static void BIP9SoftForkDescPushBack(UniValue& softforks, const std::string &nam
         rv.pushKV("height", since_height);
     }
     rv.pushKV("active", ThresholdState::ACTIVE == thresholdState);
+    if (id == Consensus::DEPLOYMENT_PQ_MLDSA) {
+        // Witness profiles accepted by this node once the deployment is active.
+        UniValue profiles(UniValue::VARR);
+        for (const auto& profile : PqProfiles()) {
+            if ((consensusParams.pqEnabledProfiles & PqProfileMaskBit(profile.id)) == 0) continue;
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("id", (int)profile.id);
+            entry.pushKV("name", profile.name);
+            entry.pushKV("algorithm", profile.algorithm);
+            entry.pushKV("pubkey_size", (uint64_t)profile.pubkey_size);
+            entry.pushKV("signature_size", (uint64_t)profile.signature_size);
+            profiles.push_back(entry);
+        }
+        rv.pushKV("pq_profiles", profiles);
+    }
 
     softforks.pushKV(name, rv);
 }
@@ -1316,6 +1332,17 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
                                 }},
                                 {RPCResult::Type::NUM, "height", "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
                                 {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
+                                {RPCResult::Type::ARR, "pq_profiles", "enabled PQ witness profiles (only for \"pqmldsa\")",
+                                {
+                                    {RPCResult::Type::OBJ, "", "",
+                                    {
+                                        {RPCResult::Type::NUM, "id", "witness profile byte"},
+                                        {RPCResult::Type::STR, "name", "profile name, as used by -pqprofile"},
+                                        {RPCResult::Type::STR, "algorithm", "signature algorithm"},
+                                        {RPCResult::Type::NUM, "pubkey_size", "exact public key length in bytes"},
+                                        {RPCResult::Type::NUM, "signature_size", "exact signature length in bytes"},
+                                    }},
+                                }},
                             }},
                         }},
                         {RPCResult::Type::STR, "warnings", "any network and blockchain warnings"},

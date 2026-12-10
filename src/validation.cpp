@@ -315,6 +315,9 @@ bool CheckSequenceLocks(const CTxMemPool& pool, const CTransaction& tx, int flag
 // Returns the script flags which should be checked for a given block
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& chainparams);
 static bool PqActiveAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+static unsigned int PqScriptFlagsAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** SCRIPT_VERIFY_PQ_MLDSA and every profile flag; cleared before applying chain-derived PQ flags. */
+static constexpr unsigned int PQ_SCRIPT_FLAGS_MASK = SCRIPT_VERIFY_PQ_MLDSA | SCRIPT_VERIFY_PQ_PROFILE_MASK;
 
 static bool HasPqOutput(const CTransaction& tx)
 {
@@ -968,8 +971,8 @@ bool MemPoolAccept::PolicyScriptChecks(ATMPArgs& args, Workspace& ws, Precompute
 
     TxValidationState &state = args.m_state;
 
-    unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS & ~SCRIPT_VERIFY_PQ_MLDSA;
-    if (PqActiveAfter(::ChainActive().Tip(), Params().GetConsensus())) scriptVerifyFlags |= SCRIPT_VERIFY_PQ_MLDSA;
+    unsigned int scriptVerifyFlags = (STANDARD_SCRIPT_VERIFY_FLAGS & ~PQ_SCRIPT_FLAGS_MASK) |
+                                     PqScriptFlagsAfter(::ChainActive().Tip(), Params().GetConsensus());
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -1014,8 +1017,8 @@ bool MemPoolAccept::ConsensusScriptChecks(ATMPArgs& args, Workspace& ws, Precomp
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
     unsigned int currentBlockScriptVerifyFlags = GetBlockScriptFlags(::ChainActive().Tip(), chainparams.GetConsensus());
-    currentBlockScriptVerifyFlags &= ~SCRIPT_VERIFY_PQ_MLDSA;
-    if (PqActiveAfter(::ChainActive().Tip(), chainparams.GetConsensus())) currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_PQ_MLDSA;
+    currentBlockScriptVerifyFlags &= ~PQ_SCRIPT_FLAGS_MASK;
+    currentBlockScriptVerifyFlags |= PqScriptFlagsAfter(::ChainActive().Tip(), chainparams.GetConsensus());
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags, txdata)) {
         return error("%s: BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s",
                 __func__, hash.ToString(), state.ToString());
@@ -1670,9 +1673,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState &state, const C
             check.swap(pvChecks->back());
         } else if (!check()) {
             const auto scriptError = check.GetScriptError();
-            const bool pqFailure = scriptError == SCRIPT_ERR_PQ_WITNESS_SHAPE ||
-                                   scriptError == SCRIPT_ERR_PQ_PUBKEY_COMMITMENT ||
-                                   scriptError == SCRIPT_ERR_PQ_SIGNATURE;
+            const bool pqFailure = IsPqScriptError(scriptError);
             if ((flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) && !pqFailure) {
                 // Check whether the failure was caused by a
                 // non-mandatory script verification check, such as
@@ -1985,6 +1986,18 @@ static bool PqActiveAfter(const CBlockIndex* prev, const Consensus::Params& para
            VersionBitsState(prev, params, Consensus::DEPLOYMENT_PQ_MLDSA, versionbitscache) == ThresholdState::ACTIVE;
 }
 
+/**
+ * PQ script flags for a block whose parent is prev: none before ACTIVE, else the
+ * PQ rule plus exactly the profiles enabled in the consensus parameters. This is
+ * the only place that turns the consensus profile set into script flags, so an
+ * unset profile set enables no profile and every PQ spend fails closed.
+ */
+static unsigned int PqScriptFlagsAfter(const CBlockIndex* prev, const Consensus::Params& params)
+{
+    if (!PqActiveAfter(prev, params)) return 0;
+    return SCRIPT_VERIFY_PQ_MLDSA | PqProfileScriptFlags(params.pqEnabledProfiles);
+}
+
 bool IsPqMldsaActive()
 {
     AssertLockHeld(cs_main);
@@ -2021,8 +2034,8 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
         flags |= SCRIPT_VERIFY_WITNESS;
     }
 
-    if ((flags & SCRIPT_VERIFY_WITNESS) && PqActiveAfter(pindex->pprev, consensusparams)) {
-        flags |= SCRIPT_VERIFY_PQ_MLDSA;
+    if (flags & SCRIPT_VERIFY_WITNESS) {
+        flags |= PqScriptFlagsAfter(pindex->pprev, consensusparams);
     }
 
     // Start enforcing the DERSIG (BIP66) rule

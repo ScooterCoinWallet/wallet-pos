@@ -13,18 +13,21 @@
 #include <uint256.h>
 
 extern "C" {
+#include <oqs/sig.h>
 #include <oqs/sig_ml_dsa.h>
 }
 
 namespace {
 
-constexpr unsigned char PQ_PROFILE_MLDSA44 = 0x01;
-constexpr size_t PQ_PUBKEY_BYTES = 1312;
-constexpr size_t PQ_SIGNATURE_BYTES = 2420;
 constexpr size_t PQ_PROGRAM_BYTES = 32;
+constexpr size_t PQ_WITNESS_ITEMS = 3;
 constexpr unsigned char PQ_SIGHASH_DOMAIN[] = "ScooterCoin/PQWitness/v1";
-static_assert(PQ_PUBKEY_BYTES == OQS_SIG_ml_dsa_44_length_public_key, "ML-DSA-44 public key size");
-static_assert(PQ_SIGNATURE_BYTES == OQS_SIG_ml_dsa_44_length_signature, "ML-DSA-44 signature size");
+
+template <OQS_STATUS (*Verify)(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*)>
+bool OqsVerify(const unsigned char* message, size_t message_len, const unsigned char* signature, size_t signature_len, const unsigned char* pubkey)
+{
+    return Verify(message, message_len, signature, signature_len, pubkey) == OQS_SUCCESS;
+}
 
 inline bool set_success
 (ScriptError* ret)
@@ -1387,34 +1390,95 @@ bool GenericTransactionSignatureChecker<T>::VerifySignature(const std::vector<un
 }
 
 template <class T>
-bool GenericTransactionSignatureChecker<T>::CheckPqSignature(const valtype& signature, const valtype& pubkey, const CScript& spentScript) const
+bool GenericTransactionSignatureChecker<T>::CheckPqSignature(const PqProfile& profile, const valtype& signature, const valtype& pubkey, const CScript& spentScript) const
 {
     // BIP143 SIGHASH_ALL binds the outpoints, sequence, outputs, amount and
     // effective witness program. For a P2SH-wrapped spend this is the redeem
-    // script (OP_1 <32>), not the outer P2SH scriptPubKey. Native spends retain
-    // the original 1B sighash bytes. Domain and implied profile are also signed.
+    // script (OP_1 <32>), not the outer P2SH scriptPubKey. The domain and the
+    // witness profile byte are also signed, so a signature made under one
+    // profile never verifies under another.
+    if (signature.size() != profile.signature_size || pubkey.size() != profile.pubkey_size) return false;
     const auto bip143 = SignatureHash(spentScript, *txTo, nIn, SIGHASH_ALL, amount, SigVersion::WITNESS_V0, txdata);
-    const auto sighash = PqMldsa44SignatureHash(bip143);
-    return OQS_SIG_ml_dsa_44_verify(sighash.begin(), sighash.size(), signature.data(),
-                                    signature.size(), pubkey.data()) == OQS_SUCCESS;
+    const auto sighash = PqSignatureHash(profile.id, bip143);
+    return profile.verify(sighash.begin(), sighash.size(), signature.data(), signature.size(), pubkey.data());
 }
 
-uint256 PqMldsa44SignatureHash(const uint256& bip143)
+const std::vector<PqProfile>& PqProfiles()
+{
+    static_assert(OQS_SIG_ml_dsa_44_length_public_key == 1312 && OQS_SIG_ml_dsa_44_length_signature == 2420, "ML-DSA-44 sizes");
+    static_assert(OQS_SIG_ml_dsa_65_length_public_key == 1952 && OQS_SIG_ml_dsa_65_length_signature == 3309, "ML-DSA-65 sizes");
+    static const std::vector<PqProfile> profiles{
+        {PQ_PROFILE_ID_MLDSA44, "mldsa44", OQS_SIG_alg_ml_dsa_44,
+         OQS_SIG_ml_dsa_44_length_public_key, OQS_SIG_ml_dsa_44_length_signature,
+         SCRIPT_VERIFY_PQ_PROFILE_MLDSA44, OqsVerify<OQS_SIG_ml_dsa_44_verify>},
+        {PQ_PROFILE_ID_MLDSA65, "mldsa65", OQS_SIG_alg_ml_dsa_65,
+         OQS_SIG_ml_dsa_65_length_public_key, OQS_SIG_ml_dsa_65_length_signature,
+         SCRIPT_VERIFY_PQ_PROFILE_MLDSA65, OqsVerify<OQS_SIG_ml_dsa_65_verify>},
+    };
+    return profiles;
+}
+
+const PqProfile* GetPqProfile(unsigned char id)
+{
+    for (const auto& profile : PqProfiles()) {
+        if (profile.id == id) return &profile;
+    }
+    return nullptr;
+}
+
+const PqProfile* GetPqProfileByName(const std::string& name)
+{
+    for (const auto& profile : PqProfiles()) {
+        if (name == profile.name) return &profile;
+    }
+    return nullptr;
+}
+
+std::string PqProfileNames()
+{
+    std::string names;
+    for (const auto& profile : PqProfiles()) {
+        if (!names.empty()) names += ", ";
+        names += profile.name;
+    }
+    return names;
+}
+
+unsigned int PqProfileScriptFlags(uint32_t enabled_profile_mask)
+{
+    unsigned int flags = 0;
+    for (const auto& profile : PqProfiles()) {
+        if (enabled_profile_mask & PqProfileMaskBit(profile.id)) flags |= profile.script_flag;
+    }
+    return flags;
+}
+
+uint256 PqSignatureHash(unsigned char profile_id, const uint256& bip143)
 {
     CHash256 hasher;
     hasher.Write(PQ_SIGHASH_DOMAIN, sizeof(PQ_SIGHASH_DOMAIN) - 1);
-    hasher.Write(&PQ_PROFILE_MLDSA44, 1);
+    hasher.Write(&profile_id, 1);
     hasher.Write(bip143.begin(), bip143.size());
     uint256 sighash;
     hasher.Finalize(sighash.begin());
     return sighash;
 }
 
-valtype PqMldsa44Program(const valtype& pubkey)
+valtype PqProgram(unsigned char profile_id, const valtype& pubkey)
 {
     valtype program(PQ_PROGRAM_BYTES);
-    CSHA256().Write(&PQ_PROFILE_MLDSA44, 1).Write(pubkey.data(), pubkey.size()).Finalize(program.data());
+    CSHA256().Write(&profile_id, 1).Write(pubkey.data(), pubkey.size()).Finalize(program.data());
     return program;
+}
+
+uint256 PqMldsa44SignatureHash(const uint256& bip143)
+{
+    return PqSignatureHash(PQ_PROFILE_ID_MLDSA44, bip143);
+}
+
+valtype PqMldsa44Program(const valtype& pubkey)
+{
+    return PqProgram(PQ_PROFILE_ID_MLDSA44, pubkey);
 }
 
 template <class T>
@@ -1579,6 +1643,45 @@ bool IsPqWitnessScript(const CScript& script)
     return script.size() == PQ_PROGRAM_BYTES + 2 && script[0] == OP_1 && script[1] == PQ_PROGRAM_BYTES;
 }
 
+/**
+ * PQ witness rule for a v1/32 program, native or P2SH-wrapped (spentScript is
+ * the effective OP_1 <32> program in both cases). The witness is exactly
+ * [profile, pubkey, signature]. Checks run in a fixed order and each failure
+ * has its own error: stack size, profile element size, known profile, enabled
+ * profile, exact element lengths, program commitment, signature. Fixed lengths
+ * and three items allow at most one PQ verification per input, so block weight
+ * bounds the aggregate verification count.
+ */
+static bool VerifyPqWitness(Span<const valtype> stack, const valtype& program, unsigned int flags, const BaseSignatureChecker& checker, const CScript& spentScript, ScriptError* serror)
+{
+    if (stack.size() != PQ_WITNESS_ITEMS) {
+        return set_error(serror, SCRIPT_ERR_PQ_WITNESS_STACK_SIZE);
+    }
+    const valtype& profileItem = stack[0];
+    const valtype& pubkey = stack[1];
+    const valtype& signature = stack[2];
+    if (profileItem.size() != 1) {
+        return set_error(serror, SCRIPT_ERR_PQ_PROFILE_SIZE);
+    }
+    const PqProfile* profile = GetPqProfile(profileItem[0]);
+    if (profile == nullptr) {
+        return set_error(serror, SCRIPT_ERR_PQ_PROFILE_UNKNOWN);
+    }
+    if ((flags & profile->script_flag) == 0) {
+        return set_error(serror, SCRIPT_ERR_PQ_PROFILE_DISABLED);
+    }
+    if (pubkey.size() != profile->pubkey_size || signature.size() != profile->signature_size) {
+        return set_error(serror, SCRIPT_ERR_PQ_ELEMENT_SIZE);
+    }
+    if (program != PqProgram(profile->id, pubkey)) {
+        return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_COMMITMENT);
+    }
+    if (!checker.CheckPqSignature(*profile, signature, pubkey, spentScript)) {
+        return set_error(serror, SCRIPT_ERR_PQ_SIGNATURE);
+    }
+    return true;
+}
+
 static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, const std::vector<unsigned char>& program, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, const CScript* spentScript = nullptr)
 {
     CScript scriptPubKey;
@@ -1610,18 +1713,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         }
     } else {
         if ((flags & SCRIPT_VERIFY_PQ_MLDSA) && spentScript && IsPqWitnessScript(*spentScript)) {
-            // Fixed v1 limits: two exact-size elements and at most one PQ verification
-            // per input. The block weight then bounds the aggregate verification count.
-            if (stack.size() != 2 || stack[0].size() != PQ_PUBKEY_BYTES || stack[1].size() != PQ_SIGNATURE_BYTES) {
-                return set_error(serror, SCRIPT_ERR_PQ_WITNESS_SHAPE);
-            }
-            if (program != PqMldsa44Program(stack[0])) {
-                return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_COMMITMENT);
-            }
-            if (!checker.CheckPqSignature(stack[1], stack[0], *spentScript)) {
-                return set_error(serror, SCRIPT_ERR_PQ_SIGNATURE);
-            }
-            return true;
+            return VerifyPqWitness(stack, program, flags, checker, *spentScript, serror);
         }
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);

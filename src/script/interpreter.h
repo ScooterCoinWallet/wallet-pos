@@ -9,6 +9,7 @@
 #include <script/script_error.h>
 #include <primitives/transaction.h>
 
+#include <string>
 #include <vector>
 #include <stdint.h>
 
@@ -117,9 +118,19 @@ enum
     //
     SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 16),
 
-    // Enforce the regtest ML-DSA-44 profile for native and P2SH-wrapped v1/32 witness programs.
+    // Enforce the PQ witness rule for native and P2SH-wrapped v1/32 witness programs.
+    // Which profiles are accepted is selected by the SCRIPT_VERIFY_PQ_PROFILE_* flags.
     SCRIPT_VERIFY_PQ_MLDSA = (1U << 17),
+
+    // Enabled PQ witness profiles. These flags only have an effect together with
+    // SCRIPT_VERIFY_PQ_MLDSA. A PQ spend whose profile flag is absent fails with
+    // SCRIPT_ERR_PQ_PROFILE_DISABLED, so an empty profile set fails closed.
+    SCRIPT_VERIFY_PQ_PROFILE_MLDSA44 = (1U << 18),
+    SCRIPT_VERIFY_PQ_PROFILE_MLDSA65 = (1U << 19),
 };
+
+/** All SCRIPT_VERIFY_PQ_PROFILE_* flags, for clearing them. Never used to enable profiles. */
+static constexpr unsigned int SCRIPT_VERIFY_PQ_PROFILE_MASK = SCRIPT_VERIFY_PQ_PROFILE_MLDSA44 | SCRIPT_VERIFY_PQ_PROFILE_MLDSA65;
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError* serror);
 
@@ -152,13 +163,52 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
  */
 bool GetEffectiveWitnessProgram(const CScript& scriptPubKey, const CScript& scriptSig, CScript& effectiveScript);
 bool IsPqWitnessScript(const CScript& script);
+
+/**
+ * Post-quantum witness profile. A v1/32 PQ spend carries exactly three witness
+ * items [profile, pubkey, signature], where profile is a single byte naming an
+ * entry of this table. The program commits to SHA256(profile || pubkey) and the
+ * signature message commits to the same profile byte. This table is the only
+ * place that defines profile ids, algorithms and exact element lengths.
+ */
+struct PqProfile {
+    unsigned char id;            //!< Witness profile byte
+    const char* name;            //!< -pqprofile and RPC token
+    const char* algorithm;       //!< liboqs algorithm name
+    size_t pubkey_size;          //!< Exact public key length
+    size_t signature_size;       //!< Exact signature length
+    unsigned int script_flag;    //!< SCRIPT_VERIFY_PQ_PROFILE_* flag that enables this profile
+    bool (*verify)(const unsigned char* message, size_t message_len, const unsigned char* signature, size_t signature_len, const unsigned char* pubkey);
+};
+
+static constexpr unsigned char PQ_PROFILE_ID_MLDSA44 = 0x01;
+static constexpr unsigned char PQ_PROFILE_ID_MLDSA65 = 0x02;
+
+/** All known PQ witness profiles. */
+const std::vector<PqProfile>& PqProfiles();
+/** Return the profile with this witness byte, or nullptr if the byte is unknown. */
+const PqProfile* GetPqProfile(unsigned char id);
+/** Return the profile with this -pqprofile/RPC name, or nullptr if unknown. */
+const PqProfile* GetPqProfileByName(const std::string& name);
+/** Comma-separated list of known profile names, for help and error messages. */
+std::string PqProfileNames();
+/** Bit for a profile id in a consensus enabled-profile mask (bit n enables profile id n). */
+constexpr uint32_t PqProfileMaskBit(unsigned char id) { return id < 32 ? (uint32_t{1} << id) : 0; }
+/** Script flags enabling exactly the known profiles present in a consensus enabled-profile mask. */
+unsigned int PqProfileScriptFlags(uint32_t enabled_profile_mask);
+
+/** Witness program SHA256(profile || pubkey) for any profile byte, known or not. */
+valtype PqProgram(unsigned char profile_id, const valtype& pubkey);
+/** PQ signature message: SHA256d(domain || profile || BIP143 sighash). */
+uint256 PqSignatureHash(unsigned char profile_id, const uint256& bip143);
+/** Profile 0x01 (ML-DSA-44) shorthands kept for the prototype wallet. */
 valtype PqMldsa44Program(const valtype& pubkey);
 uint256 PqMldsa44SignatureHash(const uint256& bip143);
 
 class BaseSignatureChecker
 {
 public:
-    virtual bool CheckPqSignature(const valtype&, const valtype&, const CScript&) const
+    virtual bool CheckPqSignature(const PqProfile&, const valtype&, const valtype&, const CScript&) const
     {
         return false;
     }
@@ -196,7 +246,7 @@ protected:
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(&txdataIn) {}
-    bool CheckPqSignature(const valtype& signature, const valtype& pubkey, const CScript& spentScript) const override;
+    bool CheckPqSignature(const PqProfile& profile, const valtype& signature, const valtype& pubkey, const CScript& spentScript) const override;
     bool CheckSig(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;

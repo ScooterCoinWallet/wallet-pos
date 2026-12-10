@@ -674,8 +674,9 @@ bool LegacyScriptPubKeyMan::LoadCScript(const CScript& redeemScript)
         return true;
     }
 
+    const bool had_script = HaveCScript(CScriptID(redeemScript));
     const bool added = FillableSigningProvider::AddCScript(redeemScript);
-    if (added) m_storage.InvalidateExposureHistory();
+    if (added && !had_script) m_storage.InvalidateExposureHistory();
     return added;
 }
 
@@ -696,9 +697,10 @@ void LegacyScriptPubKeyMan::LoadScriptMetadata(const CScriptID& script_id, const
 bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pubkey)
 {
     LOCK(cs_KeyStore);
+    const bool had_key = HaveKey(pubkey.GetID());
     if (!m_storage.HasEncryptionKeys()) {
         const bool added = FillableSigningProvider::AddKeyPubKey(key, pubkey);
-        if (added) m_storage.InvalidateExposureHistory();
+        if (added && !had_key) m_storage.InvalidateExposureHistory();
         return added;
     }
 
@@ -715,7 +717,7 @@ bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pu
     if (!AddCryptedKey(pubkey, vchCryptedSecret)) {
         return false;
     }
-    m_storage.InvalidateExposureHistory();
+    if (!had_key) m_storage.InvalidateExposureHistory();
     return true;
 }
 
@@ -801,13 +803,13 @@ bool LegacyScriptPubKeyMan::LoadWatchOnly(const CScript &dest)
 bool LegacyScriptPubKeyMan::AddWatchOnlyInMem(const CScript &dest)
 {
     LOCK(cs_KeyStore);
-    setWatchOnly.insert(dest);
+    const bool added = setWatchOnly.insert(dest).second;
     CPubKey pubKey;
     if (ExtractPubKey(dest, pubKey)) {
         mapWatchKeys[pubKey.GetID()] = pubKey;
         ImplicitlyLearnRelatedKeyScripts(pubKey);
     }
-    m_storage.InvalidateExposureHistory();
+    if (added) m_storage.InvalidateExposureHistory();
     return true;
 }
 
@@ -1381,9 +1383,10 @@ bool LegacyScriptPubKeyMan::AddCScript(const CScript& redeemScript)
 
 bool LegacyScriptPubKeyMan::AddCScriptWithDB(WalletBatch& batch, const CScript& redeemScript)
 {
+    const bool had_script = HaveCScript(CScriptID(redeemScript));
     if (!FillableSigningProvider::AddCScript(redeemScript))
         return false;
-    m_storage.InvalidateExposureHistory();
+    if (!had_script) m_storage.InvalidateExposureHistory();
     if (batch.WriteCScript(Hash160(redeemScript), redeemScript)) {
         m_storage.UnsetBlankWalletFlag(batch);
         return true;

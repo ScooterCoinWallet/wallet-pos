@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import traceback
+from decimal import Decimal
 from pathlib import Path
 
 import pq_softfork_test as pq
@@ -81,7 +82,8 @@ def check_class_consistency(inventory):
         outputs = summary["outputs"]
         require(f"{name} class count and amount match its output list",
                 summary["count"] == len(outputs) and
-                summary["amount"] == sum(item["amount"] for item in outputs))
+                Decimal(str(summary["amount"])) == sum((Decimal(str(item["amount"])) for item in outputs), Decimal(0)),
+                repr(summary))
 
 
 def exposure_outputs(inventory):

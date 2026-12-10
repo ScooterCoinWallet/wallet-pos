@@ -83,6 +83,21 @@ do not set `LIBS` or `CXXFLAGS` manually. `--with-liboqs` requires an absolute
 install prefix produced by the helper. Linking fails if the required static
 library is absent.
 
+## Native and P2SH-wrapped witness programs
+
+The regtest prototype applies the ML-DSA-44 rule to both native and
+P2SH-wrapped `OP_1 <32-byte program>` witness programs. In both forms the
+BIP143 spent script is the effective witness program itself: for a wrapped
+spend, that is the redeem script rather than the outer P2SH scriptPubKey. The
+normal P2SH hash and exact single-push scriptSig checks remain in force.
+Without `SCRIPT_VERIFY_PQ_MLDSA`, higher-version witness programs retain their
+old anyone-can-spend consensus semantics.
+
+The C++ `pq_mldsa_tests` suite covers native and wrapped positive and negative
+cases. Build it with the same pinned liboqs prefix and wallet options, replacing
+`--disable-tests` with `--enable-tests`, then run
+`src/test/test_bitcoin --run_test=pq_mldsa_tests`.
+
 Run regtest nodes only with loopback binding, DNS seeding and discovery
 disabled, and explicit loopback-only peers inside `unshare -Urn`. Stop them via
 RPC and confirm that no daemon process remains.

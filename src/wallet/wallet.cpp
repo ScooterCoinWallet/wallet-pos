@@ -3707,9 +3707,12 @@ bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout) const
 {
     AssertLockHeld(cs_wallet);
     if (tx.vin.size() != 1) return false;
-    auto it = m_pq_keys.find(prevout.scriptPubKey);
+    CScript effectiveScript;
+    if (!GetEffectiveWitnessProgram(prevout.scriptPubKey, tx.vin.front().scriptSig, effectiveScript) ||
+        !IsPqWitnessScript(effectiveScript)) return false;
+    auto it = m_pq_keys.find(effectiveScript);
     if (it == m_pq_keys.end()) return false;
-    const auto bip143 = SignatureHash(prevout.scriptPubKey, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
+    const auto bip143 = SignatureHash(effectiveScript, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
     const auto sighash = PqMldsa44SignatureHash(bip143);
     valtype signature(OQS_SIG_ml_dsa_44_length_signature);
     size_t size = 0;

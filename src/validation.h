@@ -142,6 +142,8 @@ extern RecursiveMutex cs_main;
 
 // Call under the same chain lock used to construct and submit a wallet transaction.
 bool IsPqMldsaActive() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Classify native and revealed P2SH-wrapped PQ inputs, including coinstake. */
+bool IsPqMldsaSpend(const CTxOut& prevout, const CTxIn& input);
 extern CBlockPolicyEstimator feeEstimator;
 extern CTxMemPool mempool;
 typedef std::unordered_map<uint256, CBlockIndex*, BlockHasher> BlockMap;

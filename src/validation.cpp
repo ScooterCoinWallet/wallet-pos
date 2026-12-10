@@ -404,7 +404,7 @@ static void UpdateMempoolForReorg(DisconnectedBlockTransactions& disconnectpool,
             const auto& tx = entry.GetTx();
             if (HasPqOutput(tx) || std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
                     Coin coin;
-                    return view.GetCoin(in.prevout, coin) && IsPqWitnessScript(coin.out.scriptPubKey);
+                    return view.GetCoin(in.prevout, coin) && IsPqMldsaSpend(coin.out, in);
                 })) {
                 evict.push_back(entry.GetSharedTx());
             }
@@ -716,6 +716,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     CAmount nFees = 0;
     if (!Consensus::CheckTxInputs(tx, state, m_view, GetSpendHeight(m_view), nFees)) {
         return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), state.ToString());
+    }
+
+    // Once a redeem script is revealed, wrapped PQ spends need the same
+    // pre-ACTIVE policy guard as native spends. A bare P2SH hash cannot be
+    // classified before that revelation.
+    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
+        !PqActiveAfter(::ChainActive().Tip(), params) &&
+        std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
+            return IsPqMldsaSpend(m_view.AccessCoin(input.prevout).out, input);
+        })) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "pqmldsa-not-active");
     }
 
     // Check for non-standard pay-to-script-hash in inputs
@@ -1174,7 +1185,8 @@ bool CheckHeaderPoS(const CBlockHeader& block, const Consensus::Params& consensu
     CBlockIndex* pindexPrev = (*mi).second;
 
     // A header check can use the current UTXO view only for a direct extension.
-    // ConnectBlock independently enforces the ban against the correct branch view.
+    // It cannot reveal a P2SH redeem script, so ConnectBlock also checks the
+    // matching coinstake input. ConnectBlock uses the correct branch view.
     if (pindexPrev == ::ChainActive().Tip() && PqActiveAfter(pindexPrev, consensusParams) &&
         IsPqWitnessScript(::ChainstateActive().CoinsTip().AccessCoin(block.prevoutStake).out.scriptPubKey)) {
         return error("CheckHeaderPoS(): bad-pqmldsa-stake-prevout");
@@ -1976,6 +1988,13 @@ bool IsPqMldsaActive()
     return PqActiveAfter(::ChainActive().Tip(), Params().GetConsensus());
 }
 
+bool IsPqMldsaSpend(const CTxOut& prevout, const CTxIn& input)
+{
+    CScript effectiveScript;
+    return GetEffectiveWitnessProgram(prevout.scriptPubKey, input.scriptSig, effectiveScript) &&
+           IsPqWitnessScript(effectiveScript);
+}
+
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& consensusparams) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     AssertLockHeld(cs_main);
 
@@ -2197,12 +2216,25 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     if (block.IsProofOfStake() && PqActiveAfter(pindex->pprev, chainparams.GetConsensus())) {
         // Consult the UTXO view of this block's parent before any coinstake or
         // kernel script checks. CheckProofOfStake uses SCRIPT_VERIFY_NONE.
-        if (IsPqWitnessScript(view.AccessCoin(block.prevoutStake).out.scriptPubKey)) {
+        // The header alone cannot reveal a wrapped program, so use the matching
+        // coinstake input for prevoutStake as well as checking every input.
+        const CTxIn* stakeInput = nullptr;
+        if (block.vtx.size() > 1) {
+            for (const auto& input : block.vtx[1]->vin) {
+                if (input.prevout == block.prevoutStake) {
+                    stakeInput = &input;
+                    break;
+                }
+            }
+        }
+        const auto& stakePrevout = view.AccessCoin(block.prevoutStake).out;
+        if ((stakeInput && IsPqMldsaSpend(stakePrevout, *stakeInput)) ||
+            (!stakeInput && IsPqWitnessScript(stakePrevout.scriptPubKey))) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-stake-prevout");
         }
         if (block.vtx.size() > 1) {
             for (const auto& input : block.vtx[1]->vin) {
-                if (IsPqWitnessScript(view.AccessCoin(input.prevout).out.scriptPubKey)) {
+                if (IsPqMldsaSpend(view.AccessCoin(input.prevout).out, input)) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-coinstake-input");
                 }
             }

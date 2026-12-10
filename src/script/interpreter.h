@@ -117,7 +117,7 @@ enum
     //
     SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 16),
 
-    // Enforce the regtest ML-DSA-44 profile for native v1/32 witness programs.
+    // Enforce the regtest ML-DSA-44 profile for native and P2SH-wrapped v1/32 witness programs.
     SCRIPT_VERIFY_PQ_MLDSA = (1U << 17),
 };
 
@@ -145,6 +145,12 @@ static constexpr size_t WITNESS_V0_KEYHASH_SIZE = 20;
 template <class T>
 uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache = nullptr);
 
+/**
+ * Return the effective witness program for a native or P2SH-wrapped spend.
+ * For P2SH, the final scriptSig push supplies the redeem script; the outer
+ * scriptPubKey is never returned as the effective witness program.
+ */
+bool GetEffectiveWitnessProgram(const CScript& scriptPubKey, const CScript& scriptSig, CScript& effectiveScript);
 bool IsPqWitnessScript(const CScript& script);
 valtype PqMldsa44Program(const valtype& pubkey);
 uint256 PqMldsa44SignatureHash(const uint256& bip143);

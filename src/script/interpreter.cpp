@@ -1390,7 +1390,9 @@ template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckPqSignature(const valtype& signature, const valtype& pubkey, const CScript& spentScript) const
 {
     // BIP143 SIGHASH_ALL binds the outpoints, sequence, outputs, amount and
-    // complete native scriptPubKey. Domain and implied profile are also signed.
+    // effective witness program. For a P2SH-wrapped spend this is the redeem
+    // script (OP_1 <32>), not the outer P2SH scriptPubKey. Native spends retain
+    // the original 1B sighash bytes. Domain and implied profile are also signed.
     const auto bip143 = SignatureHash(spentScript, *txTo, nIn, SIGHASH_ALL, amount, SigVersion::WITNESS_V0, txdata);
     const auto sighash = PqMldsa44SignatureHash(bip143);
     return OQS_SIG_ml_dsa_44_verify(sighash.begin(), sighash.size(), signature.data(),
@@ -1543,6 +1545,35 @@ static bool ExecuteWitnessScript(const Span<const valtype>& stack_span, const CS
     return true;
 }
 
+bool GetEffectiveWitnessProgram(const CScript& scriptPubKey, const CScript& scriptSig, CScript& effectiveScript)
+{
+    int witnessversion;
+    std::vector<unsigned char> witnessprogram;
+    if (scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram)) {
+        effectiveScript = scriptPubKey;
+        return true;
+    }
+    if (!scriptPubKey.IsPayToScriptHash() || !scriptSig.IsPushOnly()) return false;
+
+    // Consensus checks the P2SH hash and the exact single-push scriptSig in
+    // VerifyScript. Classification deliberately examines the final push so the
+    // stake ban also recognizes a wrapped PQ prevout before script execution.
+    CScript::const_iterator pc = scriptSig.begin();
+    opcodetype opcode;
+    valtype redeemBytes;
+    bool haveRedeemScript = false;
+    while (pc != scriptSig.end()) {
+        if (!scriptSig.GetOp(pc, opcode, redeemBytes)) return false;
+        haveRedeemScript = true;
+    }
+    if (!haveRedeemScript) return false;
+
+    CScript redeemScript(redeemBytes.begin(), redeemBytes.end());
+    if (!redeemScript.IsWitnessProgram(witnessversion, witnessprogram)) return false;
+    effectiveScript = std::move(redeemScript);
+    return true;
+}
+
 bool IsPqWitnessScript(const CScript& script)
 {
     return script.size() == PQ_PROGRAM_BYTES + 2 && script[0] == OP_1 && script[1] == PQ_PROGRAM_BYTES;
@@ -1641,7 +1672,11 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                 // The scriptSig must be _exactly_ CScript(), otherwise we reintroduce malleability.
                 return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED);
             }
-            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, &scriptPubKey)) {
+            CScript effectiveWitnessProgram;
+            if (!GetEffectiveWitnessProgram(scriptPubKey, scriptSig, effectiveWitnessProgram)) {
+                return set_error(serror, SCRIPT_ERR_UNKNOWN_ERROR);
+            }
+            if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, &effectiveWitnessProgram)) {
                 return false;
             }
             // Bypass the cleanstack check at the end. The actual stack is obviously not clean
@@ -1686,7 +1721,11 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
                     // reintroduce malleability.
                     return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED_P2SH);
                 }
-                if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror)) {
+                CScript effectiveWitnessProgram;
+                if (!GetEffectiveWitnessProgram(scriptPubKey, scriptSig, effectiveWitnessProgram)) {
+                    return set_error(serror, SCRIPT_ERR_UNKNOWN_ERROR);
+                }
+                if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror, &effectiveWitnessProgram)) {
                     return false;
                 }
                 // Bypass the cleanstack check at the end. The actual stack is obviously not clean

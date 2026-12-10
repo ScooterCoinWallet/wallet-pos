@@ -153,7 +153,7 @@ def main():
     locked = rpc("P", "getnewaddress", "locked", "legacy")
     sweep = rpc("P", "getnewaddress", "sweep", "legacy")
     sweep_pub = bytes.fromhex(rpc("P", "getaddressinfo", sweep)["pubkey"])
-    sweep_hash = script_for(sweep)[2:22]
+    sweep_hash = script_for(sweep)[3:23]
     sweep_p2pk = CScript([sweep_pub, OP_CHECKSIG])
     sweep_p2pkh = CScript([OP_DUP, OP_HASH160, sweep_hash, OP_EQUALVERIFY, OP_CHECKSIG])
     sweep_p2wpkh = CScript([OP_0, sweep_hash])
@@ -162,7 +162,7 @@ def main():
     sweep_nested = script_for(nested_address)
     sweep_info = rpc("P", "getaddressinfo", sweep)
     require("sweep P2PKH script and private key are wallet-owned",
-            sweep_p2pkh == script_for(sweep) and sweep_info["ismine"] and sweep_info["spendable"], repr(sweep_info))
+            sweep_p2pkh == script_for(sweep) and sweep_info["ismine"] and sweep_info["solvable"] and not sweep_info["iswatchonly"], repr(sweep_info))
     extra_p2pk = CScript([bytes.fromhex(pubs["coinbase-p2pk"]), OP_CHECKSIG])
     multi_pub = rpc("P", "getaddressinfo", hidden)["pubkey"]
     bare_multisig = CScript(bytes.fromhex(rpc("P", "createmultisig", 1, [pubs["coinbase-p2pk"], multi_pub])["redeemScript"]))
@@ -241,7 +241,8 @@ def main():
     require("bare_multisig class reports the one raw fixture with its amount",
             class_map(inventory, "bare_multisig")["count"] == 1 and
             class_map(inventory, "bare_multisig")["amount"] == 2 and
-            class_map(inventory, "bare_multisig")["outputs"][0]["txid"] == fixture_txid)
+            class_map(inventory, "bare_multisig")["outputs"][0]["txid"] == fixture_txid,
+            repr(class_map(inventory, "bare_multisig")))
     require("revealed_key class detects address reuse after first spend",
             "revealed_key" in all_outputs[(fixture_txid, 3)]["classes"] and
             all_outputs[(fixture_txid, 3)]["revealed_by"] == reveal_txid)

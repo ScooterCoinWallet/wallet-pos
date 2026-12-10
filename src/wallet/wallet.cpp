@@ -4357,6 +4357,11 @@ bool CWallet::GetDestData(const CTxDestination &dest, const std::string &key, st
     return false;
 }
 
+bool CWallet::HasSignedMessage(const CTxDestination& dest) const
+{
+    return GetDestData(dest, "message_signed", nullptr);
+}
+
 std::vector<std::string> CWallet::GetDestValues(const std::string& prefix) const
 {
     std::vector<std::string> values;

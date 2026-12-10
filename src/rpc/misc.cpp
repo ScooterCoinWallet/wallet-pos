@@ -304,7 +304,8 @@ static UniValue verifymessage(const JSONRPCRequest& request)
 static UniValue signmessagewithprivkey(const JSONRPCRequest& request)
 {
             RPCHelpMan{"signmessagewithprivkey",
-                "\nSign a message with the private key of an address\n",
+                "\nSign a message with the private key of an address.\n"
+                "Warning: a compact recoverable signature reveals the public key. Do not sign with a key that protects funds; use a separate, empty identity key.\n",
                 {
                     {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "The private key to sign the message with."},
                     {"message", RPCArg::Type::STR, RPCArg::Optional::NO, "The message to create a signature of."},

@@ -595,21 +595,43 @@ static UniValue listaddressgroupings(const JSONRPCRequest& request)
     return jsonGroupings;
 }
 
+static bool HasUnspentOutput(const CWallet& wallet, const CTxDestination& dest)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    for (const auto& entry : wallet.mapWallet) {
+        const CWalletTx& wtx = entry.second;
+        if (wtx.GetDepthInMainChain() < 0) continue;
+        for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
+            CTxDestination output_dest;
+            if (ExtractDestination(wtx.tx->vout[i].scriptPubKey, output_dest) && output_dest == dest &&
+                !wallet.IsSpent(entry.first, i)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static UniValue signmessage(const JSONRPCRequest& request)
 {
     std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
-    const CWallet* const pwallet = wallet.get();
+    CWallet* const pwallet = wallet.get();
 
     if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) {
         return NullUniValue;
     }
 
             RPCHelpMan{"signmessage",
-                "\nSign a message with the private key of an address" +
+                "\nSign a message with the private key of an address.\n"
+                "A compact recoverable signature reveals the public key. Signing is refused when the address currently has an unspent wallet output,\n"
+                "unless allow_funded_key is explicitly set to true. Use a separate, empty identity address instead of an address that protects funds.\n"
+                "Every successful signature records a persistent message_signed marker visible in getaddressinfo; later receives are not blocked.\n"
+                "The successful result remains a base64 string for both funded and unfunded addresses." +
         HELP_REQUIRING_PASSPHRASE,
                 {
                     {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The scootercoin address to use for the private key."},
                     {"message", RPCArg::Type::STR, RPCArg::Optional::NO, "The message to create a signature of."},
+                    {"allow_funded_key", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow signing with a key that currently protects funds, revealing its public key."},
                 },
                 RPCResult{
                     RPCResult::Type::STR, "signature", "The signature of the message encoded in base 64"
@@ -626,6 +648,7 @@ static UniValue signmessage(const JSONRPCRequest& request)
                 },
             }.Check(request);
 
+    pwallet->BlockUntilSyncedToCurrentChain();
     auto locked_chain = pwallet->chain().lock();
     LOCK(pwallet->cs_wallet);
 
@@ -644,12 +667,24 @@ static UniValue signmessage(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_TYPE_ERROR, "Address does not refer to key");
     }
 
+    const bool allow_funded_key = request.params[2].isNull() ? false : request.params[2].get_bool();
+    if (!allow_funded_key && HasUnspentOutput(*pwallet, dest)) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "Refusing to sign with a key that currently protects funds: a compact message signature reveals its public key. "
+            "Use a separate, empty identity address, or explicitly set allow_funded_key=true to accept the exposure.");
+    }
+
     std::string signature;
     SigningResult err = pwallet->SignMessage(strMessage, *pkhash, signature);
     if (err == SigningResult::SIGNING_FAILED) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, SigningResultString(err));
     } else if (err != SigningResult::OK){
         throw JSONRPCError(RPC_WALLET_ERROR, SigningResultString(err));
+    }
+
+    WalletBatch batch(pwallet->GetDatabase());
+    if (!pwallet->AddDestData(batch, dest, "message_signed", "1")) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to persist the message_signed marker");
     }
 
     return signature;
@@ -1988,7 +2023,9 @@ static UniValue walletpassphrase(const JSONRPCRequest& request)
                 {
                     {"passphrase", RPCArg::Type::STR, RPCArg::Optional::NO, "The wallet passphrase"},
                     {"timeout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The time to keep the decryption key in seconds; capped at 100000000 (~3 years)."},
-                    {"staking only", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED, "Unlock wallet for staking only"},
+                    {"staking only", RPCArg::Type::BOOL, RPCArg::Optional::OMITTED,
+                        "Unlock for staking only. This is not cold staking: the keys are decrypted in the same wallet. Every staked block reveals the stake key "
+                        "and converts a P2PKH stake output to P2PK. A separate staking wallet only limits the blast radius for other savings; it does not protect the stake key or stake funds."},
                 },
                 RPCResult{RPCResult::Type::NONE, "", ""},
                 RPCExamples{
@@ -3888,7 +3925,8 @@ UniValue getaddressinfo(const JSONRPCRequest& request)
 
             RPCHelpMan{"getaddressinfo",
                 "\nReturn information about the given scootercoin address.\n"
-                "Some of the information will only be present if the address is in the active wallet.\n",
+                "Some of the information will only be present if the address is in the active wallet.\n"
+                "Warning: the returned pubkey and descriptor are sensitive for an address that protects funds. Do not share or export them to insecure channels.\n",
                 {
                     {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The scootercoin address for which to get information."},
                 },
@@ -3915,7 +3953,8 @@ UniValue getaddressinfo(const JSONRPCRequest& request)
                             {RPCResult::Type::STR, "pubkey", ""},
                         }},
                         {RPCResult::Type::NUM, "sigsrequired", /* optional */ true, "The number of signatures required to spend multisig output (only if script is multisig)."},
-                        {RPCResult::Type::STR_HEX, "pubkey", /* optional */ true, "The hex value of the raw public key for single-key addresses (possibly embedded in P2SH or P2WSH)."},
+                        {RPCResult::Type::STR_HEX, "pubkey", /* optional */ true, "The hex value of the raw public key for single-key addresses (possibly embedded in P2SH or P2WSH). Sensitive for funds addresses; do not share it to insecure channels."},
+                        {RPCResult::Type::BOOL, "message_signed", "True if this wallet has successfully signed a message with this address. The marker persists in the wallet and does not block later receives."},
                         {RPCResult::Type::OBJ, "embedded", /* optional */ true, "Information about the address embedded in P2SH or P2WSH, if relevant and known.",
                         {
                             {RPCResult::Type::ELISION, "", "Includes all\n"
@@ -3987,6 +4026,7 @@ UniValue getaddressinfo(const JSONRPCRequest& request)
     }
 
     ret.pushKV("ischange", pwallet->IsChange(scriptPubKey));
+    ret.pushKV("message_signed", pwallet->HasSignedMessage(dest));
 
     ScriptPubKeyMan* spk_man = pwallet->GetScriptPubKeyMan(scriptPubKey);
     if (spk_man) {
@@ -4237,7 +4277,7 @@ UniValue walletprocesspsbt(const JSONRPCRequest& request)
             "       \"ALL|ANYONECANPAY\"\n"
             "       \"NONE|ANYONECANPAY\"\n"
             "       \"SINGLE|ANYONECANPAY\""},
-                    {"bip32derivs", RPCArg::Type::BOOL, /* default */ "true", "Include BIP 32 derivation paths for public keys if we know them"},
+                    {"bip32derivs", RPCArg::Type::BOOL, /* default */ "true", "Include BIP 32 derivation paths for public keys if we know them. Public keys and derivation data are sensitive; do not share the PSBT to insecure channels."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -4352,7 +4392,7 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
                             "         \"CONSERVATIVE\""},
                         },
                         "options"},
-                    {"bip32derivs", RPCArg::Type::BOOL, /* default */ "true", "Include BIP 32 derivation paths for public keys if we know them"},
+                    {"bip32derivs", RPCArg::Type::BOOL, /* default */ "true", "Include BIP 32 derivation paths for public keys if we know them. Public keys and derivation data are sensitive; do not share the PSBT to insecure channels."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -4477,7 +4517,7 @@ static const CRPCCommand commands[] =
     { "wallet",             "setlabel",                         &setlabel,                      {"address","label"} },
     { "wallet",             "settxfee",                         &settxfee,                      {"amount"} },
     { "wallet",             "setwalletflag",                    &setwalletflag,                 {"flag","value"} },
-    { "wallet",             "signmessage",                      &signmessage,                   {"address","message"} },
+    { "wallet",             "signmessage",                      &signmessage,                   {"address","message","allow_funded_key"} },
     { "wallet",             "signrawtransactionwithwallet",     &signrawtransactionwithwallet,  {"hexstring","prevtxs","sighashtype"} },
     { "wallet",             "unloadwallet",                     &unloadwallet,                  {"wallet_name"} },
     { "wallet",             "walletcreatefundedpsbt",           &walletcreatefundedpsbt,        {"inputs","outputs","locktime","options","bip32derivs"} },

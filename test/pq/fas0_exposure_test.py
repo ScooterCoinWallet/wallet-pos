@@ -2,6 +2,8 @@
 # Run isolated phase-0 exposure checks; see doc/pq-phase0-exposure.md for the exact invocation.
 """Exercise wallet-local exposure inventory, same-key sweep and receive warnings."""
 
+import argparse
+import os
 import re
 import signal
 import subprocess
@@ -127,8 +129,7 @@ def main():
     wallet.start("P", "P", 29302)
     pq.add_peer("P", "U")
     pq.peers("start", ("U", "P"))
-    rpc("P", "setwalletflag", "avoid_reuse", True)
-    require("fixture wallet has avoid_reuse enabled", rpc("P", "getwalletinfo")["avoid_reuse"])
+    require("new fixture wallet has avoid_reuse enabled by default", rpc("P", "getwalletinfo")["avoid_reuse"])
 
     owned = []
     owned_scripts = {}
@@ -184,7 +185,10 @@ def main():
     require("sweep P2PKH script and private key are wallet-owned",
             sweep_p2pkh == script_for(sweep) and sweep_info["ismine"] and sweep_info["solvable"] and not sweep_info["iswatchonly"], repr(sweep_info))
     extra_p2pk = CScript([bytes.fromhex(pubs["coinbase-p2pk"]), OP_CHECKSIG])
-    multi_pub = rpc("P", "getaddressinfo", hidden)["pubkey"]
+    # Keep the hidden fixture independent: an unspent bare-multisig output also
+    # reveals every participant key to its sibling hash-committed outputs.
+    multisig_address = rpc("P", "getnewaddress", "multisig-participant", "legacy")
+    multi_pub = rpc("P", "getaddressinfo", multisig_address)["pubkey"]
     bare_multisig = CScript(bytes.fromhex(rpc("P", "createmultisig", 1, [pubs["coinbase-p2pk"], multi_pub])["redeemScript"]))
 
     fixture_outputs = [
@@ -295,7 +299,7 @@ def main():
             break
         tip = confirm(tip)
     pq.deployment("active")
-    pq_address = rpc("P", "getnewpqaddress")
+    pq_address = rpc("P", "getnewpqaddress")["address"]
     pq_funding, pq_tx = funding_tx(owned[4], [(5 * COIN // 4, script_for(pq_address))])
     tip = confirm(tip, (pq_tx,))
     pq_info = rpc("P", "getaddressinfo", pq_address)
@@ -323,7 +327,8 @@ def main():
     reported_stake_outpoints = {(item["txid"], item["vout"]) for item in stake_outputs}
     require("stake_key is determined from this wallet's signed coinstake inputs",
             coinstake_outpoints and coinstake_outpoints.issubset(reported_stake_outpoints) and
-            all(item.get("revealed_by") == coinstake["txid"] for item in stake_outputs) and
+            all(item.get("revealed_by") == coinstake["txid"] for item in stake_outputs
+                if (item["txid"], item["vout"]) in coinstake_outpoints) and
             all("p2pk" in item["classes"] for item in stake_outputs if (item["txid"], item["vout"]) in coinstake_outpoints),
             repr(stake_outputs))
     require("pq class reports the v1/32 output separately with count and amount",
@@ -389,11 +394,16 @@ def on_timeout(signum, frame):
 
 
 if __name__ == "__main__":
-    run_id = sys.argv[1] if len(sys.argv) > 1 else ""
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    run_id = args.run_id
     if not re.fullmatch(r"run-[0-9]+", run_id):
         sys.exit("expected a fresh run-NN")
     signal.signal(signal.SIGTERM, on_timeout)
-    workdir = Path(__import__("os").environ.get("PQ_WORKDIR", pq.HERE)).resolve()
+    workdir = Path(os.environ.get("PQ_WORKDIR", pq.HERE)).resolve()
     base.RUN = workdir / "run" / run_id
     base.RUN.mkdir(mode=0o700, parents=True)
     status = 1

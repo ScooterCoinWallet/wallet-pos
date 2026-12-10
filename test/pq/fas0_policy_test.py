@@ -2,6 +2,7 @@
 # Run the phase-0 wallet policy checks with explicit P/U binaries and an isolated fresh workdir.
 """Exercise safe wallet defaults and public-key exposure guards on isolated regtest."""
 
+import argparse
 import base64
 import http.client
 import json
@@ -197,7 +198,12 @@ def on_timeout(signum, frame):
 
 
 if __name__ == "__main__":
-    run_id = sys.argv[1]
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    run_id = args.run_id
     if not re.fullmatch(r"run-[0-9]+", run_id):
         sys.exit("expected a fresh run-NN")
     signal.signal(signal.SIGTERM, on_timeout)

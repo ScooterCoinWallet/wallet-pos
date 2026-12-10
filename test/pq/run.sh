@@ -20,7 +20,7 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|wallet|all] [--profile mldsa65|mldsa44]
+              [--suite consensus|wallet|fas0|all] [--profile mldsa65|mldsa44]
               [--build-dir HARNESS_BUILD]
               [--u-cli U_CLI] [--p-cli P_CLI]
               [--oqs-harness OQS_HARNESS_SO] [--verify-bench PQ_VERIFY_BENCH]
@@ -46,7 +46,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
-[[ $suite == consensus || $suite == wallet || $suite == all ]] || usage
+[[ $suite == consensus || $suite == wallet || $suite == fas0 || $suite == all ]] || usage
 [[ $profile == mldsa65 || $profile == mldsa44 ]] || usage
 [[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
 
@@ -131,6 +131,12 @@ if [[ $suite == consensus || $suite == all ]]; then
 fi
 if [[ $suite == wallet || $suite == all ]]; then
     run_suite wallet pq_wallet_test.py || status=$?
+fi
+if [[ $suite == fas0 || $suite == all ]]; then
+    run_suite fas0_policy fas0_policy_test.py || status=$?
+    run_suite fas0_exposure fas0_exposure_test.py || status=$?
+    run_suite fas0_signing fas0_signing_test.py || status=$?
+    run_suite fas0_integration fas0_integration_test.py || status=$?
 fi
 check_interfaces "at run.sh exit" || status=1
 check_daemons "at run.sh exit" || status=1

@@ -56,9 +56,15 @@ wallet output-creation path and is not changed by this policy.
 
 The proof-of-stake coinstake path is a deliberate exception. Current consensus
 requires the existing conversion of a P2PKH stake kernel to a P2PK coinstake
-output, so `CreateCoinStake` is unchanged. Staking coin selection does not skip
-keys marked as used by `avoid_reuse`; staking reveals that key in the classical
-PoS input and block signature in any case.
+output, so coinstake construction, kernel selection and block signing are
+unchanged. Staking coin selection does not skip keys marked as used by
+`avoid_reuse`. The existing balance gates in `GetStakeWeight` and
+`CreateCoinStake` explicitly call `GetBalance(0, false)` as well: staking
+inherently reuses the stake key, so the spend-oriented reuse filter must not
+remove a matured coinstake from its balance or weight. `SelectCoinsForStaking`
+also normalizes a reuse-filtered target to the same full eligible balance, so
+its candidate set cannot shrink merely because a key was previously used.
+Staking still reveals that key in the classical PoS input and block signature.
 
 ## Address type
 
@@ -71,6 +77,11 @@ from these exposure rules and should be evaluated with its compatibility impact.
 the explicit opt-out and load warning, grouped spending, fresh internal change,
 both change-destination RPCs, P2PK and bare-multisig rejection and overrides,
 P2SH-wrapped multisig compatibility, and successful staking with `avoid_reuse`.
-Run it with the same P/U binary environment as the other PQ harness suites, a
-fresh `PQ_WORKDIR`, and `run-01` as its argument. It prints a
+`test/pq/fas0_integration_test.py` additionally stakes twice on the same key:
+after every other mature legacy coin has left the wallet, its matured coinstake
+must retain nonzero stake weight and produce a second block.
+
+Run the policy suite through `test/pq/run.sh --suite fas0`, or directly with the
+same P/U binary environment, a fresh `PQ_WORKDIR`, and
+`run-01 --profile mldsa65|mldsa44` as its arguments. It prints a
 `SUMMARY n/n checks passed; exit=0` line and exits nonzero on any failure.

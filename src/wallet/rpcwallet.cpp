@@ -255,7 +255,7 @@ static UniValue sweepkeyoutputs(const JSONRPCRequest& request)
     }
     const CScript source_script = GetScriptForDestination(source);
     const CScript destination_script = GetScriptForDestination(destination);
-    const ExposureHistory history(*pwallet);
+    const ExposureHistory& history = pwallet->GetExposureHistory();
     const auto source_classes = ClassifyOutputExposure(*pwallet, history, source_script);
     if (source_classes.count(ExposureClass::PQ)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ outputs are not classical-key outputs and cannot be swept by this RPC");
@@ -295,6 +295,10 @@ static UniValue sweepkeyoutputs(const JSONRPCRequest& request)
     if (selected.empty()) throw JSONRPCError(RPC_WALLET_ERROR, "No classical single-key UTXOs found for the source key");
 
     CCoinControl coin_control;
+    // A sweep subtracts its fee from the sole recipient and never needs change.
+    // Supplying the destination avoids reserving and consuming an unused keypool key,
+    // including for signed broadcast=false dry runs.
+    coin_control.destChange = destination;
     coin_control.fAllowOtherInputs = false;
     coin_control.m_avoid_address_reuse = false;
     coin_control.m_avoid_partial_spends = false;
@@ -834,14 +838,14 @@ static UniValue listaddressgroupings(const JSONRPCRequest& request)
 static bool HasUnspentOutput(const CWallet& wallet, const CTxDestination& dest)
 {
     AssertLockHeld(wallet.cs_wallet);
+    const std::set<CKeyID> signing_keys = WalletOutputKeys(wallet, GetScriptForDestination(dest));
     for (const auto& entry : wallet.mapWallet) {
         const CWalletTx& wtx = entry.second;
         if (wtx.GetDepthInMainChain() < 0) continue;
         for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
-            CTxDestination output_dest;
-            if (ExtractDestination(wtx.tx->vout[i].scriptPubKey, output_dest) && output_dest == dest &&
-                !wallet.IsSpent(entry.first, i)) {
-                return true;
+            if (wallet.IsSpent(entry.first, i)) continue;
+            for (const CKeyID& key : WalletOutputKeys(wallet, wtx.tx->vout[i].scriptPubKey)) {
+                if (signing_keys.count(key)) return true;
             }
         }
     }
@@ -1642,9 +1646,8 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
  * @param  filter_ismine  The "is mine" filter flags.
  * @param  filter_label   Optional label string to filter incoming transactions.
  */
-static void ListTransactions(interfaces::Chain::Lock& locked_chain, const CWallet* const pwallet, const CWalletTx& wtx, int nMinDepth, bool fLong, UniValue& ret, const isminefilter& filter_ismine, const std::string* filter_label) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
+static void ListTransactions(interfaces::Chain::Lock& locked_chain, const CWallet* const pwallet, const CWalletTx& wtx, int nMinDepth, bool fLong, UniValue& ret, const isminefilter& filter_ismine, const std::string* filter_label, const ExposureHistory& exposure_history) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
 {
-    const ExposureHistory exposure_history(*pwallet);
     CAmount nFee;
     std::list<COutputEntry> listReceived;
     std::list<COutputEntry> listSent;
@@ -1837,12 +1840,13 @@ UniValue listtransactions(const JSONRPCRequest& request)
         LOCK(pwallet->cs_wallet);
 
         const CWallet::TxItems & txOrdered = pwallet->wtxOrdered;
+        const ExposureHistory& exposure_history = pwallet->GetExposureHistory();
 
         // iterate backwards until we have nCount items to return:
         for (CWallet::TxItems::const_reverse_iterator it = txOrdered.rbegin(); it != txOrdered.rend(); ++it)
         {
             CWalletTx *const pwtx = (*it).second;
-            ListTransactions(*locked_chain, pwallet, *pwtx, 0, true, ret, filter, filter_label);
+            ListTransactions(*locked_chain, pwallet, *pwtx, 0, true, ret, filter, filter_label, exposure_history);
             if ((int)ret.size() >= (nCount+nFrom)) break;
         }
     }
@@ -1963,12 +1967,13 @@ static UniValue listsinceblock(const JSONRPCRequest& request)
     int depth = tip_height && height ? (1 + *tip_height - *height) : -1;
 
     UniValue transactions(UniValue::VARR);
+    const ExposureHistory& exposure_history = pwallet->GetExposureHistory();
 
     for (const std::pair<const uint256, CWalletTx>& pairWtx : pwallet->mapWallet) {
         CWalletTx tx = pairWtx.second;
 
         if (depth == -1 || abs(tx.GetDepthInMainChain()) < depth) {
-            ListTransactions(*locked_chain, pwallet, tx, 0, true, transactions, filter, nullptr /* filter_label */);
+            ListTransactions(*locked_chain, pwallet, tx, 0, true, transactions, filter, nullptr /* filter_label */, exposure_history);
         }
     }
 
@@ -1985,7 +1990,7 @@ static UniValue listsinceblock(const JSONRPCRequest& request)
             if (it != pwallet->mapWallet.end()) {
                 // We want all transactions regardless of confirmation count to appear here,
                 // even negative confirmation ones, hence the big negative.
-                ListTransactions(*locked_chain, pwallet, it->second, -100000000, true, removed, filter, nullptr /* filter_label */);
+                ListTransactions(*locked_chain, pwallet, it->second, -100000000, true, removed, filter, nullptr /* filter_label */, exposure_history);
             }
         }
         blockId = block.hashPrevBlock;
@@ -2103,7 +2108,7 @@ static UniValue gettransaction(const JSONRPCRequest& request)
     WalletTxToJSON(pwallet->chain(), *locked_chain, wtx, entry);
 
     UniValue details(UniValue::VARR);
-    ListTransactions(*locked_chain, pwallet, wtx, 0, false, details, filter, nullptr /* filter_label */);
+    ListTransactions(*locked_chain, pwallet, wtx, 0, false, details, filter, nullptr /* filter_label */, pwallet->GetExposureHistory());
     entry.pushKV("details", details);
 
     std::string strHex = EncodeHexTx(*wtx.tx, pwallet->chain().rpcSerializationFlags());
@@ -3389,7 +3394,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
     LOCK(pwallet->cs_wallet);
 
     const bool avoid_reuse = pwallet->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
-    const ExposureHistory exposure_history(*pwallet);
+    const ExposureHistory& exposure_history = pwallet->GetExposureHistory();
 
     for (const COutput& out : vecOutputs) {
         CTxDestination address;

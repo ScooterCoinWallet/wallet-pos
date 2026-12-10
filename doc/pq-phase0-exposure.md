@@ -23,10 +23,16 @@ be added without changing the inventory format.
   includes it only when this wallet controls every participant key, without changing
   normal `IsMine` or coin-selection behavior.
 - `revealed_key`: this wallet has a transaction spending another owned output with
-  the same scriptPubKey or an associated classical key. The `revealed_by` field gives
-  the known spending txid. Matching by key also connects P2PKH, P2WPKH and
-  P2SH-P2WPKH forms. P2SH/P2WSH outputs are marked revealed when their output script
-  has been spent or when a known associated key has been revealed.
+  the same scriptPubKey or an associated classical key, owns a P2PK or
+  bare-multisig output publishing that key, or has signed a message with it.
+  The `revealed_by` field gives known on-chain evidence when available. Matching
+  by key also connects P2PKH, P2WPKH and P2SH-P2WPKH forms. P2SH/P2WSH outputs
+  are marked revealed when their output script has been spent or when a known
+  associated key has been revealed.
+- `message_signed`: an associated key has successfully signed a wallet
+  `signmessage` message. The persisted `message_signed` destination marker is
+  matched to the key across all owned script forms. This class also makes the
+  key `revealed_key`: a compact recoverable signature reveals its public key.
 - `stake_key`: an associated key controlled an owned input of a coinstake in this
   wallet's history. This is how the wallet can determine that the key signed a PoS
   block without scanning unrelated chain data. The coinstake txid is also the reveal
@@ -38,10 +44,11 @@ be added without changing the inventory format.
   These outputs are reported separately rather than called classically exposed or
   hidden.
 
-Only this wallet's recorded spends are considered. A key disclosed exclusively by an
-external wallet, an exported xpub/descriptor or a message signature is outside this
-module's evidence. Message-signing history can be added later as another class in the
-central enumerator and history builder.
+Only this wallet's recorded outputs, spends and message-signing markers are
+considered. A key disclosed exclusively by an external wallet or an exported
+xpub/descriptor is outside this module's evidence. Unspent owned P2PK and wholly
+owned bare-multisig outputs seed reveal history immediately, so a sibling
+hash-committed output on the same key is never incorrectly called `hidden`.
 
 ## `listexposure`
 
@@ -84,7 +91,7 @@ The RPC refuses:
 
 - an unknown or watch-only source key;
 - a destination already revealed/used by this wallet, including another script form
-  of an exposed key;
+  of an exposed key and every script form of a message-signed key;
 - a P2PK or bare-multisig destination script;
 - every matching immature output, with an additional explicit message for an
   immature coinstake (`stake-locked`);
@@ -103,13 +110,17 @@ The options object accepts:
   estimation options.
 
 With `"broadcast": false`, the result contains signed `hex`; nothing is added to the
-wallet or mempool. Otherwise the transaction is committed and broadcast. Both forms
-return the txid, fee, input amount and complete input list.
+wallet or mempool, and repeated dry runs do not reserve or consume keypool keys.
+The sweep supplies its sole destination as the otherwise-unused change destination
+because fee subtraction guarantees that no change output is created. Otherwise the
+transaction is committed and broadcast. Both forms return the txid, fee, input
+amount and complete input list.
 
 ## Receive warnings
 
-Receiving is never blocked. When a newly added wallet transaction pays one of this
-wallet's outputs classified as `p2pk` or `revealed_key`, the wallet writes one
+Receiving is never blocked. Message-signed keys count as revealed for this warning.
+When a newly added wallet transaction pays one of this wallet's outputs classified
+as `p2pk` or `revealed_key`, the wallet writes one
 `debug.log` line containing only the warning and its txid:vout. Received entries in
 `gettransaction` and `listtransactions`, and affected `listunspent` entries, contain:
 
@@ -123,12 +134,23 @@ transaction serializer and therefore carries the same per-entry field. No global
 state in this code base, and deriving a global value on every call would duplicate
 the per-output report without adding evidence.
 
+## History caching
+
+Reveal history is monotonic: a published key cannot become hidden again. The wallet
+therefore builds it lazily and updates it incrementally for each newly inserted
+wallet transaction. `listtransactions`, `listsinceblock`, `listunspent` and
+`listexposure` share the cached history instead of rebuilding it per listed entry.
+Message-marker changes invalidate the cache explicitly. Transactions without an
+owned classifiable output skip warning classification entirely. Full rebuilds are
+logged as `Exposure history rebuilt`; the integration suite requires no such line
+while inserting 220 transactions, listing 500 entries or rescanning.
+
 ## Isolated regtest
 
 The checks use synthetic keys and values only. Build P and U and the harness as in
-`doc/pq-regtest-build.md` and `test/pq/README.md`. Set `PQ_WORK` to the private build
-workspace, then run this suite directly (the conductor will wire it into `run.sh`
-during phase-0 integration):
+`doc/pq-regtest-build.md` and `test/pq/README.md`. Use
+`test/pq/run.sh --suite fas0 --profile mldsa65|mldsa44` for every phase-0 suite.
+Set `PQ_WORK` to the private build workspace to run just this file directly:
 
 ```bash
 timeout 900 unshare -Urn bash -c '
@@ -138,7 +160,7 @@ timeout 900 unshare -Urn bash -c '
     export PQ_P_DAEMON="$PQ_WORK/bin/P/scootercoind"
     export PQ_P_CLI="$PQ_WORK/bin/P/scootercoin-cli"
     export PQ_WORKDIR="$PQ_WORK/exposure-run"
-    python3 -B -u "$PQ_WORK/p-source/test/pq/fas0_exposure_test.py" run-01
+    python3 -B -u "$PQ_WORK/p-source/test/pq/fas0_exposure_test.py" run-01 --profile mldsa65
 '
 ```
 

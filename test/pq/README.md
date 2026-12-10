@@ -96,10 +96,11 @@ timeout 900 "$P_SOURCE/test/pq/run.sh" \
 ```
 
 The profile defaults to `mldsa65`. `--profile mldsa65|mldsa44` is forwarded to
-both Python suites. The consensus suite starts every P node with the matching
-`-pqprofile`; U never receives that option. `--suite all` runs consensus and
-wallet sequentially for the selected profile. Use `--suite consensus` or
-`--suite wallet` for one suite. `--workdir` must not already exist. CLI paths
+every Python suite. The consensus suite starts every P node with the matching
+`-pqprofile`; U never receives that option. `--suite all` runs consensus, wallet
+and all four phase-0 suites sequentially for the selected profile. Use
+`--suite consensus`, `--suite wallet` or `--suite fas0` for one group.
+`--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
 The explicit `--oqs-harness` and `--verify-bench` options, and the equivalent
@@ -114,9 +115,19 @@ suite, and zero leftover daemons after each suite and at exit:
 SUMMARY 821/821 checks passed; exit=0
 pgrep: 0 daemons after consensus
 pgrep: 0 daemons after wallet
+SUMMARY 47/47 checks passed; exit=0
+SUMMARY 124/124 checks passed; exit=0
+SUMMARY 52/52 checks passed; exit=0
+SUMMARY 523/523 checks passed; exit=0
 pgrep: 0 daemons at run.sh exit
 run.sh suite=all profile=mldsa65 exit=0
 ```
+
+The four phase-0 summaries are, in order, `fas0_policy_test.py`,
+`fas0_exposure_test.py`, `fas0_signing_test.py` and
+`fas0_integration_test.py`. The integration count includes 220 raw-transaction
+signing checks used by its large-wallet history-cache fixture. All phase-0 files
+also accept direct `run-01 --profile mldsa65|mldsa44` arguments.
 
 Logs and node excerpts are below `WORKDIR/SUITE/run/run-01`. Exit 0 requires all
 checks, RPC shutdown and daemon cleanup to pass. Test, isolation or cleanup
@@ -170,6 +181,27 @@ The checks occur in consensus order. Mempool responses wrap the PQ reason in
 `pos_softfork_test.py` remains importable as the shared synthetic staker. The
 old standalone 1A marker scenario is not a suite because its fixed-height `poc`
 rule no longer exists on this branch.
+
+## Phase-0 wallet coverage
+
+The `fas0` group contains:
+
+1. `fas0_policy_test.py` (47 checks): new-wallet defaults, opt-outs, partial-spend
+   grouping, fresh/reused change, P2PK and bare-multisig output policy, wrapped
+   multisig compatibility and staking with `avoid_reuse`.
+2. `fas0_exposure_test.py` (124 checks): all exposure classes, read-only
+   inventory, every same-key sweep form, lock/maturity/PQ guards and receive
+   warnings.
+3. `fas0_signing_test.py` (52 checks): funded/unfunded message signing, opt-in,
+   persistent markers, export warnings and staking-only authorization.
+4. `fas0_integration_test.py` (523 checks): two stakes on one reused key,
+   cross-form funded-key signing, `message_signed` inventory and receive
+   warnings, sibling reveals from unspent public-key scripts, used-output sweep
+   with keypool-invariant dry runs, and 220 incremental inserts followed by
+   `listtransactions 500` and a rescan.
+
+See `doc/pq-phase0-wallet.md` for the plan-to-rule-to-test map. These suites are
+wallet-only and do not change the consensus matrix.
 
 ## Isolation
 

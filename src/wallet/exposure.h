@@ -22,6 +22,7 @@ enum class ExposureClass {
     P2PK,
     BARE_MULTISIG,
     REVEALED_KEY,
+    MESSAGE_SIGNED,
     STAKE_KEY,
     HIDDEN,
     PQ,
@@ -31,15 +32,18 @@ const char* ExposureClassName(ExposureClass exposure_class);
 const std::vector<ExposureClass>& AllExposureClasses();
 const char* ExposureWarningMessage();
 
-/** Wallet-local history of keys and scripts revealed by spends known to this wallet. */
+/** Wallet-local reveal history, updated incrementally as wallet transactions arrive. */
 class ExposureHistory
 {
 public:
     explicit ExposureHistory(const CWallet& wallet);
+    void AddTransaction(const CWallet& wallet, const CWalletTx& wtx);
 
 private:
+    std::set<uint256> processed_transactions;
     std::map<CScript, uint256> revealed_scripts;
     std::map<CKeyID, uint256> revealed_keys;
+    std::set<CKeyID> message_signed_keys;
     std::map<CKeyID, uint256> stake_keys;
 
     friend std::set<ExposureClass> ClassifyOutputExposure(const CWallet&, const ExposureHistory&, const CScript&, uint256*);

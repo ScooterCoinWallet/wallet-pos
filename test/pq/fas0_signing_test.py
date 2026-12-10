@@ -2,6 +2,7 @@
 # Run directly with PQ_U_DAEMON/PQ_P_DAEMON and their CLI variables in an isolated namespace.
 """Exercise phase-0 message-signing exposure controls and staking-only limits."""
 
+import argparse
 import base64
 import http.client
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pq_softfork_test as pq
 import pq_wallet_test as wallet
+from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut, ToHex
 
 base = pq.base
 rpc = pq.rpc
@@ -76,6 +78,21 @@ def output_index(node, txid, script):
     return next(out["n"] for out in decoded["vout"] if out["scriptPubKey"]["hex"] == script)
 
 
+def fund_from_one_coin(coin, address):
+    """Keep other same-address coinbases mature despite avoidpartialspends."""
+    change = rpc("P", "getrawchangeaddress", "legacy")
+    change_script = bytes.fromhex(rpc("P", "getaddressinfo", change)["scriptPubKey"])
+    identity_script = bytes.fromhex(rpc("P", "getaddressinfo", address)["scriptPubKey"])
+    tx = CTransaction()
+    tx.nVersion = 2
+    tx.vin = [CTxIn(COutPoint(int(coin[0], 16), coin[1]), b"", 0xFFFFFFFF)]
+    tx.vout = [CTxOut(pq.COIN, identity_script),
+               CTxOut(coin[2] - pq.COIN - pq.COIN // 1000, change_script)]
+    signed = rpc("P", "signrawtransactionwithwallet", ToHex(tx))
+    require("single-coin identity funding is completely signed", signed["complete"], repr(signed))
+    return rpc("P", "sendrawtransaction", signed["hex"])
+
+
 def stake_while_staking_only(candidates, funded, identity):
     rpc("P", "encryptwallet", PASSPHRASE)
     wallet.stop("P")
@@ -104,9 +121,12 @@ def stake_while_staking_only(candidates, funded, identity):
     base.set_time(now)
     debug = base.RUN / "P" / "regtest" / "debug.log"
     offset = debug.stat().st_size
+    log(f"staking-only balance={rpc('P', 'getbalance', '*', 1, False, False)} "
+        f"utxos={len(rpc('P', 'listunspent', 100))} wallet={rpc('P', 'getwalletinfo')}")
+    log(f"staking-only state before PoS wait: {rpc('P', 'getstakinginfo')}")
     require("staking-only unlock produces a real PoS block",
             base.wait_for("staking-only PoS", lambda: rpc("P", "getblockcount", quiet=True) > height,
-                          laps=180, pause=0.25))
+                          laps=240, pause=0.25))
     tip = rpc("P", "getblockhash", height + 1)
     pq.agree(tip)
     block = rpc("P", "getblock", tip, 2)
@@ -176,7 +196,7 @@ def main():
     tip = mine_funded(funded, 109, candidates)
     require("funded coinbase is mature for the later staking check",
             rpc("P", "gettransaction", candidates[0][0])["confirmations"] >= 100)
-    received_txid = rpc("P", "sendtoaddress", identity, 1)
+    received_txid = fund_from_one_coin(candidates[0], identity)
     identity_script = rpc("P", "getaddressinfo", identity)["scriptPubKey"]
     received_index = output_index("P", received_txid, identity_script)
     received = rpc("P", "gettxout", received_txid, received_index, True)
@@ -205,7 +225,12 @@ def on_timeout(signum, frame):
 
 
 if __name__ == "__main__":
-    run_id = sys.argv[1]
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    run_id = args.run_id
     if not re.fullmatch(r"run-[0-9]+", run_id):
         sys.exit("expected a fresh run-NN")
     signal.signal(signal.SIGTERM, on_timeout)

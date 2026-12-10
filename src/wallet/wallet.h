@@ -98,6 +98,7 @@ static constexpr size_t DUMMY_NESTED_P2WPKH_INPUT_SIZE = 91;
 
 class CCoinControl;
 class COutput;
+class ExposureHistory;
 class CScript;
 class CWalletTx;
 struct FeeCalculation;
@@ -632,6 +633,7 @@ class WalletRescanReserver; //forward declarations for ScanForWalletTransactions
 class CWallet final : public WalletStorage, public interfaces::Chain::Notifications
 {
     std::map<CScript, PqWalletKey> m_pq_keys GUARDED_BY(cs_wallet);
+    mutable std::unique_ptr<ExposureHistory> m_exposure_history GUARDED_BY(cs_wallet);
 private:
     CKeyingMaterial vMasterKey GUARDED_BY(cs_wallet);
 
@@ -781,21 +783,9 @@ public:
     unsigned int nMasterKeyMaxID = 0;
 
     /** Construct wallet with specified name and database implementation. */
-    CWallet(interfaces::Chain* chain, const WalletLocation& location, std::unique_ptr<WalletDatabase> database)
-        : m_chain(chain),
-          m_location(location),
-          database(std::move(database))
-    {
-    }
+    CWallet(interfaces::Chain* chain, const WalletLocation& location, std::unique_ptr<WalletDatabase> database);
 
-    ~CWallet()
-    {
-        // Stop stake
-        StopStake();
-
-        // Should not have slots connected at this point.
-        assert(NotifyUnload.empty());
-    }
+    ~CWallet();
 
     bool IsCrypted() const;
     bool IsLocked() const override;
@@ -924,6 +914,9 @@ public:
 
     void MarkDirty();
     bool AddToWallet(const CWalletTx& wtxIn, bool fFlushOnClose=true);
+    const ExposureHistory& GetExposureHistory() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void NoteExposureTransaction(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void InvalidateExposureHistory() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void LoadToWallet(CWalletTx& wtxIn) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void transactionAddedToMempool(const CTransactionRef& tx) override;
     void blockConnected(const CBlock& block, int height) override;

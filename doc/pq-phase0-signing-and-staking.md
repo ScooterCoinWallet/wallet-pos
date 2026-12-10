@@ -7,8 +7,11 @@ again.
 ## Message signing with a funded key
 
 A compact recoverable message signature reveals the public key. The wallet RPC
-`signmessage` therefore refuses to sign when its destination currently has any
-unspent wallet output, including an immature or zero-confirmation output. Use a
+`signmessage` therefore refuses to sign when its key currently has any unspent
+wallet output, including an immature or zero-confirmation output. The check is
+key-based rather than address-string-based: P2PK, P2PKH, P2WPKH and known
+P2SH-P2WPKH outputs on the same key all count. Funding only a bech32 or nested
+SegWit form therefore cannot bypass the guard through the legacy address. Use a
 separate, empty identity address instead.
 
 The refusal can be overridden explicitly with `allow_funded_key=true`, either

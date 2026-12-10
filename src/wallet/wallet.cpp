@@ -794,7 +794,7 @@ bool CWallet::IsSpentKey(const uint256& hash, unsigned int n) const
         // When descriptor wallets arrive, these additional checks are
         // likely superfluous and can be optimized out
         assert(spk_man != nullptr);
-        for (const auto& keyid : GetAffectedKeys(srctx->tx->vout[n].scriptPubKey, *spk_man)) {
+        for (const auto& keyid : WalletOutputKeys(*this, srctx->tx->vout[n].scriptPubKey)) {
             WitnessV0KeyHash wpkh_dest(keyid);
             if (GetDestData(wpkh_dest, "used", nullptr)) {
                 return true;
@@ -831,6 +831,17 @@ bool CWallet::IsSpentDestination(const CTxDestination& dest) const
         }
     }
     return false;
+}
+
+CWallet::CWallet(interfaces::Chain* chain, const WalletLocation& location, std::unique_ptr<WalletDatabase> database)
+    : m_chain(chain), m_location(location), database(std::move(database))
+{
+}
+
+CWallet::~CWallet()
+{
+    StopStake();
+    assert(NotifyUnload.empty());
 }
 
 bool CWallet::AddToWallet(const CWalletTx& wtxIn, bool fFlushOnClose)
@@ -913,6 +924,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, bool fFlushOnClose)
     wtx.MarkDirty();
 
     if (fInsertedNew) {
+        NoteExposureTransaction(wtx);
         for (const unsigned int i : GetExposureWarningOutputs(*this, wtx)) {
             WalletLogPrintf("Exposure warning: %s at %s:%u\n", ExposureWarningMessage(), hash.ToString(), i);
         }
@@ -2441,6 +2453,11 @@ bool CWallet::SelectCoinsForStaking(interfaces::Chain::Lock& locked_chain, CAmou
     setCoinsRet.clear();
     nValueRet = 0;
 
+    // Some staking callers historically pass GetBalance()'s reuse-filtered
+    // trusted value as the target. Use the full staking-eligible balance so the
+    // selected candidate set is independent of the spend-oriented reuse flag.
+    nTargetValue = std::max(nTargetValue, GetBalance(0, false).m_mine_trusted - m_reserve_balance);
+
     for(COutput output : vCoins)
     {
         const CWalletTx *pcoin = output.tx;
@@ -3404,7 +3421,9 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
 uint64_t CWallet::GetStakeWeight(interfaces::Chain::Lock& locked_chain) const
 {
     // Choose coins to use
-    CAmount nBalance = GetBalance().m_mine_stakeable;
+    // Staking inherently reuses the stake key; avoid_reuse is a spend policy,
+    // not a reason to exclude an otherwise eligible coinstake from its weight.
+    CAmount nBalance = GetBalance(0, false).m_mine_stakeable;
 
     if (nBalance <= m_reserve_balance)
         return 0;
@@ -3448,7 +3467,7 @@ bool CWallet::CreateCoinStake(unsigned int nBits, const CAmount& nTotalFees, uin
     txNew.vout.push_back(CTxOut(0, scriptEmpty));
 
     // Choose coins to use
-    CAmount nBalance = GetBalance().m_mine_trusted;
+    CAmount nBalance = GetBalance(0, false).m_mine_trusted;
 
     if (nBalance <= m_reserve_balance)
         return false;
@@ -4428,6 +4447,7 @@ bool CWallet::AddDestData(WalletBatch& batch, const CTxDestination &dest, const 
         return false;
 
     m_address_book[dest].destdata.insert(std::make_pair(key, value));
+    if (key == "message_signed") InvalidateExposureHistory();
     return batch.WriteDestData(EncodeDestination(dest), key, value);
 }
 
@@ -4435,12 +4455,14 @@ bool CWallet::EraseDestData(WalletBatch& batch, const CTxDestination &dest, cons
 {
     if (!m_address_book[dest].destdata.erase(key))
         return false;
+    if (key == "message_signed") InvalidateExposureHistory();
     return batch.EraseDestData(EncodeDestination(dest), key);
 }
 
 void CWallet::LoadDestData(const CTxDestination &dest, const std::string &key, const std::string &value)
 {
     m_address_book[dest].destdata.insert(std::make_pair(key, value));
+    if (key == "message_signed") InvalidateExposureHistory();
 }
 
 bool CWallet::GetDestData(const CTxDestination &dest, const std::string &key, std::string *value) const
@@ -4462,6 +4484,12 @@ bool CWallet::GetDestData(const CTxDestination &dest, const std::string &key, st
 bool CWallet::HasSignedMessage(const CTxDestination& dest) const
 {
     return GetDestData(dest, "message_signed", nullptr);
+}
+
+void CWallet::InvalidateExposureHistory()
+{
+    AssertLockHeld(cs_wallet);
+    m_exposure_history.reset();
 }
 
 std::vector<std::string> CWallet::GetDestValues(const std::string& prefix) const

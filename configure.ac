@@ -502,6 +502,29 @@ AC_ARG_WITH([daemon],
   [build_bitcoind=$withval],
   [build_bitcoind=yes])
 
+AC_ARG_WITH([liboqs],
+  [AS_HELP_STRING([--with-liboqs=PREFIX],
+  [link the regtest PQ prototype with a pinned static liboqs install])],
+  [],
+  [with_liboqs=no])
+
+if test x$with_liboqs = xno || test x$with_liboqs = xyes; then
+  AC_MSG_ERROR([This PQ prototype source requires --with-liboqs=/absolute/install/prefix; see doc/pq-regtest-build.md])
+fi
+case $with_liboqs in
+  /*) ;;
+  *) AC_MSG_ERROR([--with-liboqs requires an absolute install prefix]) ;;
+esac
+if test ! -f "$with_liboqs/include/oqs/sig_ml_dsa.h"; then
+  AC_MSG_ERROR([liboqs ML-DSA headers not found in $with_liboqs/include])
+fi
+if test ! -f "$with_liboqs/lib/liboqs.a"; then
+  AC_MSG_ERROR([static liboqs library not found in $with_liboqs/lib])
+fi
+CPPFLAGS="$CPPFLAGS -I$with_liboqs/include"
+LIBS="$with_liboqs/lib/liboqs.a $LIBS"
+AC_MSG_NOTICE([using static liboqs from $with_liboqs])
+
 use_pkgconfig=yes
 case $host in
   *mingw*)

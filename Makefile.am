@@ -45,7 +45,9 @@ OSX_QT_TRANSLATIONS = da,de,es,hu,ru,uk,zh_CN,zh_TW
 
 DIST_CONTRIB = \
 	       $(top_srcdir)/contrib/linearize/linearize-data.py \
-	       $(top_srcdir)/contrib/linearize/linearize-hashes.py
+	       $(top_srcdir)/contrib/linearize/linearize-hashes.py \
+	       $(top_srcdir)/contrib/build-liboqs-pq.sh \
+	       $(top_srcdir)/doc/pq-regtest-build.md
 
 DIST_SHARE = \
   $(top_srcdir)/share/genbuild.sh \

@@ -1,0 +1,126 @@
+# Isolated PQ regtest harness
+
+This directory contains the branch's native ML-DSA-44 regtest matrix. It uses
+only synthetic regtest keys and values. It is not a mainnet or testnet runner.
+The dedicated `test/pq` directory keeps this prototype separate from the stock
+functional runner while reusing `test/functional/test_framework` unchanged.
+
+## Prerequisites
+
+- Linux with Python 3, `unshare`, `ip`, `pgrep`, a C/C++ compiler, CMake and the
+  node build prerequisites listed in `doc/pq-regtest-build.md`.
+- The pinned liboqs 0.14.0 ZIP and the two pinned Berkeley DB 5.3 development
+  packages, already available locally. Their hashes and the offline build are
+  documented in `doc/pq-regtest-build.md`; nothing is downloaded by this harness.
+- Two wallet-enabled daemon/CLI builds on an isolated regtest branch:
+  - **U** is exactly commit `72f66387b9282aa4ef6c2e86eeeadcd1b2776445`
+    (`Add isolated regtest PoS adaptation`), without the later PQ patches.
+  - **P** is current `pq-wallet-dev` HEAD, with liboqs configured as described in
+    `doc/pq-regtest-build.md`.
+
+All builds and test runs must be private (mode 700), outside `/mnt`, and inside
+`unshare -Urn`. Use a fresh workspace such as `$HOME/pq-wallet-dev/JOB_ID`.
+Copy the verified archives into that workspace before entering the namespace.
+
+## Offline build outline
+
+Set `REPO` to the source checkout and `PQ_WORK` to the private workspace. Export
+the two source trees without copying local build output:
+
+```bash
+export U_SOURCE="$PQ_WORK/u-source"
+export P_SOURCE="$PQ_WORK/p-source"
+install -d -m 700 "$U_SOURCE" "$P_SOURCE"
+git -C "$REPO" archive 72f66387b9282aa4ef6c2e86eeeadcd1b2776445 | tar -x -C "$U_SOURCE"
+git -C "$REPO" archive HEAD | tar -x -C "$P_SOURCE"
+
+timeout 540 unshare -Urn bash "$P_SOURCE/contrib/build-liboqs-pq.sh" \
+    "$PQ_WORK/liboqs-0.14.0.zip" "$PQ_WORK/oqs"
+```
+
+Verify and unpack both Berkeley DB packages into `$PQ_WORK/bdb` exactly as in
+`doc/pq-regtest-build.md`, then configure and build both nodes. U deliberately
+has no `--with-liboqs` argument; P uses the verified prefix:
+
+```bash
+export BDB_ROOT="$PQ_WORK/bdb"
+configure_node() {
+    local tree=$1
+    shift
+    cd "$tree"
+    timeout 540 unshare -Urn ./autogen.sh
+    timeout 540 unshare -Urn ./configure \
+        --enable-wallet --with-incompatible-bdb --without-gui \
+        --without-miniupnpc --without-bip70 --disable-tests --disable-bench \
+        --disable-zmq "$@" \
+        BDB_CFLAGS="-I$BDB_ROOT/usr/include" \
+        BDB_LIBS="$BDB_ROOT/usr/lib/x86_64-linux-gnu/libdb_cxx.a"
+    timeout 540 unshare -Urn make -C src -j8 scootercoind scootercoin-cli
+}
+configure_node "$U_SOURCE"
+configure_node "$P_SOURCE" --with-liboqs="$PQ_WORK/oqs/oqs-install"
+
+install -D -m 700 "$U_SOURCE/src/scootercoind" "$PQ_WORK/bin/U/scootercoind"
+install -D -m 700 "$U_SOURCE/src/scootercoin-cli" "$PQ_WORK/bin/U/scootercoin-cli"
+install -D -m 700 "$P_SOURCE/src/scootercoind" "$PQ_WORK/bin/P/scootercoind"
+install -D -m 700 "$P_SOURCE/src/scootercoin-cli" "$PQ_WORK/bin/P/scootercoin-cli"
+```
+
+Build the ctypes binding and the standalone verification probe from P's already
+built libraries and the same pinned static liboqs. No new dependency is fetched:
+
+```bash
+timeout 540 unshare -Urn bash "$P_SOURCE/test/pq/build-harness.sh" \
+    --source "$P_SOURCE" --liboqs-prefix "$PQ_WORK/oqs/oqs-install" \
+    --output "$PQ_WORK/harness"
+```
+
+`check-pq-kat.py` is an optional provenance utility for a liboqs build that also
+has `vectors_sig`; pass its source and build directories explicitly with
+`--source-dir` and `--build-dir`.
+
+## One command
+
+```bash
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite all --build-dir "$PQ_WORK/harness" --workdir "$PQ_WORK/run-01"
+```
+
+Use `--suite consensus` or `--suite wallet` for one suite. `--workdir` must not
+already exist. CLI paths default to `scootercoin-cli` beside each daemon;
+`--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
+The explicit `--oqs-harness` and `--verify-bench` options, and the equivalent
+`PQ_*` environment variables shown in `run.sh`, support other build layouts.
+`PQ_FUNCTIONAL_FRAMEWORK` overrides the default in-repo functional framework.
+
+Expected successful output includes both unchanged suite summaries and zero
+leftover daemons after each suite and at exit:
+
+```text
+SUMMARY 284/284 checks passed; exit=0
+SUMMARY 355/355 checks passed; exit=0
+pgrep: 0 daemons after consensus
+pgrep: 0 daemons after wallet
+pgrep: 0 daemons at run.sh exit
+run.sh suite=all exit=0
+```
+
+Logs and node excerpts are below `WORKDIR/SUITE/run/run-01`. Exit 0 requires all
+checks, RPC shutdown and daemon cleanup to pass. Test, isolation or cleanup
+failures return nonzero; usage errors return 2. An external `timeout` returns
+124, in which case rerun with another fresh workdir.
+
+`pos_softfork_test.py` remains importable as the shared synthetic staker. The
+old standalone 1A marker scenario is not a suite because its fixed-height `poc`
+rule no longer exists on this branch.
+
+## Isolation
+
+`run.sh` re-executes itself under `unshare -Urn` unless the namespace already
+contains only `lo`, then raises loopback before starting any node. Every node
+uses regtest, loopback-only bind/RPC settings, `-dnsseed=0`, `-discover=0`,
+`-listenonion=0` and `-onlynet=ipv4`. Peers are added explicitly on `127.0.0.1`.
+The suites check interfaces and `getpeerinfo` at start and end, stop nodes via
+RPC, and the wrapper checks `pgrep` for zero daemons. Proxies are unset. Never
+supply an installed system daemon or an existing wallet to this harness.

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Run isolated PQ suites; example: ./run.sh --u U/scootercoind --p P/scootercoind --suite all --workdir WORK/run-01
+set -euo pipefail
+umask 077
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+self=$here/run.sh
+original_args=("$@")
+suite=all
+u_daemon=${PQ_U_DAEMON:-}
+p_daemon=${PQ_P_DAEMON:-}
+u_cli=${PQ_U_CLI:-}
+p_cli=${PQ_P_CLI:-}
+workdir=
+build_dir=${PQ_BUILD_DIR:-$here/build}
+oqs_harness=${PQ_OQS_HARNESS:-}
+verify_bench=${PQ_VERIFY_BENCH:-}
+
+usage() {
+    cat >&2 <<'EOF'
+usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
+              [--suite consensus|wallet|all] [--build-dir HARNESS_BUILD]
+              [--u-cli U_CLI] [--p-cli P_CLI]
+              [--oqs-harness OQS_HARNESS_SO] [--verify-bench PQ_VERIFY_BENCH]
+EOF
+    exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --u) u_daemon=${2:?missing value for --u}; shift 2 ;;
+        --p) p_daemon=${2:?missing value for --p}; shift 2 ;;
+        --u-cli) u_cli=${2:?missing value for --u-cli}; shift 2 ;;
+        --p-cli) p_cli=${2:?missing value for --p-cli}; shift 2 ;;
+        --suite) suite=${2:?missing value for --suite}; shift 2 ;;
+        --workdir) workdir=${2:?missing value for --workdir}; shift 2 ;;
+        --build-dir) build_dir=${2:?missing value for --build-dir}; shift 2 ;;
+        --oqs-harness) oqs_harness=${2:?missing value for --oqs-harness}; shift 2 ;;
+        --verify-bench) verify_bench=${2:?missing value for --verify-bench}; shift 2 ;;
+        -h|--help) usage ;;
+        *) echo "unknown argument: $1" >&2; usage ;;
+    esac
+done
+
+[[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
+[[ $suite == consensus || $suite == wallet || $suite == all ]] || usage
+[[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
+
+u_daemon=$(readlink -f -- "$u_daemon")
+p_daemon=$(readlink -f -- "$p_daemon")
+u_cli=$(readlink -f -- "${u_cli:-$(dirname -- "$u_daemon")/scootercoin-cli}")
+p_cli=$(readlink -f -- "${p_cli:-$(dirname -- "$p_daemon")/scootercoin-cli}")
+build_dir=$(readlink -f -- "$build_dir")
+oqs_harness=$(readlink -f -- "${oqs_harness:-$build_dir/oqs-harness.so}")
+verify_bench=$(readlink -f -- "${verify_bench:-$build_dir/pq-verify-bench}")
+workdir=$(readlink -m -- "$workdir")
+for executable in "$u_daemon" "$p_daemon" "$u_cli" "$p_cli" "$verify_bench"; do
+    [[ -x $executable ]] || { echo "not executable: $executable" >&2; exit 1; }
+done
+[[ -r $oqs_harness ]] || { echo "liboqs harness binding not readable: $oqs_harness" >&2; exit 1; }
+
+interfaces=$(ip -o link show | awk -F': ' '{print $2}')
+if [[ $interfaces != lo ]]; then
+    exec unshare -Urn "$self" "${original_args[@]}"
+fi
+[[ $interfaces == lo ]] || { echo "network namespace must contain loopback only" >&2; exit 1; }
+ip link set lo up
+ip -o link show lo | grep -q '<LOOPBACK,UP' || { echo "failed to bring loopback up" >&2; exit 1; }
+echo "network namespace interfaces: [$interfaces]; loopback is UP"
+[[ $(pgrep -xc scootercoind || true) == 0 ]] || { echo "a scootercoind process already exists" >&2; exit 1; }
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+export PQ_U_DAEMON=$u_daemon PQ_P_DAEMON=$p_daemon
+export PQ_U_CLI=$u_cli PQ_P_CLI=$p_cli
+export PQ_OQS_HARNESS=$oqs_harness PQ_VERIFY_BENCH=$verify_bench
+mkdir -p -m 700 -- "$workdir"
+
+check_daemons() {
+    local when=$1 left
+    left=$(pgrep -xc scootercoind || true)
+    echo "pgrep: $left daemons $when"
+    [[ $left == 0 ]]
+}
+
+check_interfaces() {
+    local when=$1 current
+    current=$(ip -o link show | awk -F': ' '{print $2}')
+    echo "network namespace interfaces $when: [$current]"
+    [[ $current == lo ]]
+}
+
+save_excerpts() {
+    local suite_name=$1 run_dir=$2 node log
+    if [[ $suite_name == consensus ]]; then
+        for node in U P fresh-U fresh-P A B; do
+            log=$run_dir/$node/regtest/debug.log
+            [[ -f $log ]] || continue
+            grep -E 'pqmldsa|ML-DSA-44|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
+                "$log" >"$run_dir/node-$node-excerpt.log" || true
+        done
+    else
+        for node in U P restore-dump restore-bdb; do
+            log=$run_dir/$node/regtest/debug.log
+            [[ -f $log ]] || continue
+            grep -E 'CreateCoinStake : added kernel|CheckStake\(\) : new proof-of-stake block found|Skipping mature PQ wallet output|Shutdown: done' \
+                "$log" | sed -E 's/[[:blank:]]+$//' >"$run_dir/node-$node-excerpt.log" || true
+        done
+    fi
+}
+
+run_suite() {
+    local suite_name=$1 script=$2 suite_status=0
+    local suite_dir=$workdir/$suite_name
+    mkdir -m 700 -- "$suite_dir"
+    echo "== PQ suite: $suite_name =="
+    PQ_WORKDIR=$suite_dir python3 -B -u "$here/$script" run-01 || suite_status=$?
+    save_excerpts "$suite_name" "$suite_dir/run/run-01"
+    check_interfaces "after $suite_name" || suite_status=1
+    check_daemons "after $suite_name" || suite_status=1
+    return "$suite_status"
+}
+
+status=0
+if [[ $suite == consensus || $suite == all ]]; then
+    run_suite consensus pq_softfork_test.py || status=$?
+fi
+if [[ $suite == wallet || $suite == all ]]; then
+    run_suite wallet pq_wallet_test.py || status=$?
+fi
+check_interfaces "at run.sh exit" || status=1
+check_daemons "at run.sh exit" || status=1
+echo "run.sh suite=$suite exit=$status"
+exit "$status"

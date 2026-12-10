@@ -310,7 +310,7 @@ static UniValue sweepkeyoutputs(const JSONRPCRequest& request)
             {"conf_target", UniValueType(UniValue::VNUM)},
             {"estimate_mode", UniValueType(UniValue::VSTR)},
             {"feeRate", UniValueType()},
-        });
+        }, true, true);
         if (options.exists("broadcast")) broadcast = options["broadcast"].get_bool();
         if (options.exists("feeRate")) {
             coin_control.m_feerate = CFeeRate(AmountFromValue(options["feeRate"]));

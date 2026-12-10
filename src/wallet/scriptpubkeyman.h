@@ -37,6 +37,8 @@ public:
     virtual const CKeyingMaterial& GetEncryptionKey() const = 0;
     virtual bool HasEncryptionKeys() const = 0;
     virtual bool IsLocked() const = 0;
+    /** Exposure history depends on IsMine; key/script changes must invalidate it. */
+    virtual void InvalidateExposureHistory() {}
 };
 
 //! Default for -keypool

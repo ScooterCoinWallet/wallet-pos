@@ -674,7 +674,9 @@ bool LegacyScriptPubKeyMan::LoadCScript(const CScript& redeemScript)
         return true;
     }
 
-    return FillableSigningProvider::AddCScript(redeemScript);
+    const bool added = FillableSigningProvider::AddCScript(redeemScript);
+    if (added) m_storage.InvalidateExposureHistory();
+    return added;
 }
 
 void LegacyScriptPubKeyMan::LoadKeyMetadata(const CKeyID& keyID, const CKeyMetadata& meta)
@@ -695,7 +697,9 @@ bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pu
 {
     LOCK(cs_KeyStore);
     if (!m_storage.HasEncryptionKeys()) {
-        return FillableSigningProvider::AddKeyPubKey(key, pubkey);
+        const bool added = FillableSigningProvider::AddKeyPubKey(key, pubkey);
+        if (added) m_storage.InvalidateExposureHistory();
+        return added;
     }
 
     if (m_storage.IsLocked()) {
@@ -711,6 +715,7 @@ bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pu
     if (!AddCryptedKey(pubkey, vchCryptedSecret)) {
         return false;
     }
+    m_storage.InvalidateExposureHistory();
     return true;
 }
 
@@ -778,6 +783,7 @@ bool LegacyScriptPubKeyMan::RemoveWatchOnly(const CScript &dest)
         // Related CScripts are not removed; having superfluous scripts around is
         // harmless (see comment in ImplicitlyLearnRelatedKeyScripts).
     }
+    m_storage.InvalidateExposureHistory();
 
     if (!HaveWatchOnly())
         NotifyWatchonlyChanged(false);
@@ -801,6 +807,7 @@ bool LegacyScriptPubKeyMan::AddWatchOnlyInMem(const CScript &dest)
         mapWatchKeys[pubKey.GetID()] = pubKey;
         ImplicitlyLearnRelatedKeyScripts(pubKey);
     }
+    m_storage.InvalidateExposureHistory();
     return true;
 }
 
@@ -1376,6 +1383,7 @@ bool LegacyScriptPubKeyMan::AddCScriptWithDB(WalletBatch& batch, const CScript& 
 {
     if (!FillableSigningProvider::AddCScript(redeemScript))
         return false;
+    m_storage.InvalidateExposureHistory();
     if (batch.WriteCScript(Hash160(redeemScript), redeemScript)) {
         m_storage.UnsetBlankWalletFlag(batch);
         return true;

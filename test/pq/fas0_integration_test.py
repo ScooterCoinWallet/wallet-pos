@@ -337,6 +337,21 @@ def prove_incremental_history(tip, initial_coin):
     require("incremental inserts, transaction RPCs and rescan share exposure history without full rebuilds",
             insertion_rebuilds == 0 and rpc_rebuilds == 0 and rescan_rebuilds == 0,
             f"insertions={insertion_rebuilds} rpc={rpc_rebuilds} rescan={rescan_rebuilds}")
+
+    # A signed-message marker deliberately invalidates the cache. Requiring one
+    # subsequent rebuild makes this check fail even if the cache and its log line
+    # are removed altogether, not only when every insertion forces a rebuild.
+    identity = rpc("P", "getnewaddress", "history-invalidation", "legacy")
+    offset = debug.stat().st_size
+    rpc("P", "signmessage", identity, "invalidate exposure history once")
+    rpc("P", "listexposure")
+    rpc("P", "listexposure")
+    with debug.open() as stream:
+        stream.seek(offset)
+        invalidation_lines = stream.read()
+    invalidation_rebuilds = invalidation_lines.count("Exposure history rebuilt")
+    require("one signed-message invalidation causes exactly one lazy exposure-history rebuild",
+            invalidation_rebuilds == 1, f"rebuilds={invalidation_rebuilds}")
     return tip
 
 

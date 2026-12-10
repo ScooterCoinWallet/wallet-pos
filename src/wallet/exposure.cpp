@@ -144,16 +144,28 @@ void ExposureHistory::AddTransaction(const CWallet& wallet, const CWalletTx& wtx
         std::vector<std::vector<unsigned char>> solutions;
         const txnouttype type = Solver(script, solutions);
         const bool owned_p2pk = type == TX_PUBKEY && wallet.IsMine(script) != ISMINE_NO;
-        const bool owned_bare_multisig = type == TX_MULTISIG && IsWhollyOwnedBareMultisig(wallet, script);
         const auto keys = WalletOutputKeys(wallet, script);
-        if (owned_p2pk || owned_bare_multisig) {
-            // A published output reveals its keys even before it is spent. Keep the
-            // output txid as evidence for sibling hash-committed outputs.
+        if (owned_p2pk || type == TX_MULTISIG) {
+            // A published output reveals its keys even before it is spent. Bare
+            // multisig publishes every participant key, including participants
+            // for which this wallet has only watch-only or partial ownership.
             for (const CKeyID& key : keys) RememberReveal(revealed_keys, key, txid);
         }
         if (wallet.IsMine(script) == ISMINE_NO) continue;
         for (const CKeyID& key : keys) {
             if (wallet.HasSignedMessage(PKHash(key))) message_signed_keys.insert(key);
+        }
+    }
+
+    // A child may have entered the wallet before its parent. Now that this
+    // parent is known, revisit already-processed children through mapTxSpends.
+    for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
+        const auto children = wallet.mapTxSpends.equal_range(COutPoint(txid, n));
+        for (auto it = children.first; it != children.second; ++it) {
+            const auto child = wallet.mapWallet.find(it->second);
+            if (child != wallet.mapWallet.end() && processed_transactions.erase(child->first)) {
+                AddTransaction(wallet, child->second);
+            }
         }
     }
 }
@@ -209,7 +221,9 @@ std::set<ExposureClass> ClassifyOutputExposure(const CWallet& wallet, const Expo
             key_revealed = true;
             if (!candidate.IsNull() || key_reveal.IsNull()) key_reveal = candidate;
         }
-        if (history.message_signed_keys.count(key)) {
+        if (history.message_signed_keys.count(key) || wallet.HasSignedMessage(PKHash(key))) {
+            // The destination check must also cover an identity key that has
+            // signed a message but has never had a wallet output.
             key_revealed = true;
             message_signed = true;
         }
@@ -294,23 +308,24 @@ std::vector<unsigned int> GetExposureWarningOutputs(const CWallet& wallet, const
 {
     AssertLockHeld(wallet.cs_wallet);
     std::vector<unsigned int> outputs;
-    bool has_classifiable_output = false;
+    bool has_owned_output = false;
     for (const CTxOut& output : wtx.tx->vout) {
-        if (wallet.IsMine(output.scriptPubKey) == ISMINE_NO) continue;
-        std::vector<std::vector<unsigned char>> solutions;
-        const txnouttype type = Solver(output.scriptPubKey, solutions);
-        if (type == TX_PUBKEY || type == TX_PUBKEYHASH || type == TX_WITNESS_V0_KEYHASH ||
-            type == TX_SCRIPTHASH || type == TX_WITNESS_V0_SCRIPTHASH) {
-            has_classifiable_output = true;
+        if (wallet.IsMine(output.scriptPubKey) != ISMINE_NO || IsWhollyOwnedBareMultisig(wallet, output.scriptPubKey)) {
+            has_owned_output = true;
             break;
         }
     }
-    if (!has_classifiable_output) return outputs;
+    if (!has_owned_output) return outputs;
 
+    // Do not filter by script type: watch-only bare multisig and revealed
+    // nonstandard scripts need the same receive warning as standard outputs.
     const ExposureHistory& history = wallet.GetExposureHistory();
     for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
         const CScript& script = wtx.tx->vout[i].scriptPubKey;
-        if (wallet.IsMine(script) != ISMINE_NO && HasExposureWarning(wallet, history, script)) outputs.push_back(i);
+        if ((wallet.IsMine(script) != ISMINE_NO || IsWhollyOwnedBareMultisig(wallet, script)) &&
+            HasExposureWarning(wallet, history, script)) {
+            outputs.push_back(i);
+        }
     }
     return outputs;
 }

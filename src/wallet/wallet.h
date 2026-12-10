@@ -916,7 +916,7 @@ public:
     bool AddToWallet(const CWalletTx& wtxIn, bool fFlushOnClose=true);
     const ExposureHistory& GetExposureHistory() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void NoteExposureTransaction(const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    void InvalidateExposureHistory() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void InvalidateExposureHistory() override EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void LoadToWallet(CWalletTx& wtxIn) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void transactionAddedToMempool(const CTransactionRef& tx) override;
     void blockConnected(const CBlock& block, int height) override;

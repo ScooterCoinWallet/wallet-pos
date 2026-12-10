@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <string>
+#include <vector>
 
 int main(int argc, char** argv)
 {
@@ -21,7 +23,7 @@ int main(int argc, char** argv)
         std::cout << HexStr(wrapped) << "\n";
         return 0;
     }
-    if (argc != 5) return 2;
+    if (argc != 5 && argc != 7) return 2;
     const ECCVerifyHandle ecc;
     const auto bytes = ParseHex(argv[1]);
     CDataStream stream(bytes, SER_NETWORK, PROTOCOL_VERSION);
@@ -32,10 +34,12 @@ int main(int argc, char** argv)
     const CScript spent(script.begin(), script.end());
     const CAmount amount = std::stoll(argv[3]);
     const auto flags = static_cast<unsigned int>(std::stoul(argv[4]));
+    const size_t input_index = argc == 7 ? std::stoul(argv[5]) : 0;
+    const size_t count = argc == 7 ? std::stoul(argv[6]) : 201;
+    if (input_index >= tx.vin.size() || count == 0) return 2;
     const PrecomputedTransactionData data(tx);
-    const TransactionSignatureChecker checker(&tx, 0, amount, data);
-    const auto& input = tx.vin.at(0);
-    constexpr size_t count = 201;
+    const TransactionSignatureChecker checker(&tx, input_index, amount, data);
+    const auto& input = tx.vin[input_index];
     std::vector<long long> ns;
     ns.reserve(count);
     for (size_t i = 0; i < count; ++i) {
@@ -46,5 +50,11 @@ int main(int argc, char** argv)
         ns.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
     }
     std::sort(ns.begin(), ns.end());
-    std::cout << "median_ns=" << ns[count / 2] << " verifications=" << count << "\n";
+    const auto percentile = [&ns](size_t percentage) {
+        return ns[std::min(ns.size() - 1, static_cast<size_t>(std::ceil(percentage * ns.size() / 100.0)) - 1)];
+    };
+    std::cout << "median_ns=" << ns[count / 2] << " verifications=" << count
+              << " min_ns=" << ns.front() << " p95_ns=" << percentile(95)
+              << " p99_ns=" << percentile(99) << " max_ns=" << ns.back()
+              << " input=" << input_index << "\n";
 }

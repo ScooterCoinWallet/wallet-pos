@@ -20,6 +20,7 @@ extern "C" {
 }
 
 #include <boost/test/unit_test.hpp>
+#include <univalue.h>
 
 #include <memory>
 #include <string>
@@ -398,7 +399,7 @@ BOOST_AUTO_TEST_CASE(assembler_skips_over_cap_packages)
     for (const auto& tx : spends) {
         m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(tx));
     }
-    const auto chainparams = ActiveChainParams(GetTransactionWeight(spends[0]));
+    const auto chainparams = ActiveChainParams(GetTransactionWeight(CTransaction(spends[0])));
     std::unique_ptr<CBlockTemplate> block = BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
     BOOST_REQUIRE(block != nullptr);
     BOOST_CHECK_EQUAL(block->block.vtx.size(), 2);
@@ -412,7 +413,7 @@ BOOST_AUTO_TEST_CASE(assembler_skips_over_cap_packages)
     CMutableTransaction child = SignedPqSpend(COutPoint(parent.GetHash(), 0), TEST_AMOUNT, key);
     m_node.mempool->addUnchecked(entry.Fee(0).Time(GetTime()).FromTx(parent));
     m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(child));
-    const auto package_params = ActiveChainParams(GetTransactionWeight(child) - 1);
+    const auto package_params = ActiveChainParams(GetTransactionWeight(CTransaction(child)) - 1);
     block = BlockAssembler(*m_node.mempool, *package_params).CreateNewBlock(CScript() << OP_TRUE);
     BOOST_REQUIRE(block != nullptr);
     BOOST_CHECK_EQUAL(block->block.vtx.size(), 1);

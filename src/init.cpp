@@ -993,7 +993,7 @@ bool AppInitParameterInteraction()
     // reconstruct the branch-local counts.
     if (gArgs.GetArg("-prune", 0)) {
         if (chainparams.GetConsensus().pqCapMode == Consensus::PqCapMode::COUNT) {
-            return InitError(_("-prune is incompatible with -pqcap=count because count-mode window history requires block and undo data after restart."));
+            return InitError("-prune is incompatible with -pqcap=count because count-mode window history requires block and undo data after restart.");
         }
         if (gArgs.GetBoolArg("-txindex", DEFAULT_TXINDEX))
             return InitError(_("Prune mode is incompatible with -txindex.").translated);

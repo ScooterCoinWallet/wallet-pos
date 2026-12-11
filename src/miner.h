@@ -42,6 +42,10 @@ static const int32_t STAKER_POLLING_PERIOD = 5000;
 //How much time to spend trying to process transactions when using the generate RPC call
 static const int32_t POW_MINER_MAX_TIME = 60;
 
+/** PQ packages use their own fee market. Keep their default minimum above the
+ * classical default so cheap PQ traffic cannot displace classical packages. */
+static const CAmount DEFAULT_BLOCK_MIN_PQ_TX_FEE = 2000;
+
 struct CBlockTemplate
 {
     CBlock block;
@@ -142,6 +146,7 @@ struct update_for_parent_inclusion
 enum class BlockTemplateError {
     NONE,
     PQ_WINDOW_HISTORY_UNAVAILABLE,
+    PQ_CAP_INVALID,
 };
 
 /** Whether the staker may wait and retry instead of exiting its thread. */
@@ -160,6 +165,8 @@ private:
     bool fIncludeWitness;
     unsigned int nBlockMaxWeight;
     CFeeRate blockMinFeeRate;
+    CFeeRate blockMinPqFeeRate;
+    bool fSkipPqCapForTesting;
 
     // Information on the current status of the block
     uint64_t nBlockWeight;
@@ -187,6 +194,9 @@ public:
         Options();
         size_t nBlockMaxWeight;
         CFeeRate blockMinFeeRate;
+        CFeeRate blockMinPqFeeRate;
+        /** Test-only hook: exercise the final recount independently of the filter. */
+        bool fSkipPqCapForTesting;
     };
 
     explicit BlockAssembler(const CTxMemPool& mempool, const CChainParams& params);
@@ -224,7 +234,8 @@ private:
     bool TestPackageTransactions(const CTxMemPool::setEntries& package);
     /** Check the whole package atomically against the active PQ cap. */
     bool TestPackagePq(const CTxMemPool::setEntries& package, CCoinsViewCache& view,
-                       uint64_t& package_weight, uint32_t& package_count) const;
+                       uint64_t& package_weight, uint32_t& package_count,
+                       bool& package_is_pq) const;
     /** Return true if given transaction from mapTx has already been evaluated,
       * or if the transaction's cached data in mapTx is incorrect. */
     bool SkipMapTxEntry(CTxMemPool::txiter it, indexed_modified_transaction_set& mapModifiedTx, CTxMemPool::setEntries& failedTx) EXCLUSIVE_LOCKS_REQUIRED(m_mempool.cs);

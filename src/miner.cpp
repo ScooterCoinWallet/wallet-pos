@@ -48,6 +48,8 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 
 BlockAssembler::Options::Options() {
     blockMinFeeRate = CFeeRate(DEFAULT_BLOCK_MIN_TX_FEE);
+    blockMinPqFeeRate = CFeeRate(DEFAULT_BLOCK_MIN_PQ_TX_FEE);
+    fSkipPqCapForTesting = false;
     nBlockMaxWeight = DEFAULT_BLOCK_MAX_WEIGHT;
 }
 
@@ -56,6 +58,8 @@ BlockAssembler::BlockAssembler(const CTxMemPool& mempool, const CChainParams& pa
       m_mempool(mempool)
 {
     blockMinFeeRate = options.blockMinFeeRate;
+    blockMinPqFeeRate = options.blockMinPqFeeRate;
+    fSkipPqCapForTesting = options.fSkipPqCapForTesting;
     // Limit weight to between 4K and MAX_BLOCK_WEIGHT-4K for sanity:
     nBlockMaxWeight = std::max<size_t>(4000, std::min<size_t>(MAX_BLOCK_WEIGHT - 4000, options.nBlockMaxWeight));
 }
@@ -102,7 +106,8 @@ Optional<int64_t> BlockAssembler::m_last_block_weight{nullopt};
 
 bool IsRetryableBlockTemplateError(BlockTemplateError error)
 {
-    return error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE;
+    return error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE ||
+           error == BlockTemplateError::PQ_CAP_INVALID;
 }
 
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fProofOfStake, int64_t* pTotalFees, int32_t nTime, bool fAddTxs, BlockTemplateError* error)
@@ -226,7 +231,21 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     pblock->nNonce         = 0;
     pblocktemplate->vTxSigOpsCost[0] = WITNESS_SCALE_FACTOR * GetLegacySigOpCount(*pblock->vtx[0]);
 
+    // Recount the completed template through the same consensus helper used by
+    // ConnectBlock. PoS otherwise reaches no TestBlockValidity before signing.
+    // The local index is confined to this check and never enters the block map.
+    const uint256 block_hash = pblock->GetHash();
+    CBlockIndex indexDummy(*pblock);
+    indexDummy.pprev = pindexPrev;
+    indexDummy.nHeight = nHeight;
+    indexDummy.phashBlock = &block_hash;
+    CCoinsViewCache final_view(&::ChainstateActive().CoinsTip());
     BlockValidationState state;
+    if (!CheckPqCapBlock(*pblock, &indexDummy, final_view, chainparams.GetConsensus(), state)) {
+        if (error) *error = BlockTemplateError::PQ_CAP_INVALID;
+        LogPrintf("BlockAssembler: final PQ cap recount rejected the candidate: %s\n", state.ToString());
+        return nullptr;
+    }
     if (!fProofOfStake && !TestBlockValidity(state, chainparams, *pblock, pindexPrev, false, false)) {
         throw std::runtime_error(strprintf("%s: TestBlockValidity failed: %s", __func__, state.ToString()));
     }
@@ -273,11 +292,11 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
 }
 
 bool BlockAssembler::TestPackagePq(const CTxMemPool::setEntries& package, CCoinsViewCache& view,
-                                   uint64_t& package_weight, uint32_t& package_count) const
+                                   uint64_t& package_weight, uint32_t& package_count,
+                                   bool& package_is_pq) const
 {
     package_weight = 0;
     package_count = 0;
-    if (!pqCapActive) return true;
     for (const CTxMemPool::txiter entry : package) {
         const CTransaction& tx = entry->GetTx();
         const bool is_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
@@ -288,6 +307,8 @@ bool BlockAssembler::TestPackagePq(const CTxMemPool::setEntries& package, CCoins
             ++package_count;
         }
     }
+    package_is_pq = package_count != 0;
+    if (!pqCapActive || fSkipPqCapForTesting) return true;
     if (!pqWindowValid && package_count != 0) return false;
     const Consensus::Params& params = chainparams.GetConsensus();
     if (params.pqCapMode == Consensus::PqCapMode::WEIGHT) {
@@ -400,7 +421,8 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
     // close to full; this is just a simple heuristic to finish quickly if the
     // mempool has a lot of entries.
     const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
-    int64_t nConsecutiveFailed = 0;
+    int64_t nConsecutiveFailedClassical = 0;
+    int64_t nConsecutiveFailedPq = 0;
 
     while (mi != m_mempool.mapTx.get<ancestor_score>().end() || !mapModifiedTx.empty()) {
         // First try to find a new transaction in mapTx to evaluate.
@@ -449,30 +471,6 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
             packageSigOpsCost = modit->nSigOpCostWithAncestors;
         }
 
-        if (packageFees < blockMinFeeRate.GetFee(packageSize)) {
-            // Everything else we might consider has a lower fee rate
-            return;
-        }
-
-        if (!TestPackage(packageSize, packageSigOpsCost)) {
-            if (fUsingModified) {
-                // Since we always look at the best entry in mapModifiedTx,
-                // we must erase failed entries so that we can consider the
-                // next best entry on the next loop iteration
-                mapModifiedTx.get<ancestor_score>().erase(modit);
-                failedTx.insert(iter);
-            }
-
-            ++nConsecutiveFailed;
-
-            if (nConsecutiveFailed > MAX_CONSECUTIVE_FAILURES && nBlockWeight >
-                    nBlockMaxWeight - 4000) {
-                // Give up if we're close to full and haven't succeeded in a while
-                break;
-            }
-            continue;
-        }
-
         CTxMemPool::setEntries ancestors;
         uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
         std::string dummy;
@@ -492,7 +490,13 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
 
         uint64_t packagePqWeight = 0;
         uint32_t packagePqCount = 0;
-        if (!TestPackagePq(ancestors, pq_view, packagePqWeight, packagePqCount)) {
+        bool packageIsPq = false;
+        const bool packageFitsPq = TestPackagePq(ancestors, pq_view, packagePqWeight,
+                                                 packagePqCount, packageIsPq);
+        const CFeeRate& classMinFeeRate = packageIsPq ? blockMinPqFeeRate : blockMinFeeRate;
+        if (packageFees < classMinFeeRate.GetFee(packageSize)) {
+            // A low package ends only its own class's candidacy. Another class
+            // with a lower minimum may still have selectable packages later.
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
                 failedTx.insert(iter);
@@ -500,8 +504,41 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
             continue;
         }
 
-        // This transaction will make it in; reset the failed counter.
-        nConsecutiveFailed = 0;
+        if (!packageFitsPq) {
+            // Cap exhaustion is cheap, class-local and not a block-size failure.
+            // In particular it must not feed the classical failure cut-off.
+            if (fUsingModified) {
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+            continue;
+        }
+
+        if (!TestPackage(packageSize, packageSigOpsCost)) {
+            if (fUsingModified) {
+                // Since we always look at the best entry in mapModifiedTx,
+                // we must erase failed entries so that we can consider the
+                // next best entry on the next loop iteration
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+
+            int64_t& classFailures = packageIsPq ? nConsecutiveFailedPq : nConsecutiveFailedClassical;
+            ++classFailures;
+
+            if (nConsecutiveFailedClassical > MAX_CONSECUTIVE_FAILURES &&
+                    nConsecutiveFailedPq > MAX_CONSECUTIVE_FAILURES &&
+                    nBlockWeight > nBlockMaxWeight - 4000) {
+                // Both classes have failed repeatedly near a full block. Never
+                // let one class's failures cut off a package from the other.
+                break;
+            }
+            continue;
+        }
+
+        // This transaction will make it in; reset both classes' failed counters.
+        nConsecutiveFailedClassical = 0;
+        nConsecutiveFailedPq = 0;
         nPqWeight += packagePqWeight;
         nPqCount += packagePqCount;
         nPqWindowCount += packagePqCount;
@@ -670,7 +707,11 @@ void ThreadStakeMiner(CWallet *pwallet, CConnman* connman, CTxMemPool* mempool)
             std::unique_ptr<CBlockTemplate> pblocktemplate(BlockAssembler(*mempool, Params()).CreateNewBlock(CScript(), true, &nTotalFees, 0, false, &template_error));
             if (!pblocktemplate.get()) {
                 if (IsRetryableBlockTemplateError(template_error)) {
-                    LogPrintf("ThreadStakeMiner(): PQ window history unavailable; retrying after the normal staking interval\n");
+                    if (template_error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE) {
+                        LogPrintf("ThreadStakeMiner(): PQ window history unavailable; retrying after the normal staking interval\n");
+                    } else {
+                        LogPrintf("ThreadStakeMiner(): final PQ cap recount failed; retrying after the normal staking interval\n");
+                    }
                     UninterruptibleSleep(std::chrono::milliseconds{nMinerSleep});
                     continue;
                 }
@@ -708,7 +749,11 @@ void ThreadStakeMiner(CWallet *pwallet, CConnman* connman, CTxMemPool* mempool)
                         if (IsRetryableBlockTemplateError(filled_template_error)) {
                             // Leave this timestamp search. The common sleep below
                             // supplies the normal interval before the next attempt.
-                            LogPrintf("ThreadStakeMiner(): PQ window history unavailable; retrying after the normal staking interval\n");
+                            if (filled_template_error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE) {
+                                LogPrintf("ThreadStakeMiner(): PQ window history unavailable; retrying after the normal staking interval\n");
+                            } else {
+                                LogPrintf("ThreadStakeMiner(): final PQ cap recount failed; retrying after the normal staking interval\n");
+                            }
                             break;
                         }
                         LogPrintf("ThreadStakeMiner(): Failed to create block template; thread exiting...\n");

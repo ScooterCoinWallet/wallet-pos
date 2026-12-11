@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+# Exercise class-aware PoW/PoS assembly; normally: PQ_WORKDIR=... python3 -B -u pq_lane_miner_test.py run-01 --profile mldsa65
+"""Prove both PQ fee lanes and atomic CPFP selection on isolated synthetic regtest."""
+
+import argparse
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import pq_softfork_test as pq
+import pos_softfork_test as base
+import pq_cap_test as cap
+from test_framework.messages import ToHex
+from test_framework.script import CScript
+
+HERE = Path(__file__).resolve().parent
+MODE = os.environ.get("PQ_CAP", "weight")
+WEIGHT_CAP = 16_000
+ALWAYS_ACTIVE = "pqmldsa:-1:-1"
+KEY = None
+NATIVE = []
+CLASSICAL = []
+POW_COINS = []
+CAP = {}
+
+
+def require(label, ok, detail=""):
+    base.check(label, ok, detail)
+    if not ok:
+        raise RuntimeError(label)
+
+
+def running():
+    return tuple(name for name, process in base.procs.items() if process.poll() is None)
+
+
+def start_p(ordinal, staking=False, restart=False):
+    """Start P without wallet rebroadcast, so restarted scenarios stay isolated."""
+    port = 29300 + ordinal
+    datadir = base.RUN / "P"
+    datadir.mkdir(mode=0o700, exist_ok=restart)
+    cfg = {"bin": pq.daemon_for("P"), "cli": pq.cli_for("P"), "p2p": port,
+           "rpc": port + 20, "password": secrets.token_hex(24),
+           "now": base.last_time, "label": "P"}
+    cap.NODES["P"] = cfg
+    conf = datadir / "scootercoin.conf"
+    conf.write_text(f"regtest=1\n[regtest]\nrpcuser=poc\nrpcpassword={cfg['password']}\n")
+    conf.chmod(0o600)
+    args = [
+        str(cfg["bin"]), f"-datadir={datadir}", "-regtest", "-server=1", "-listen=1",
+        "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4", "-keypool=6",
+        f"-bind=127.0.0.1:{port}", f"-port={port}", "-rpcbind=127.0.0.1",
+        "-rpcallowip=127.0.0.1", f"-rpcport={cfg['rpc']}", "-par=1", "-persistmempool=0",
+        "-printtoconsole=0", f"-mocktime={base.last_time}", f"-staking={int(staking)}",
+        "-wallet=", "-walletbroadcast=0", "-fallbackfee=0.0001", "-debug=net",
+        "-debug=validation", "-debug=mempool", "-debug=mempoolrej", "-debug=coinstake",
+        f"-vbparams={ALWAYS_ACTIVE}", f"-pqprofile={pq.PROFILE_NAME}",
+        f"-pqcap={CAP['mode']}", f"-pqcapweight={CAP['weight_limit']}",
+        f"-pqcapcount={CAP['count_limit']}", f"-pqcapwindow={CAP['window']}",
+        f"-pqcapwindowmax={CAP['window_max']}",
+    ]
+    base.log(f"START P loopback p2p={port} rpc={cfg['rpc']} cap={CAP['mode']} staking={int(staking)}")
+    with (datadir / "console.log").open("ab") as output:
+        base.procs["P"] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+
+    def ready():
+        if base.procs["P"].poll() is not None:
+            raise RuntimeError(f"P exited before RPC readiness with {base.procs['P'].returncode}")
+        try:
+            cap.rpc("P", "getblockcount", quiet=True)
+            return True
+        except (OSError, base.RPCError):
+            return False
+
+    require("P RPC ready", base.wait_for("P RPC", ready, laps=120, pause=0.25))
+    require("P uses the intended always-active deployment",
+            cap.rpc("P", "getblockchaininfo")["softforks"].get("pqmldsa") is None)
+
+
+def restart_p(staking=False):
+    cap.stop("P")
+    ordinal = cap.NODES["P"]["p2p"] - 29300
+    start_p(ordinal, staking=staking, restart=True)
+    pq.add_peer("P", "U")
+    require("P scenario starts with an empty nonpersistent mempool", not cap.rpc("P", "getrawmempool"))
+
+
+def pq_spend(coin, fee, output_script=None):
+    """One native PQ input and a classical output, signed at the requested fee."""
+    tx = base.make_tx([(coin[0], coin[1], None)],
+                      [(coin[2] - fee, output_script or pq.P2PK)])
+    pq.set_witness(tx, 0, [])
+    tx.wit.vtxinwit[0].scriptWitness.stack = KEY.witness(tx, 0, cap.PQ_SCRIPT, coin[2])
+    tx.rehash()
+    return tx
+
+
+def pq_parent(previous, fresh_pq, fee, extra_pq=()):
+    """A PQ parent with a classical child-output and one or more fresh PQ inputs."""
+    pq_coins = [fresh_pq] + list(extra_pq)
+    inputs = [(previous[0], previous[1], pq.P2PK)] + [(coin[0], coin[1], None) for coin in pq_coins]
+    total = previous[2] + sum(coin[2] for coin in pq_coins)
+    tx = base.make_tx(inputs, [(total - fee, pq.P2PK)])
+    for index, coin in enumerate(pq_coins, 1):
+        pq.set_witness(tx, index, [])
+        tx.wit.vtxinwit[index].scriptWitness.stack = KEY.witness(tx, index, cap.PQ_SCRIPT, coin[2])
+    tx.rehash()
+    return tx
+
+
+def classical_spend(coin, fee):
+    return base.make_tx([(coin[0], coin[1], pq.P2PK)], [(coin[2] - fee, pq.P2PK)])
+
+
+def weight(tx):
+    return 3 * len(tx.serialize_without_witness()) + len(tx.serialize_with_witness())
+
+
+def cap_slots(reference_tx):
+    if MODE == "count":
+        return CAP["count_limit"]
+    slots = CAP["weight_limit"] // weight(reference_tx)
+    require("small test cap admits at least two and fewer than four ordinary PQ spends",
+            2 <= slots < 4, f"slots={slots} weight={weight(reference_tx)}")
+    return slots
+
+
+def submit(transactions):
+    for tx in transactions:
+        require("P admits synthetic miner candidate", rpc_send(tx) == tx.hash)
+
+
+def rpc_send(tx):
+    return cap.rpc("P", "sendrawtransaction", ToHex(tx))
+
+
+def template_txids():
+    data = cap.rpc("P", "getblocktemplate", {"rules": ["segwit", "pqmldsa"]})
+    return {entry["txid"] for entry in data["transactions"]}
+
+
+def check_lane_selection(label, pq_txs, classical_txs, selected_ids, slots):
+    expected_pq = {tx.hash for tx in pq_txs}
+    expected_classical = {tx.hash for tx in classical_txs}
+    included_pq = expected_pq & selected_ids
+    require(f"{label}: PQ lane is filled exactly to its cap",
+            len(included_pq) == slots, f"included={len(included_pq)} slots={slots}")
+    require(f"{label}: classical lane is not starved by PQ traffic",
+            expected_classical <= selected_ids,
+            f"missing={sorted(expected_classical - selected_ids)}")
+    require(f"{label}: excess PQ remains unselected", len(included_pq) < len(expected_pq))
+
+
+def generate_and_agree(label, pq_txs, classical_txs, slots):
+    desc = cap.rpc("P", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
+    hashes = cap.rpc("P", "generatetodescriptor", 1, desc)
+    block_hash = hashes[0]
+    data = cap.rpc("P", "getblock", block_hash, 2)
+    selected = {tx["txid"] for tx in data["tx"]}
+    check_lane_selection(label + " generated block", pq_txs, classical_txs, selected, slots)
+    cap.agree(block_hash)
+    require(f"{label}: patched and unpatched nodes accept the same generated block",
+            cap.rpc("U", "getbestblockhash") == block_hash)
+    return block_hash
+
+
+def pow_lane_case(label, pq_fee, classical_fee, slots):
+    restart_p()
+    pq_txs = [pq_spend(NATIVE.pop(0), pq_fee) for _ in range(8)]
+    classical_txs = [classical_spend(CLASSICAL.pop(0), classical_fee) for _ in range(3)]
+    submit(pq_txs + classical_txs)
+    mempool = cap.rpc("P", "getrawmempool", True)
+    base.log(f"{label}: first PQ mempool entry={mempool[pq_txs[0].hash]}")
+    selected = template_txids()
+    check_lane_selection(label + " PoW template", pq_txs, classical_txs, selected, slots)
+    generate_and_agree(label, pq_txs, classical_txs, slots)
+
+
+def cpfp_case():
+    restart_p()
+    parents = []
+    previous = CLASSICAL.pop(0)
+    for index in range(4):
+        extra = [NATIVE.pop(0) for _ in range(3)] if index == 0 else []
+        parent = pq_parent(previous, NATIVE.pop(0), 12000, extra)
+        parents.append(parent)
+        previous = pq.outpoint(parent, 0)
+    child = classical_spend(previous, 100_000)
+    standalone = classical_spend(CLASSICAL.pop(0), 100_000)
+    submit(parents + [child, standalone])
+    selected = template_txids()
+    require("CPFP package with four PQ ancestors exceeds both small-cap forms",
+            (sum(weight(tx) for tx in parents) > CAP["weight_limit"] if MODE == "weight"
+             else len(parents) > CAP["count_limit"]))
+    require("first multi-input PQ parent alone exceeds the weight cap",
+            MODE != "weight" or weight(parents[0]) > CAP["weight_limit"],
+            f"weight={weight(parents[0])}")
+    selected_parents = [tx for tx in parents if tx.hash in selected]
+    require("classical CPFP child cannot pull its PQ ancestors past the cap",
+            child.hash not in selected and
+            (not selected_parents if MODE == "weight" else len(selected_parents) <= CAP["count_limit"]),
+            f"selected_parents={len(selected_parents)}")
+    require("independent classical transaction survives the rejected CPFP package",
+            standalone.hash in selected)
+    desc = cap.rpc("P", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
+    block_hash = cap.rpc("P", "generatetodescriptor", 1, desc)[0]
+    block_txs = {tx["txid"] for tx in cap.rpc("P", "getblock", block_hash, 2)["tx"]}
+    block_parents = [tx for tx in parents if tx.hash in block_txs]
+    require("generated CPFP block keeps the classical child and excess ancestors out",
+            child.hash not in block_txs and
+            (not block_parents if MODE == "weight" else len(block_parents) <= CAP["count_limit"]),
+            f"block_parents={len(block_parents)}")
+    require("generated CPFP block includes independent classical traffic", standalone.hash in block_txs)
+    cap.agree(block_hash)
+    require("U follows the valid CPFP block", cap.rpc("U", "getbestblockhash") == block_hash)
+
+
+def find_staker_slot():
+    parent = cap.rpc("P", "getbestblockhash")
+    now = max(cap.rpc("P", "getblockheader", parent)["time"], base.last_time) // 16 * 16 + 16
+    available = [coin for coin in POW_COINS if base.gettxout("P", coin[0], coin[1]) is not None]
+    for _ in range(120):
+        if any(base.kernel_ok(parent, now, coin) for coin in available):
+            base.last_time = now
+            base.set_time(now)
+            return
+        now += 16
+    raise RuntimeError("no synthetic native-staker kernel found")
+
+
+def staker_lane_case(label, pq_fee, classical_fee, slots):
+    restart_p()
+    find_staker_slot()
+    restart_p(staking=True)
+    height = cap.rpc("P", "getblockcount")
+    pq_txs = [pq_spend(NATIVE.pop(0), pq_fee) for _ in range(8)]
+    classical_txs = [classical_spend(CLASSICAL.pop(0), classical_fee) for _ in range(3)]
+    submit(pq_txs + classical_txs)
+    expected = {tx.hash for tx in pq_txs + classical_txs}
+
+    found = None
+    for poll in range(160):
+        current_height = cap.rpc("P", "getblockcount", quiet=True)
+        if poll and poll % 8 == 0:
+            find_staker_slot()
+        if current_height > height:
+            for candidate_height in range(height + 1, current_height + 1):
+                candidate_hash = cap.rpc("P", "getblockhash", candidate_height)
+                data = cap.rpc("P", "getblock", candidate_hash, 2)
+                selected = {tx["txid"] for tx in data["tx"]}
+                if expected & selected:
+                    found = (candidate_hash, selected)
+                    break
+        if found:
+            break
+        time.sleep(0.25)
+    require(f"{label}: native wallet staker fills a PoS block from both lanes", found is not None)
+    block_hash, selected = found
+    check_lane_selection(label + " PoS block", pq_txs, classical_txs, selected, slots)
+    cap.agree(block_hash)
+    require(f"{label}: P and U accept the staker's PoS block",
+            cap.rpc("P", "getbestblockhash") == block_hash and
+            cap.rpc("U", "getbestblockhash") == block_hash)
+    restart_p()
+
+
+def fund_chain():
+    global NATIVE, CLASSICAL, POW_COINS
+    desc = cap.rpc("U", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
+    hashes = cap.rpc("U", "generatetodescriptor", 101, desc)
+    for height, block_hash in enumerate(hashes, 1):
+        coinbase = cap.rpc("U", "getblock", block_hash, 2)["tx"][0]
+        for output in coinbase["vout"]:
+            if output["scriptPubKey"]["hex"] == pq.P2PK.hex():
+                coin = coinbase["txid"], output["n"], round(output["value"] * base.COIN)
+                base.stake_heights[coin[:2]] = (height, block_hash)
+                POW_COINS.append(coin)
+    cap.agree(hashes[-1])
+    funding = POW_COINS[0]
+    outputs = [(base.COIN, cap.PQ_SCRIPT)] * 48 + [(base.COIN, pq.P2PK)] * 48
+    outputs.append((funding[2] - sum(value for value, _ in outputs) - cap.FEE, pq.P2PK))
+    fund = base.make_tx([(funding[0], funding[1], pq.P2PK)], outputs)
+    require("P accepts always-active PQ funding", rpc_send(fund) == fund.hash)
+    cap.rpc("P", "generatetodescriptor", 1, desc)
+    cap.agree(cap.rpc("P", "getbestblockhash"))
+    NATIVE = [pq.outpoint(fund, index) for index in range(48)]
+    CLASSICAL = [pq.outpoint(fund, index) for index in range(48, 96)]
+    base.stake_pool = POW_COINS[1:]
+    require("PQ and classical funding outputs are visible to both builds",
+            all(base.gettxout(node, fund.hash, 0) is not None for node in ("P", "U")))
+
+
+def main():
+    global KEY, CAP
+    interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
+    require("miner lane namespace has loopback only",
+            [line.split(": ")[1] for line in interfaces.splitlines()] == ["lo"])
+    cap.NODES.clear()
+    base.last_time = int(time.time()) // 16 * 16
+    KEY = pq.MlDsaKey()
+    cap.KEY = KEY
+    cap.PQ_SCRIPT = KEY.script()
+    cap.WRAPPED_SCRIPT = pq.p2sh_script(cap.PQ_SCRIPT)
+    if MODE == "weight":
+        CAP = cap.cap_spec("weight", weight=WEIGHT_CAP)
+    else:
+        CAP = cap.cap_spec("count", count=2, window=24, window_max=48)
+    cap.CAP = CAP
+    cap.start("U", "U", 1)
+    start_p(2)
+    pq.add_peer("P", "U")
+    pq.peers("start", ("U", "P"))
+    cap.rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-miner-staker", False)
+    fund_chain()
+    reference = pq_spend(NATIVE[0], 3000)
+    slots = cap_slots(reference)
+
+    pow_lane_case("high-PQ/low-classical-fees", 100_000, 300, slots)
+    pow_lane_case("low-PQ/high-classical-fees", 3000, 100_000, slots)
+    cpfp_case()
+    restart_p()
+    while cap.rpc("P", "getblockcount") < base.LAST_POW_BLOCK:
+        desc = cap.rpc("P", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
+        cap.rpc("P", "generatetodescriptor", 1, desc)
+    cap.agree(cap.rpc("P", "getbestblockhash"))
+    require("chain reached the PoS boundary through accepted PoW blocks",
+            cap.rpc("P", "getblockcount") == base.LAST_POW_BLOCK)
+
+    staker_lane_case("staker-high-PQ/low-classical-fees", 100_000, 300, slots)
+    staker_lane_case("staker-low-PQ/high-classical-fees", 3000, 100_000, slots)
+    pq.peers("end", running())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    if MODE not in ("weight", "count"):
+        sys.exit("PQ_CAP must be weight or count")
+    if not re.fullmatch(r"run-[0-9]+", args.run_id):
+        sys.exit("expected a fresh run-NN identifier")
+    base.RUN = Path(os.environ.get("PQ_WORKDIR", HERE)).resolve() / "run" / args.run_id
+    base.RUN.mkdir(mode=0o700, parents=True)
+    status = 1
+    with (base.RUN / "harness.log").open("x") as base._log:
+        try:
+            main()
+            status = 0 if all(ok for _, ok in base.results) else 1
+        except Exception:
+            base.log(traceback.format_exc())
+        finally:
+            base.stop_nodes()
+            leftovers = [name for name, process in base.procs.items() if process.poll() is None]
+            status |= bool(leftovers)
+            base.log(f"leftover daemons tracked by harness: {leftovers}")
+            passed = sum(ok for _, ok in base.results)
+            base.log(f"SUMMARY {passed}/{len(base.results)} checks passed; exit={status}")
+    sys.exit(status)

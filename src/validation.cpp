@@ -2024,6 +2024,10 @@ bool RecomputePqTxCount(const CBlock& block, const CBlockUndo& undo, uint32_t& c
     std::map<uint256, const CTransaction*> earlier;
     for (size_t i = 0; i < block.vtx.size(); ++i) {
         const CTransaction& tx = *block.vtx[i];
+        // Fail closed before the size_t i - 1 subtraction. Connected blocks
+        // always start with a coinbase, but this helper must also be safe on
+        // malformed input rather than relying on that external invariant.
+        if (i == 0 && !tx.IsCoinBase()) return false;
         if (!tx.IsCoinBase() && undo.vtxundo[i - 1].vprevout.size() != tx.vin.size()) return false;
         bool is_pq = false;
         if (!tx.IsCoinBase() && !tx.IsCoinStake()) {
@@ -2087,6 +2091,9 @@ bool CheckPqCapBlock(const CBlock& block, CBlockIndex* pindex, CCoinsViewCache& 
         });
     };
     if (has_native_pq_output(*block.vtx[0])) {
+        // PoS coinbases are already rejected by the legacy empty-coinbase
+        // check in AcceptBlock. This rule covers PoW blocks after an early
+        // regtest activation and remains defence in depth for other callers.
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-coinbase-output");
     }
     if (block.IsProofOfStake() && has_native_pq_output(*block.vtx[1])) {

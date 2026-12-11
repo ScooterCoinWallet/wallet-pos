@@ -988,8 +988,13 @@ bool AppInitParameterInteraction()
         }
     }
 
-    // if using block pruning, then disallow txindex
+    // Count mode may need block and undo data for its bounded window after a
+    // restart. Pruning can remove exactly that history, leaving no safe way to
+    // reconstruct the branch-local counts.
     if (gArgs.GetArg("-prune", 0)) {
+        if (chainparams.GetConsensus().pqCapMode == Consensus::PqCapMode::COUNT) {
+            return InitError(_("-prune is incompatible with -pqcap=count because count-mode window history requires block and undo data after restart."));
+        }
         if (gArgs.GetBoolArg("-txindex", DEFAULT_TXINDEX))
             return InitError(_("Prune mode is incompatible with -txindex.").translated);
         if (!g_enabled_filter_types.empty()) {

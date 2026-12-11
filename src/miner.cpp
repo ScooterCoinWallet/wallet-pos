@@ -154,9 +154,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         pqWindowValid = GetPqWindowCount(pindexPrev, chainparams.GetConsensus().pqCapWindow - 1,
                                          chainparams.GetConsensus(), nPqWindowCount);
         if (!pqWindowValid) {
-            // A miner must not guess consensus history. Classical transactions
-            // remain eligible, but every PQ package is skipped fail-closed.
-            LogPrintf("BlockAssembler: PQ window history unavailable; skipping PQ transactions\n");
+            // Consensus requires this history even for a classical-only block.
+            // Returning a template would therefore let the PoS staker sign and
+            // broadcast a block that every patched node rejects.
+            LogPrintf("BlockAssembler: PQ window history unavailable; no block template created\n");
+            return nullptr;
         }
     }
 

@@ -169,18 +169,32 @@ counts with its whole weight. The cap is selected per regtest run:
 | `-pqcapwindowmax=<X>` | `48` | Count-mode window limit, range 1..1000000 and at least N. |
 
 Invalid values, out-of-range values, repeated options, X below N, or any of
-these options on another chain are startup errors. Consensus rejections are
-`bad-pqcap-weight`, `bad-pqcap-count`, and `bad-pqcap-window`; unavailable
-bounded history fails closed as `bad-pqcap-window-history`. After activation,
-native `OP_1 <32>` outputs in coinbase or coinstake are rejected as
-`bad-pqmldsa-coinbase-output` or `bad-pqmldsa-coinstake-output`. A P2SH-wrapped
-PQ output cannot be recognised when created because only the script hash is
-visible; the existing spend-side coinstake ban covers its later spend.
+these options on another chain are startup errors. `-prune` together with
+`-pqcap=count` is also a startup error: pruning can remove the block and undo
+data needed to reconstruct the window after restart. The exact error is
+`-prune is incompatible with -pqcap=count because count-mode window history requires block and undo data after restart.`
+Weight mode has no window-history requirement and retains the normal pruning
+behaviour.
+
+Consensus rejections are `bad-pqcap-weight`, `bad-pqcap-count`, and
+`bad-pqcap-window`; unavailable bounded history fails closed as
+`bad-pqcap-window-history`. After activation, native `OP_1 <32>` outputs in
+coinbase or coinstake are rejected as `bad-pqmldsa-coinbase-output` or
+`bad-pqmldsa-coinstake-output`. The legacy PoS empty-coinbase check runs first,
+so a PoS coinbase carrying such an output is already rejected as
+`bad-cb-missing`; the specific coinbase-output rule covers PoW blocks after an
+early regtest activation and provides defence in depth for other callers. A
+P2SH-wrapped PQ output cannot be recognised when created because only the
+script hash is visible; the existing spend-side coinstake ban covers its later
+spend.
 
 Count-mode window totals are branch-local. A node reconstructs an unknown count
 from that block and its undo data after restart, reading no more than the Y-block
 window; pre-activation blocks contribute zero. Block assembly skips an entire
-package that would exceed the active cap, without changing fee ordering.
+package that would exceed the active cap, without changing fee ordering. If
+count-mode window history is unreadable, assembly returns no template: consensus
+requires that history even for a classical-only block, and a PoS staker must not
+sign and broadcast a template that patched nodes will reject.
 
 `getblockchaininfo` reports these values in `softforks.pqmldsa.pq_cap` as `mode`,
 `weight_limit`, `count_limit`, `window`, and `window_max`.

@@ -5,8 +5,10 @@
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <coins.h>
+#include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <miner.h>
+#include <pow.h>
 #include <script/interpreter.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
@@ -14,6 +16,7 @@
 #include <util/strencodings.h>
 #include <util/system.h>
 #include <validation.h>
+#include <versionbits.h>
 
 extern "C" {
 #include <oqs/sig.h>
@@ -143,14 +146,15 @@ CMutableTransaction SignedPqSpend(const COutPoint& outpoint, CAmount amount, con
     return tx;
 }
 
-std::unique_ptr<const CChainParams> ActiveChainParams(uint64_t weight, const std::string& mode = "weight")
+std::unique_ptr<const CChainParams> ActiveChainParams(uint64_t weight, const std::string& mode = "weight",
+                                                       uint32_t window = 1, uint64_t window_max = 2)
 {
     gArgs.ForceSetArg("-vbparams", "pqmldsa:-1:-1");
     gArgs.ForceSetArg("-pqcap", mode);
     gArgs.ForceSetArg("-pqcapweight", strprintf("%d", weight));
     gArgs.ForceSetArg("-pqcapcount", "2");
-    gArgs.ForceSetArg("-pqcapwindow", "1");
-    gArgs.ForceSetArg("-pqcapwindowmax", "2");
+    gArgs.ForceSetArg("-pqcapwindow", strprintf("%d", window));
+    gArgs.ForceSetArg("-pqcapwindowmax", strprintf("%d", window_max));
     auto params = CreateChainParams(CBaseChainParams::REGTEST);
     gArgs.ForceSetArg("-vbparams", "pqmldsa:0:9223372036854775807");
     gArgs.ForceSetArg("-pqcap", "weight");
@@ -159,6 +163,23 @@ std::unique_ptr<const CChainParams> ActiveChainParams(uint64_t weight, const std
     gArgs.ForceSetArg("-pqcapwindow", "24");
     gArgs.ForceSetArg("-pqcapwindowmax", "48");
     return params;
+}
+
+CBlockIndex* ProcessEmptyBlock(const CChainParams& chainparams, int tag)
+{
+    std::unique_ptr<CBlockTemplate> block_template =
+        BlockAssembler(::mempool, chainparams).CreateNewBlock(CScript() << tag << OP_TRUE);
+    BOOST_REQUIRE(block_template != nullptr);
+    CBlock block = block_template->block;
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    while (!CheckProofOfWork(block.GetPoWHash(), block.nBits, chainparams.GetConsensus())) ++block.nNonce;
+    bool new_block = false;
+    BOOST_REQUIRE(ProcessNewBlock(chainparams, std::make_shared<const CBlock>(block), true, &new_block));
+    BOOST_REQUIRE(new_block);
+    CBlockIndex* index = LookupBlockIndex(block.GetHash());
+    BOOST_REQUIRE(index != nullptr);
+    BOOST_REQUIRE(::ChainActive().Tip() == index);
+    return index;
 }
 
 } // namespace
@@ -319,6 +340,46 @@ BOOST_AUTO_TEST_CASE(classification_and_same_block_inputs)
     BOOST_CHECK_EQUAL(reconstructed, 1);
 }
 
+BOOST_AUTO_TEST_CASE(two_pq_inputs_count_once)
+{
+    Consensus::Params params = ActiveParams();
+    params.pqCapMode = Consensus::PqCapMode::COUNT;
+    params.pqCapCount = 2;
+    params.pqCapWindow = 1;
+    params.pqCapWindowMax = 1;
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint first(uint256S("45"), 0);
+    const COutPoint second(uint256S("46"), 0);
+    AddTestCoin(view, first, PqScript());
+    AddTestCoin(view, second, PqScript());
+    CMutableTransaction spend = Spend(first);
+    spend.vin.emplace_back(second);
+    const CBlock block = MakeBlock({spend});
+    CBlockIndex index = MakeIndex(::ChainActive().Tip());
+    BOOST_CHECK(CheckCap(block, index, view, params));
+    BOOST_CHECK_EQUAL(index.nPqTxCount, 1);
+
+    CBlockUndo undo;
+    undo.vtxundo.resize(1);
+    undo.vtxundo[0].vprevout.emplace_back(CTxOut(TEST_AMOUNT, PqScript()), 1, false, false);
+    undo.vtxundo[0].vprevout.emplace_back(CTxOut(TEST_AMOUNT, PqScript()), 1, false, false);
+    uint32_t reconstructed = 0;
+    BOOST_CHECK(RecomputePqTxCount(block, undo, reconstructed));
+    BOOST_CHECK_EQUAL(reconstructed, 1);
+}
+
+BOOST_AUTO_TEST_CASE(malformed_first_transaction_fails_closed)
+{
+    CBlock malformed;
+    malformed.vtx.push_back(MakeTransactionRef(Spend(COutPoint(uint256S("47"), 0))));
+    CBlockUndo undo;
+    BOOST_REQUIRE(undo.vtxundo.size() == malformed.vtx.size() - 1);
+    uint32_t count = 123;
+    BOOST_CHECK(!RecomputePqTxCount(malformed, undo, count));
+    BOOST_CHECK_EQUAL(count, 0);
+}
+
 BOOST_AUTO_TEST_CASE(coinbase_and_coinstake_output_bans)
 {
     Consensus::Params params = ActiveParams();
@@ -384,6 +445,111 @@ BOOST_AUTO_TEST_CASE(window_reorg_branch)
     BOOST_CHECK_EQUAL(window, 0);
 }
 
+BOOST_AUTO_TEST_CASE(window_activation_straddle)
+{
+    Consensus::Params params = Params().GetConsensus();
+    params.pqCapMode = Consensus::PqCapMode::COUNT;
+    params.pqCapCount = 2;
+    params.pqCapWindow = 3;
+    params.pqCapWindowMax = 2;
+    std::vector<CBlockIndex> history(9);
+    for (size_t i = 0; i < history.size(); ++i) {
+        history[i] = MakeIndex(i == 0 ? ::ChainActive().Tip() : &history[i - 1]);
+        history[i].nVersion = VERSIONBITS_TOP_BITS;
+        if (i < 3) history[i].nVersion |= 1 << Consensus::DEPLOYMENT_PQ_MLDSA;
+    }
+    BOOST_REQUIRE(!IsPqMldsaActiveAfter(&history[5], params));
+    BOOST_REQUIRE(IsPqMldsaActiveAfter(&history[6], params));
+    history[7].nPqTxCount = 100; // Pre-cap block: must not enter the window.
+    history[8].nPqTxCount = 1;   // First block whose parent is ACTIVE.
+    uint64_t window = 0;
+    BOOST_CHECK(GetPqWindowCount(&history[8], 3, params, window));
+    BOOST_CHECK_EQUAL(window, 1);
+
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint outpoint(uint256S("48"), 0);
+    AddTestCoin(view, outpoint, PqScript());
+    CBlockIndex candidate = MakeIndex(&history[8]);
+    BOOST_CHECK(CheckCap(MakeBlock({Spend(outpoint)}), candidate, view, params));
+}
+
+BOOST_AUTO_TEST_CASE(window_disk_rebuild_and_fail_closed)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const TestKey key = MakeTestKey();
+    const COutPoint outpoint(uint256S("49"), 0);
+    AddTestCoin(::ChainstateActive().CoinsTip(), outpoint, key.script);
+    const CMutableTransaction spend = SignedPqSpend(outpoint, TEST_AMOUNT, key);
+    TestMemPoolEntryHelper entry;
+    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(spend));
+    const auto chainparams = ActiveChainParams(400000, "count", 3, 4);
+    CBlockIndex* connected = ProcessEmptyBlock(*chainparams, 1);
+    BOOST_REQUIRE_EQUAL(connected->nPqTxCount, 1);
+
+    connected->nPqTxCount = -1;
+    uint64_t window = 0;
+    BOOST_CHECK(GetPqWindowCount(connected, 1, chainparams->GetConsensus(), window));
+    BOOST_CHECK_EQUAL(window, 1);
+    BOOST_CHECK_EQUAL(connected->nPqTxCount, 1);
+
+    // Missing undo data makes the bounded rebuild fail closed. Consensus still
+    // requires the history for a classical-only candidate in count mode.
+    connected->nPqTxCount = -1;
+    connected->nUndoPos = 0;
+    BOOST_CHECK(!GetPqWindowCount(connected, 1, chainparams->GetConsensus(), window));
+    CBlockIndex candidate = MakeIndex(connected);
+    CheckCap(MakeBlock({}), candidate, ::ChainstateActive().CoinsTip(),
+             chainparams->GetConsensus(), "bad-pqcap-window-history");
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(window_real_disconnect_invalidate_reconsider)
+{
+    LOCK(cs_main);
+    const auto chainparams = ActiveChainParams(400000, "count", 3, 4);
+    CBlockIndex* old_first = ProcessEmptyBlock(*chainparams, 1);
+    CBlockIndex* old_tip = ProcessEmptyBlock(*chainparams, 2);
+    old_first->nPqTxCount = 2;
+    old_tip->nPqTxCount = 2;
+
+    BlockValidationState state;
+    BOOST_REQUIRE(InvalidateBlock(state, *chainparams, old_tip));
+    BOOST_REQUIRE(::ChainActive().Tip() == old_first);
+    BOOST_CHECK_EQUAL(old_tip->nPqTxCount, 2); // Branch-intrinsic across DisconnectBlock.
+    ResetBlockFailureFlags(old_tip); // Same path as the reconsiderblock RPC.
+    BOOST_REQUIRE(ActivateBestChain(state, *chainparams));
+    BOOST_REQUIRE(::ChainActive().Tip() == old_tip);
+
+    BOOST_REQUIRE(InvalidateBlock(state, *chainparams, old_first));
+    BOOST_REQUIRE(::ChainActive().Tip() == ::ChainActive().Genesis());
+    CBlockIndex* replacement = nullptr;
+    for (int tag = 10; tag <= 12; ++tag) replacement = ProcessEmptyBlock(*chainparams, tag);
+    replacement->nPqTxCount = 0;
+    replacement->pprev->nPqTxCount = 0;
+    uint64_t window = 0;
+    BOOST_CHECK(GetPqWindowCount(replacement, 2, chainparams->GetConsensus(), window));
+    BOOST_CHECK_EQUAL(window, 0); // Disconnected heavy blocks cannot leak into this branch.
+    ResetBlockFailureFlags(old_first);
+    BOOST_REQUIRE(ActivateBestChain(state, *chainparams));
+    BOOST_CHECK(::ChainActive().Tip() == replacement);
+}
+
+BOOST_AUTO_TEST_CASE(assembler_unreadable_window_returns_no_template)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const auto chainparams = ActiveChainParams(400000, "count", 3, 4);
+    CBlockIndex* connected = ProcessEmptyBlock(*chainparams, 1);
+    connected->nPqTxCount = -1;
+    connected->nUndoPos = 0;
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_CHECK(block == nullptr);
+    m_node.mempool->clear();
+}
+
 BOOST_AUTO_TEST_CASE(assembler_skips_over_cap_packages)
 {
     LOCK2(cs_main, m_node.mempool->cs);
@@ -424,6 +590,11 @@ BOOST_AUTO_TEST_CASE(assembler_count_and_window_skip)
 {
     LOCK2(cs_main, m_node.mempool->cs);
     m_node.mempool->clear();
+    const auto chainparams = ActiveChainParams(400000, "count", 3, 3);
+    CBlockIndex* first = ProcessEmptyBlock(*chainparams, 1);
+    CBlockIndex* second = ProcessEmptyBlock(*chainparams, 2);
+    first->nPqTxCount = 1;
+    second->nPqTxCount = 1;
     const TestKey key = MakeTestKey();
     TestMemPoolEntryHelper entry;
     for (int i = 0; i < 3; ++i) {
@@ -432,10 +603,11 @@ BOOST_AUTO_TEST_CASE(assembler_count_and_window_skip)
         CMutableTransaction tx = SignedPqSpend(outpoint, TEST_AMOUNT, key);
         m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(tx));
     }
-    const auto chainparams = ActiveChainParams(400000, "count");
+    // Two ancestors contribute one each. The candidate therefore has room for
+    // only one of the three spends, despite the per-block count limit being 2.
     std::unique_ptr<CBlockTemplate> block = BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
     BOOST_REQUIRE(block != nullptr);
-    BOOST_CHECK_EQUAL(block->block.vtx.size(), 3);
+    BOOST_CHECK_EQUAL(block->block.vtx.size(), 2);
     m_node.mempool->clear();
 }
 

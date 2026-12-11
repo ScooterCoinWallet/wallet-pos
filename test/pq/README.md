@@ -118,7 +118,7 @@ suite, and zero leftover daemons after each suite and at exit:
 ```text
 SUMMARY 821/821 checks passed; exit=0
 pgrep: 0 daemons after consensus
-SUMMARY 235/235 checks passed; exit=0
+SUMMARY 250/250 checks passed; exit=0
 pgrep: 0 daemons after cap
 pgrep: 0 daemons after wallet
 SUMMARY 47/47 checks passed; exit=0
@@ -171,9 +171,13 @@ rejections, mixed transactions with their whole weight/one count, funding-only
 exclusion, coinstake output and native/wrapped input bans, activation-boundary
 reorgs, U acceptance and later convergence to P's valid repair branch, and fresh
 P/U sync from genesis. Count mode also covers exact/window-overflow decisions,
-sliding, a P restart with lazy block+undo reconstruction, and a reorg that
-disconnects PQ-heavy blocks. A fresh node and the original P reject the same
-new invalid block extending their common tip.
+sliding, a P restart with lazy block+undo reconstruction, a reorg that
+disconnects PQ-heavy blocks, and an explicit startup refusal for `-prune=1`
+with `-pqcap=count`. A fresh node and the original P reject the same new invalid
+block extending their common tip. Both modes finish with an early-active PoW
+case proving `bad-pqmldsa-coinbase-output`: P rejects the native PQ coinbase,
+U accepts it under legacy semantics, and U then follows P's heavier valid
+PoW branch.
 
 The assembler cases fill the real P wallet staker's mempool beyond the cap. Its
 accepted block must be at/under the limit and all remaining transactions must
@@ -184,17 +188,19 @@ Expected cap summaries are:
 
 | Mode | ML-DSA-65 | ML-DSA-44 |
 |---|---:|---:|
-| `weight` | 235/235 | 228/228 |
-| `count` | 282/282 | 282/282 |
+| `weight` | 250/250 | 243/243 |
+| `count` | 298/298 | 298/298 |
 
 The ML-DSA-44 weight run has fewer later confirmation checks because its native
 assembler block holds two smaller spends; ML-DSA-65 holds one under the test cap.
 
-Known J1 ordering limitation: a native PQ output in a PoS coinbase is rejected by
-the older `CheckFirstCoinstakeOutput` rule as `bad-cb-missing` on both P and U
-before the new cap helper runs. The node suite records that existing rejection;
-it cannot produce `bad-pqmldsa-coinbase-output` or U acceptance for this fixture.
-J1's direct `CheckPqCapBlock` unit test covers the new reason separately.
+PoS ordering is intentional and unchanged: a native PQ output in a PoS coinbase
+is rejected by the older `CheckFirstCoinstakeOutput` rule as `bad-cb-missing` on
+both P and U before the new cap helper runs. The suite pins that legacy PoS
+behaviour without weakening or reordering it. The more specific
+`bad-pqmldsa-coinbase-output` rule is reachable in PoW-era blocks after an early
+regtest activation; the dedicated PoW case proves that reason, U's acceptance,
+and subsequent convergence to P's valid branch.
 
 ## Consensus coverage
 

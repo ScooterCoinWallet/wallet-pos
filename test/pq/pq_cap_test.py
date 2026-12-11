@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pq_softfork_test as pq
 import pos_softfork_test as base
-from test_framework.messages import COutPoint, CTransaction, CTxOut, ToHex, hash256, ser_string, ser_uint256
+from test_framework.messages import (CBlock, COutPoint, CTransaction, CTxIn, CTxOut, ToHex,
+                                     hash256, ser_string, ser_uint256, uint256_from_compact)
 from test_framework.script import CScript, OP_RETURN
 
 HERE = Path(__file__).resolve().parent
@@ -50,7 +51,8 @@ def cap_spec(mode, weight=DEFAULT_WEIGHT, count=4, window=24, window_max=48):
             "window": window, "window_max": window_max}
 
 
-def start(node, kind, ordinal, settings=None, staking=False, restart=False):
+def start(node, kind, ordinal, settings=None, staking=False, restart=False,
+          vbparams="pqmldsa:1:" + str(pq.MAX_TIME)):
     port = 29300 + ordinal
     datadir = base.RUN / node
     datadir.mkdir(mode=0o700, exist_ok=restart)
@@ -74,7 +76,7 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False):
         args.append("-walletbroadcast=0")
     if kind == "P":
         selected = settings or CAP
-        args.extend([f"-vbparams=pqmldsa:1:{pq.MAX_TIME}", f"-pqprofile={pq.PROFILE_NAME}",
+        args.extend([f"-vbparams={vbparams}", f"-pqprofile={pq.PROFILE_NAME}",
                      f"-pqcap={selected['mode']}", f"-pqcapweight={selected['weight_limit']}",
                      f"-pqcapcount={selected['count_limit']}", f"-pqcapwindow={selected['window']}",
                      f"-pqcapwindowmax={selected['window_max']}"])
@@ -300,6 +302,88 @@ def synthetic_wif():
     return text
 
 
+def reject_pruned_count_start():
+    """A pruned count-mode node must fail before it can serve or validate."""
+    datadir = base.RUN / "pruned-count-start"
+    datadir.mkdir(mode=0o700)
+    args = [str(pq.daemon_for("P")), f"-datadir={datadir}", "-regtest", "-listen=0",
+            "-dnsseed=0", "-discover=0", "-prune=1", "-pqcap=count",
+            f"-pqprofile={pq.PROFILE_NAME}", "-printtoconsole=1", "-logtimestamps=0"]
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    try:
+        output, _ = process.communicate(timeout=20)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        output, _ = process.communicate(timeout=20)
+        timed_out = True
+    message = ("-prune is incompatible with -pqcap=count because count-mode window "
+               "history requires block and undo data after restart.")
+    require("pruned count-mode startup exits nonzero with the explicit history error",
+            not timed_out and process.returncode != 0 and message in output,
+            f"exit={process.returncode} timeout={timed_out}")
+
+
+def make_pow_block(node, prev_hash, coinbase_script):
+    """Build and solve a minimal PoW-era block with an explicit coinbase output."""
+    template = rpc(node, "getblocktemplate", {"rules": ["segwit"]})
+    previous = rpc(node, "getblockheader", prev_hash)
+    height = previous["height"] + 1
+    coinbase = CTransaction()
+    coinbase.vin.append(CTxIn(COutPoint(0, 0xFFFFFFFF), CScript([height, 0])))
+    coinbase.vout.append(CTxOut(0, coinbase_script))
+    coinbase.rehash()
+    block = CBlock()
+    block.nVersion = template["version"]
+    block.hashPrevBlock = int(prev_hash, 16)
+    block.nTime = max(template["curtime"], previous["time"] + 1)
+    block.nBits = int(template["bits"], 16)
+    block.nNonce = 0
+    block.vtx = [coinbase]
+    block.hashMerkleRoot = block.calc_merkle_root()
+    target = uint256_from_compact(block.nBits)
+    while True:
+        header = block.serialize()[:80]
+        digest = hashlib.scrypt(header, salt=header, n=1024, r=1, p=1,
+                                dklen=32, maxmem=16 * 1024 * 1024)
+        if int.from_bytes(digest, "little") <= target:
+            break
+        block.nNonce += 1
+    block.rehash()
+    return block
+
+
+def early_pow_coinbase_case():
+    """Reach the PQ coinbase ban before the legacy PoS empty-coinbase guard."""
+    start("pow-U", "U", 8)
+    start("pow-P", "P", 9, CAP, vbparams="pqmldsa:-1:-1")
+    pq.add_peer("pow-P", "pow-U")
+    pq.peers("start", ("pow-P", "pow-U"))
+    genesis = rpc("pow-P", "getbestblockhash")
+    bad = make_pow_block("pow-P", genesis, PQ_SCRIPT)
+    p_result = rpc("pow-P", "submitblock", bad.serialize().hex())
+    require("early-active PoW coinbase with native PQ output has its specific P rejection",
+            p_result == "bad-pqmldsa-coinbase-output", repr(p_result))
+    require("early-active invalid PoW coinbase does not extend P", rpc("pow-P", "getblockcount") == 0)
+    u_result = rpc("pow-U", "submitblock", bad.serialize().hex())
+    require("U accepts the early PoW coinbase under legacy output semantics",
+            u_result is None and rpc("pow-U", "getbestblockhash") == bad.hash, repr(u_result))
+
+    good_first = make_pow_block("pow-P", genesis, CScript([1]))
+    require("classical replacement PoW block is accepted by P",
+            rpc("pow-P", "submitblock", good_first.serialize().hex()) is None)
+    good_second = make_pow_block("pow-P", good_first.hash, CScript([1]))
+    require("heavier valid PoW repair block is accepted by P",
+            rpc("pow-P", "submitblock", good_second.serialize().hex()) is None)
+    pq.agree(good_second.hash, ("pow-P", "pow-U"))
+    require("U reorgs from its legacy-accepted PoW coinbase to P's valid branch",
+            rpc("pow-U", "getbestblockhash") == good_second.hash)
+    pq.peers("end", ("pow-P", "pow-U"))
+    retire("pow-P")
+    retire("pow-U")
+
+
 def fund_and_activate():
     global NATIVE, WRAPPED, CLASSICAL, POW_COINS
     desc = rpc("U", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
@@ -381,9 +465,10 @@ def reorg_across_activation(blocks):
 
 
 def output_and_stake_bans(tip):
-    # The older PoS coinbase-empty rule runs in AcceptBlock before J1's cap
-    # helper. It rejects this fixture on both builds, making J1's more specific
-    # coinbase-output reason unreachable at node level (unit coverage remains).
+    # The legacy PoS empty-coinbase rule runs in AcceptBlock before the PQ cap
+    # helper. It already forbids every nonempty PoS coinbase on both builds.
+    # The specific PQ coinbase reason is exercised separately on early-active
+    # PoW blocks, where that legacy PoS-only guard does not apply.
     coinbase_bad = make_block(tip, f"{MODE}-coinbase-native-pq-output-legacy-guard", coinbase_pq=True)
     for node in ("P", "U"):
         pq.send_block(node, coinbase_bad, "headers-only", "bad-cb-missing")
@@ -685,6 +770,8 @@ def main():
         CAP = cap_spec("count", count=int(os.environ.get("PQ_CAP_COUNT") or "2"),
                        window=int(os.environ.get("PQ_CAP_WINDOW") or "3"),
                        window_max=int(os.environ.get("PQ_CAP_WINDOW_MAX") or "4"))
+    if MODE == "count":
+        reject_pruned_count_start()
     start("U", "U", 1)
     start("P", "P", 2, CAP)
     pq.add_peer("P", "U")
@@ -693,6 +780,7 @@ def main():
     fund, blocks = fund_and_activate()
     tip = weight_suite(blocks) if MODE == "weight" else count_suite(blocks)
     fresh_sync_and_final(tip)
+    early_pow_coinbase_case()
 
 
 if __name__ == "__main__":

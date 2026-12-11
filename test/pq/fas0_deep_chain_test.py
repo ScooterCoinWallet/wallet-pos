@@ -144,11 +144,14 @@ def prove_bounded_child_first_import(secret, proof, chain):
                      if outpoint[0] in {tx.hash for tx in chain}}
     require("all 33 unspent deep-chain outputs are present after reverse import",
             set(chain_outputs) == expected, repr(sorted(set(chain_outputs) ^ expected)))
-    require("parent publication is remembered as the first reveal for the reused key",
-            all(item.get("revealed_by") == chain[0].hash and
-                "p2pk" in item["classes"] and "revealed_key" in item["classes"]
+    require("first child spend is remembered for the reused P2PK script",
+            all(item.get("revealed_by") == chain[1].hash for item in chain_outputs.values()),
+            repr({"expected": chain[1].hash,
+                  "actual": {outpoint: item.get("revealed_by") for outpoint, item in chain_outputs.items()}}))
+    require("deep-chain outputs retain both P2PK and revealed-key classes",
+            all("p2pk" in item["classes"] and "revealed_key" in item["classes"]
                 for item in chain_outputs.values()),
-            repr({outpoint: item.get("revealed_by") for outpoint, item in chain_outputs.items()}))
+            repr({outpoint: item["classes"] for outpoint, item in chain_outputs.items()}))
 
 
 def main():

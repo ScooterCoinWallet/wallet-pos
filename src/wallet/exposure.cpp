@@ -115,14 +115,91 @@ std::set<CKeyID> WalletOutputKeys(const CWallet& wallet, const CScript& script)
 ExposureHistory::ExposureHistory(const CWallet& wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
-    for (const auto& item : wallet.mapWallet) AddTransaction(wallet, item.second);
+    std::vector<uint256> transactions;
+    transactions.reserve(wallet.mapWallet.size());
+    for (const auto& item : wallet.mapWallet) transactions.push_back(item.first);
+    ProcessTransactions(wallet, transactions);
 }
 
 void ExposureHistory::AddTransaction(const CWallet& wallet, const CWalletTx& wtx)
 {
     AssertLockHeld(wallet.cs_wallet);
+    if (processed_transactions.count(wtx.GetHash())) return;
+    ProcessTransactions(wallet, {wtx.GetHash()});
+}
+
+void ExposureHistory::ProcessTransactions(const CWallet& wallet, const std::vector<uint256>& seeds)
+{
+    AssertLockHeld(wallet.cs_wallet);
+
+    // Discover the affected descendant graph without recursion. A child that
+    // spends several outputs of one parent is still a single graph edge.
+    std::vector<uint256> worklist = seeds;
+    std::set<uint256> visited;
+    std::map<uint256, std::set<uint256>> children_by_parent;
+    for (size_t next = 0; next < worklist.size(); ++next) {
+        const uint256 txid = worklist[next];
+        if (!visited.insert(txid).second) continue;
+        const auto current = wallet.mapWallet.find(txid);
+        if (current == wallet.mapWallet.end()) continue;
+
+        std::set<uint256> children;
+        for (unsigned int n = 0; n < current->second.tx->vout.size(); ++n) {
+            const auto spends = wallet.mapTxSpends.equal_range(COutPoint(txid, n));
+            for (auto it = spends.first; it != spends.second; ++it) {
+                if (wallet.mapWallet.count(it->second)) children.insert(it->second);
+            }
+        }
+        for (const uint256& child : children) worklist.push_back(child);
+        children_by_parent.emplace(txid, std::move(children));
+    }
+
+    // Revisited transactions may have supplied a later reveal while a parent
+    // was absent. Remove only this subgraph's contributions before replaying it
+    // parent-first, so the remembered revealing txid matches a full rebuild.
+    const bool reprocessing = std::any_of(visited.begin(), visited.end(), [&](const uint256& txid) {
+        return processed_transactions.count(txid);
+    });
+    if (reprocessing) {
+        for (auto it = revealed_scripts.begin(); it != revealed_scripts.end();) {
+            if (visited.count(it->second)) it = revealed_scripts.erase(it); else ++it;
+        }
+        for (auto it = revealed_keys.begin(); it != revealed_keys.end();) {
+            if (visited.count(it->second)) it = revealed_keys.erase(it); else ++it;
+        }
+        for (auto it = stake_keys.begin(); it != stake_keys.end();) {
+            if (visited.count(it->second)) it = stake_keys.erase(it); else ++it;
+        }
+    }
+
+    // Kahn's algorithm gives a deterministic topological order, including
+    // diamonds and children with multiple distinct parents in the subgraph.
+    std::map<uint256, size_t> parent_counts;
+    for (const uint256& txid : visited) parent_counts.emplace(txid, 0);
+    for (const auto& item : children_by_parent) {
+        for (const uint256& child : item.second) ++parent_counts.at(child);
+    }
+
+    std::set<uint256> ready;
+    for (const auto& item : parent_counts) {
+        if (item.second == 0) ready.insert(item.first);
+    }
+    while (!ready.empty()) {
+        const uint256 txid = *ready.begin();
+        ready.erase(ready.begin());
+        AddTransactionStep(wallet, wallet.mapWallet.at(txid));
+        for (const uint256& child : children_by_parent[txid]) {
+            auto& count = parent_counts.at(child);
+            if (--count == 0) ready.insert(child);
+        }
+    }
+}
+
+void ExposureHistory::AddTransactionStep(const CWallet& wallet, const CWalletTx& wtx)
+{
+    AssertLockHeld(wallet.cs_wallet);
     const uint256& txid = wtx.GetHash();
-    if (!processed_transactions.insert(txid).second) return;
+    processed_transactions.insert(txid);
 
     if (!wtx.tx->IsCoinBase()) {
         for (const CTxIn& input : wtx.tx->vin) {
@@ -154,18 +231,6 @@ void ExposureHistory::AddTransaction(const CWallet& wallet, const CWalletTx& wtx
         if (wallet.IsMine(script) == ISMINE_NO) continue;
         for (const CKeyID& key : keys) {
             if (wallet.HasSignedMessage(PKHash(key))) message_signed_keys.insert(key);
-        }
-    }
-
-    // A child may have entered the wallet before its parent. Now that this
-    // parent is known, revisit already-processed children through mapTxSpends.
-    for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
-        const auto children = wallet.mapTxSpends.equal_range(COutPoint(txid, n));
-        for (auto it = children.first; it != children.second; ++it) {
-            const auto child = wallet.mapWallet.find(it->second);
-            if (child != wallet.mapWallet.end() && processed_transactions.erase(child->first)) {
-                AddTransaction(wallet, child->second);
-            }
         }
     }
 }

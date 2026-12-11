@@ -40,6 +40,9 @@ public:
     void AddTransaction(const CWallet& wallet, const CWalletTx& wtx);
 
 private:
+    void ProcessTransactions(const CWallet& wallet, const std::vector<uint256>& seeds);
+    void AddTransactionStep(const CWallet& wallet, const CWalletTx& wtx);
+
     std::set<uint256> processed_transactions;
     std::map<CScript, uint256> revealed_scripts;
     std::map<CKeyID, uint256> revealed_keys;

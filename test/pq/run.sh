@@ -155,6 +155,7 @@ if [[ $suite == fas0 || $suite == all ]]; then
     run_suite fas0_exposure fas0_exposure_test.py || status=$?
     run_suite fas0_signing fas0_signing_test.py || status=$?
     run_suite fas0_cache fas0_cache_test.py || status=$?
+    run_suite fas0_deep_chain fas0_deep_chain_test.py || status=$?
     run_suite fas0_integration fas0_integration_test.py || status=$?
 fi
 check_interfaces "at run.sh exit" || status=1

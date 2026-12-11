@@ -152,6 +152,16 @@ enum class BlockTemplateError {
 /** Whether the staker may wait and retry instead of exiting its thread. */
 bool IsRetryableBlockTemplateError(BlockTemplateError error);
 
+/** Direct post-signing coinstake-output guard used before PoS publication. */
+bool CheckPqCoinstakeOutput(const CBlock& block, BlockValidationState& state);
+
+/** Optional block-assembly instrumentation for unit tests. */
+struct BlockAssemblerTestStats {
+    int64_t packages_tested{0};
+    // Selection must use cached entry flags, never AccessCoin/IsPqMldsaSpend.
+    int64_t pq_view_classifications{0};
+};
+
 /** Generate a new block, without valid proof-of-work */
 class BlockAssembler
 {
@@ -167,6 +177,7 @@ private:
     CFeeRate blockMinFeeRate;
     CFeeRate blockMinPqFeeRate;
     bool fSkipPqCapForTesting;
+    BlockAssemblerTestStats* testStats;
 
     // Information on the current status of the block
     uint64_t nBlockWeight;
@@ -197,6 +208,8 @@ public:
         CFeeRate blockMinPqFeeRate;
         /** Test-only hook: exercise the final recount independently of the filter. */
         bool fSkipPqCapForTesting;
+        /** Optional test instrumentation; production leaves this null. */
+        BlockAssemblerTestStats* testStats;
     };
 
     explicit BlockAssembler(const CTxMemPool& mempool, const CChainParams& params);
@@ -232,10 +245,12 @@ private:
       * These checks should always succeed, and they're here
       * only as an extra check in case of suboptimal node configuration */
     bool TestPackageTransactions(const CTxMemPool::setEntries& package);
-    /** Check the whole package atomically against the active PQ cap. */
-    bool TestPackagePq(const CTxMemPool::setEntries& package, CCoinsViewCache& view,
-                       uint64_t& package_weight, uint32_t& package_count,
-                       bool& package_is_pq) const;
+    /** Derive package class and PQ totals from cached mempool entry data. */
+    void PackagePqTotals(const CTxMemPool::setEntries& package,
+                         uint64_t& package_weight, uint32_t& package_count,
+                         bool& package_is_pq) const;
+    /** Check cached PQ totals atomically against the active cap. */
+    bool TestPackagePq(uint64_t package_weight, uint32_t package_count) const;
     /** Return true if given transaction from mapTx has already been evaluated,
       * or if the transaction's cached data in mapTx is incorrect. */
     bool SkipMapTxEntry(CTxMemPool::txiter it, indexed_modified_transaction_set& mapModifiedTx, CTxMemPool::setEntries& failedTx) EXCLUSIVE_LOCKS_REQUIRED(m_mempool.cs);

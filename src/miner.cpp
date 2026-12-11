@@ -19,6 +19,7 @@
 #include <pow.h>
 #include <pos.h>
 #include <primitives/transaction.h>
+#include <script/standard.h>
 #include <timedata.h>
 #include <util/moneystr.h>
 #include <util/system.h>
@@ -51,6 +52,7 @@ BlockAssembler::Options::Options() {
     blockMinPqFeeRate = CFeeRate(DEFAULT_BLOCK_MIN_PQ_TX_FEE);
     fSkipPqCapForTesting = false;
     nBlockMaxWeight = DEFAULT_BLOCK_MAX_WEIGHT;
+    testStats = nullptr;
 }
 
 BlockAssembler::BlockAssembler(const CTxMemPool& mempool, const CChainParams& params, const Options& options)
@@ -60,6 +62,7 @@ BlockAssembler::BlockAssembler(const CTxMemPool& mempool, const CChainParams& pa
     blockMinFeeRate = options.blockMinFeeRate;
     blockMinPqFeeRate = options.blockMinPqFeeRate;
     fSkipPqCapForTesting = options.fSkipPqCapForTesting;
+    testStats = options.testStats;
     // Limit weight to between 4K and MAX_BLOCK_WEIGHT-4K for sanity:
     nBlockMaxWeight = std::max<size_t>(4000, std::min<size_t>(MAX_BLOCK_WEIGHT - 4000, options.nBlockMaxWeight));
 }
@@ -110,9 +113,29 @@ bool IsRetryableBlockTemplateError(BlockTemplateError error)
            error == BlockTemplateError::PQ_CAP_INVALID;
 }
 
+bool CheckPqCoinstakeOutput(const CBlock& block, BlockValidationState& state)
+{
+    if (block.vtx.size() < 2) return true;
+    const bool has_native_pq_output = std::any_of(
+        block.vtx[1]->vout.begin(), block.vtx[1]->vout.end(), [](const CTxOut& out) {
+            // Use the same native v1/32 recogniser as consensus. Wrapped PQ
+            // outputs cannot be identified at creation and are banned on spend.
+            return IsPqWitnessScript(out.scriptPubKey);
+        });
+    if (has_native_pq_output) {
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
+                             "bad-pqmldsa-coinstake-output");
+    }
+    return true;
+}
+
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fProofOfStake, int64_t* pTotalFees, int32_t nTime, bool fAddTxs, BlockTemplateError* error)
 {
     if (error) *error = BlockTemplateError::NONE;
+    if (testStats) {
+        testStats->packages_tested = 0;
+        testStats->pq_view_classifications = 0;
+    }
     resetBlock();
 
     pblocktemplate.reset(new CBlockTemplate());
@@ -291,25 +314,27 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     return true;
 }
 
-bool BlockAssembler::TestPackagePq(const CTxMemPool::setEntries& package, CCoinsViewCache& view,
-                                   uint64_t& package_weight, uint32_t& package_count,
-                                   bool& package_is_pq) const
+void BlockAssembler::PackagePqTotals(const CTxMemPool::setEntries& package,
+                                     uint64_t& package_weight, uint32_t& package_count,
+                                     bool& package_is_pq) const
 {
     package_weight = 0;
     package_count = 0;
     for (const CTxMemPool::txiter entry : package) {
-        const CTransaction& tx = entry->GetTx();
-        const bool is_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
-            return IsPqMldsaSpend(view.AccessCoin(input.prevout).out, input);
-        });
-        if (is_pq) {
-            package_weight += GetTransactionWeight(tx);
+        // ATMP has already classified the entry against its prevouts. Reuse that
+        // flag and the cached weight: selection must not fetch coins per input.
+        if (entry->IsPq()) {
+            package_weight += entry->GetTxWeight();
             ++package_count;
         }
     }
     package_is_pq = package_count != 0;
-    if (!pqCapActive || fSkipPqCapForTesting) return true;
-    if (!pqWindowValid && package_count != 0) return false;
+}
+
+bool BlockAssembler::TestPackagePq(uint64_t package_weight, uint32_t package_count) const
+{
+    if (!pqCapActive || fSkipPqCapForTesting || package_count == 0) return true;
+    if (!pqWindowValid) return false;
     const Consensus::Params& params = chainparams.GetConsensus();
     if (params.pqCapMode == Consensus::PqCapMode::WEIGHT) {
         return nPqWeight + package_weight <= params.pqCapWeight;
@@ -402,8 +427,6 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, std::ve
 // transaction package to work on next.
 void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpdated)
 {
-    CCoinsViewMemPool mempool_view(&::ChainstateActive().CoinsTip(), m_mempool);
-    CCoinsViewCache pq_view(&mempool_view);
     // mapModifiedTx will store sorted packages after they are modified
     // because some of their txs are already in the block
     indexed_modified_transaction_set mapModifiedTx;
@@ -417,14 +440,25 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
     CTxMemPool::indexed_transaction_set::index<ancestor_score>::type::iterator mi = m_mempool.mapTx.get<ancestor_score>().begin();
     CTxMemPool::txiter iter;
 
-    // Limit the number of attempts to add transactions to the block when it is
-    // close to full; this is just a simple heuristic to finish quickly if the
-    // mempool has a lot of entries.
+    // Bound expensive size/sigop failures without letting one class cut off the
+    // other. A single-class mempool retains upstream's early exit. In a mixed
+    // mempool, a class that exhausts the common failure budget is skipped while
+    // the other class receives its own budget. Cap and fee skips never count.
     const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
-    int64_t nConsecutiveFailedClassical = 0;
-    int64_t nConsecutiveFailedPq = 0;
+    int64_t nConsecutiveFailures = 0;
+    const bool hasPq = m_mempool.GetPqTransactionCount() != 0;
+    const bool hasClassical = m_mempool.size() > m_mempool.GetPqTransactionCount();
+    bool pqFeeCutoff = false;
+    bool classicalFeeCutoff = false;
+    bool pqFailureCutoff = false;
+    bool classicalFailureCutoff = false;
+    const auto all_classes_cut_off = [&]() {
+        return (!hasPq || pqFeeCutoff || pqFailureCutoff) &&
+               (!hasClassical || classicalFeeCutoff || classicalFailureCutoff);
+    };
 
     while (mi != m_mempool.mapTx.get<ancestor_score>().end() || !mapModifiedTx.empty()) {
+        if (all_classes_cut_off()) break;
         // First try to find a new transaction in mapTx to evaluate.
         if (mi != m_mempool.mapTx.get<ancestor_score>().end() &&
             SkipMapTxEntry(m_mempool.mapTx.project<0>(mi), mapModifiedTx, failedTx)) {
@@ -461,6 +495,13 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         // We skip mapTx entries that are inBlock, and mapModifiedTx shouldn't
         // contain anything that is inBlock.
         assert(!inBlock.count(iter));
+        if (testStats) ++testStats->packages_tested;
+        const auto rejectModified = [&]() {
+            if (fUsingModified) {
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+        };
 
         uint64_t packageSize = iter->GetSizeWithAncestors();
         CAmount packageFees = iter->GetModFeesWithAncestors();
@@ -471,6 +512,19 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
             packageSigOpsCost = modit->nSigOpCostWithAncestors;
         }
 
+        // Once a standalone entry's class is cut off, avoid even ancestor
+        // enumeration. Packages first need their unconfirmed ancestors to know
+        // their class; no coin lookup is needed in either case.
+        if (iter->GetCountWithAncestors() == 1) {
+            const bool class_cut_off = iter->IsPq() ?
+                (pqFeeCutoff || pqFailureCutoff) :
+                (classicalFeeCutoff || classicalFailureCutoff);
+            if (class_cut_off) {
+                rejectModified();
+                continue;
+            }
+        }
+
         CTxMemPool::setEntries ancestors;
         uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
         std::string dummy;
@@ -479,66 +533,68 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         onlyUnconfirmed(ancestors);
         ancestors.insert(iter);
 
-        // Test if all tx's are Final
-        if (!TestPackageTransactions(ancestors)) {
-            if (fUsingModified) {
-                mapModifiedTx.get<ancestor_score>().erase(modit);
-                failedTx.insert(iter);
-            }
-            continue;
-        }
-
         uint64_t packagePqWeight = 0;
         uint32_t packagePqCount = 0;
         bool packageIsPq = false;
-        const bool packageFitsPq = TestPackagePq(ancestors, pq_view, packagePqWeight,
-                                                 packagePqCount, packageIsPq);
-        const CFeeRate& classMinFeeRate = packageIsPq ? blockMinPqFeeRate : blockMinFeeRate;
-        if (packageFees < classMinFeeRate.GetFee(packageSize)) {
-            // A low package ends only its own class's candidacy. Another class
-            // with a lower minimum may still have selectable packages later.
-            if (fUsingModified) {
-                mapModifiedTx.get<ancestor_score>().erase(modit);
-                failedTx.insert(iter);
-            }
+        PackagePqTotals(ancestors, packagePqWeight, packagePqCount, packageIsPq);
+
+        const bool classCutOff = packageIsPq ?
+            (pqFeeCutoff || pqFailureCutoff) :
+            (classicalFeeCutoff || classicalFailureCutoff);
+        if (classCutOff) {
+            rejectModified();
             continue;
         }
 
-        if (!packageFitsPq) {
-            // Cap exhaustion is cheap, class-local and not a block-size failure.
-            // In particular it must not feed the classical failure cut-off.
-            if (fUsingModified) {
-                mapModifiedTx.get<ancestor_score>().erase(modit);
-                failedTx.insert(iter);
+        // Candidates are considered in one global descending ancestor-feerate
+        // order. The first package below its class minimum therefore cuts off
+        // only that class, before finality checks or any cap/view accounting.
+        const CFeeRate& classMinFeeRate = packageIsPq ? blockMinPqFeeRate : blockMinFeeRate;
+        if (packageFees < classMinFeeRate.GetFee(packageSize)) {
+            if (packageIsPq) {
+                pqFeeCutoff = true;
+            } else {
+                classicalFeeCutoff = true;
             }
+            rejectModified();
+            continue;
+        }
+
+        // Test if all tx's are Final
+        if (!TestPackageTransactions(ancestors)) {
+            rejectModified();
+            continue;
+        }
+
+        if (!TestPackagePq(packagePqWeight, packagePqCount)) {
+            // Cap exhaustion is cheap, class-local and not a block-size failure.
+            // In particular it must not feed the common failure cut-off.
+            rejectModified();
             continue;
         }
 
         if (!TestPackage(packageSize, packageSigOpsCost)) {
-            if (fUsingModified) {
-                // Since we always look at the best entry in mapModifiedTx,
-                // we must erase failed entries so that we can consider the
-                // next best entry on the next loop iteration
-                mapModifiedTx.get<ancestor_score>().erase(modit);
-                failedTx.insert(iter);
-            }
+            // Since we always look at the best entry in mapModifiedTx, erase a
+            // failed modified entry so the next best can be considered.
+            rejectModified();
+            ++nConsecutiveFailures;
 
-            int64_t& classFailures = packageIsPq ? nConsecutiveFailedPq : nConsecutiveFailedClassical;
-            ++classFailures;
-
-            if (nConsecutiveFailedClassical > MAX_CONSECUTIVE_FAILURES &&
-                    nConsecutiveFailedPq > MAX_CONSECUTIVE_FAILURES &&
+            if (nConsecutiveFailures > MAX_CONSECUTIVE_FAILURES &&
                     nBlockWeight > nBlockMaxWeight - 4000) {
-                // Both classes have failed repeatedly near a full block. Never
-                // let one class's failures cut off a package from the other.
-                break;
+                if (packageIsPq) {
+                    pqFailureCutoff = true;
+                } else {
+                    classicalFailureCutoff = true;
+                }
+                // Give the other class a full failure budget. The loop breaks
+                // as soon as every class present in the mempool is cut off.
+                nConsecutiveFailures = 0;
             }
             continue;
         }
 
-        // This transaction will make it in; reset both classes' failed counters.
-        nConsecutiveFailedClassical = 0;
-        nConsecutiveFailedPq = 0;
+        // This transaction will make it in; reset the common failure streak.
+        nConsecutiveFailures = 0;
         nPqWeight += packagePqWeight;
         nPqCount += packagePqCount;
         nPqWindowCount += packagePqCount;
@@ -597,8 +653,17 @@ bool CheckStake(const std::shared_ptr<const CBlock> pblock, CWallet& wallet)
     if(!pblock->IsProofOfStake())
         return error("CheckStake() : %s is not a proof-of-stake block", hashBlock.GetHex());
 
-    // verify hash target and signature of coinstake tx
+    // SignBlock has now filled the real coinstake. Check its outputs directly:
+    // the template recount ran before signing and could not apply this ban.
     BlockValidationState state;
+    {
+        LOCK(cs_main);
+        if (IsPqMldsaActive() && !CheckPqCoinstakeOutput(*pblock, state)) {
+            return error("CheckStake() : refusing to publish coinstake: %s", state.ToString());
+        }
+    }
+
+    // verify hash target and signature of coinstake tx
     if (!CheckProofOfStake(::BlockIndex()[pblock->hashPrevBlock], state, *pblock->vtx[1], pblock->nBits, pblock->nTime, proofHash, hashTarget, ::ChainstateActive().CoinsTip()))
         return error("CheckStake() : proof-of-stake checking failed");
 

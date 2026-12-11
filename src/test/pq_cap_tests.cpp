@@ -183,13 +183,14 @@ CBlockIndex* ProcessEmptyBlock(const CChainParams& chainparams, int tag)
     return index;
 }
 
-void AddAssemblerTransaction(CTxMemPool& pool, const CMutableTransaction& tx, CAmount fee_rate)
+void AddAssemblerTransaction(CTxMemPool& pool, const CMutableTransaction& tx, CAmount fee_rate,
+                             bool is_pq = false)
 {
     const int64_t virtual_size = (GetTransactionWeight(CTransaction(tx)) + WITNESS_SCALE_FACTOR - 1) /
                                  WITNESS_SCALE_FACTOR;
     const CAmount fee = CFeeRate(fee_rate).GetFee(virtual_size);
     TestMemPoolEntryHelper entry;
-    pool.addUnchecked(entry.Fee(fee).Time(GetTime()).FromTx(tx));
+    pool.addUnchecked(entry.Fee(fee).Time(GetTime()).Pq(is_pq).FromTx(tx));
 }
 
 bool BlockHasTransaction(const CBlockTemplate& block_template, const CMutableTransaction& tx)
@@ -202,6 +203,15 @@ bool BlockHasTransaction(const CBlockTemplate& block_template, const CMutableTra
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(pq_cap_tests, PqCapTestingSetup)
+
+BOOST_AUTO_TEST_CASE(test_mempool_entry_helper_pq_flag)
+{
+    const CMutableTransaction tx = Spend(COutPoint(uint256S("02"), 0));
+    TestMemPoolEntryHelper entry;
+    BOOST_CHECK(!entry.FromTx(tx).IsPq());
+    BOOST_CHECK(entry.Pq(true).FromTx(tx).IsPq());
+    BOOST_CHECK(!entry.Pq(false).FromTx(tx).IsPq());
+}
 
 BOOST_AUTO_TEST_CASE(option_parsing)
 {
@@ -438,6 +448,28 @@ BOOST_AUTO_TEST_CASE(coinbase_and_coinstake_output_bans)
     BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqmldsa-coinstake-output"));
 }
 
+BOOST_AUTO_TEST_CASE(post_signing_coinstake_output_guard)
+{
+    const COutPoint classical(uint256S("22"), 0);
+    CMutableTransaction coinstake = Spend(classical);
+    coinstake.vout.clear();
+    coinstake.vout.emplace_back();
+    coinstake.vout[0].SetEmpty();
+    coinstake.vout.emplace_back(TEST_AMOUNT, PqScript());
+    CBlock block = MakeBlock({coinstake});
+    block.prevoutStake = classical;
+
+    BlockValidationState state;
+    BOOST_CHECK(!CheckPqCoinstakeOutput(block, state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-pqmldsa-coinstake-output");
+
+    coinstake.vout[1].scriptPubKey = CScript() << OP_TRUE;
+    block.vtx[1] = MakeTransactionRef(coinstake);
+    state = BlockValidationState();
+    BOOST_CHECK(CheckPqCoinstakeOutput(block, state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "");
+}
+
 BOOST_AUTO_TEST_CASE(inactive_before_activation)
 {
     Consensus::Params params = Params().GetConsensus();
@@ -528,7 +560,7 @@ BOOST_AUTO_TEST_CASE(window_disk_rebuild_and_fail_closed)
     AddTestCoin(::ChainstateActive().CoinsTip(), outpoint, key.script);
     const CMutableTransaction spend = SignedPqSpend(outpoint, TEST_AMOUNT, key);
     TestMemPoolEntryHelper entry;
-    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(spend));
+    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).Pq(true).FromTx(spend));
     const auto chainparams = ActiveChainParams(400000, "count", 3, 4);
     CBlockIndex* connected = ProcessEmptyBlock(*chainparams, 1);
     BOOST_REQUIRE_EQUAL(connected->nPqTxCount, 1);
@@ -622,7 +654,7 @@ BOOST_AUTO_TEST_CASE(assembler_skips_over_cap_packages)
     }
     TestMemPoolEntryHelper entry;
     for (const auto& tx : spends) {
-        m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(tx));
+        m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).Pq(true).FromTx(tx));
     }
     const auto chainparams = ActiveChainParams(GetTransactionWeight(CTransaction(spends[0])));
     std::unique_ptr<CBlockTemplate> block = BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
@@ -636,8 +668,8 @@ BOOST_AUTO_TEST_CASE(assembler_skips_over_cap_packages)
     parent.vout[0].nValue = TEST_AMOUNT;
     parent.vout[0].scriptPubKey = key.script;
     CMutableTransaction child = SignedPqSpend(COutPoint(parent.GetHash(), 0), TEST_AMOUNT, key);
-    m_node.mempool->addUnchecked(entry.Fee(0).Time(GetTime()).FromTx(parent));
-    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(child));
+    m_node.mempool->addUnchecked(entry.Fee(0).Time(GetTime()).Pq(false).FromTx(parent));
+    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).Pq(true).FromTx(child));
     const auto package_params = ActiveChainParams(GetTransactionWeight(CTransaction(child)) - 1);
     block = BlockAssembler(*m_node.mempool, *package_params).CreateNewBlock(CScript() << OP_TRUE);
     BOOST_REQUIRE(block != nullptr);
@@ -660,7 +692,7 @@ BOOST_AUTO_TEST_CASE(assembler_count_and_window_skip)
         const COutPoint outpoint(uint256S(strprintf("7%d", i)), 0);
         AddTestCoin(::ChainstateActive().CoinsTip(), outpoint, key.script);
         CMutableTransaction tx = SignedPqSpend(outpoint, TEST_AMOUNT, key);
-        m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(tx));
+        m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).Pq(true).FromTx(tx));
     }
     // Two ancestors contribute one each. The candidate therefore has room for
     // only one of the three spends, despite the per-block count limit being 2.
@@ -685,15 +717,18 @@ BOOST_AUTO_TEST_CASE(assembler_low_classical_fee_does_not_stop_pq)
     // The classical package sorts first, but is below its explicitly raised
     // classical minimum. The PQ package is above its own 2000 sat/kvB minimum.
     AddAssemblerTransaction(*m_node.mempool, classical, 2250);
-    AddAssemblerTransaction(*m_node.mempool, pq, 2000);
+    AddAssemblerTransaction(*m_node.mempool, pq, 2000, true);
     BlockAssembler::Options options;
     options.blockMinFeeRate = CFeeRate(2500);
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
     const auto chainparams = ActiveChainParams(400000);
     std::unique_ptr<CBlockTemplate> block =
         BlockAssembler(*m_node.mempool, *chainparams, options).CreateNewBlock(CScript() << OP_TRUE);
     BOOST_REQUIRE(block != nullptr);
     BOOST_CHECK(BlockHasTransaction(*block, pq));
     BOOST_CHECK(!BlockHasTransaction(*block, classical));
+    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
     m_node.mempool->clear();
 }
 
@@ -711,7 +746,7 @@ BOOST_AUTO_TEST_CASE(assembler_low_pq_fee_does_not_stop_classical)
 
     // The 1500 sat/kvB PQ package sorts first and is below the PQ minimum,
     // while the classical package is above the classical 1000 sat/kvB minimum.
-    AddAssemblerTransaction(*m_node.mempool, pq, 1500);
+    AddAssemblerTransaction(*m_node.mempool, pq, 1500, true);
     AddAssemblerTransaction(*m_node.mempool, classical, 1200);
     const auto chainparams = ActiveChainParams(400000);
     std::unique_ptr<CBlockTemplate> block =
@@ -733,7 +768,7 @@ BOOST_AUTO_TEST_CASE(assembler_cap_skip_survives_failure_cutoff)
         AddTestCoin(::ChainstateActive().CoinsTip(), outpoint, key.script);
         const CMutableTransaction tx = SignedPqSpend(outpoint, TEST_AMOUNT, key);
         if (i == 0) one_pq_weight = GetTransactionWeight(CTransaction(tx));
-        AddAssemblerTransaction(*m_node.mempool, tx, 3000);
+        AddAssemblerTransaction(*m_node.mempool, tx, 3000, true);
     }
     const COutPoint classical_out(uint256S("a000"), 0);
     AddTestCoin(::ChainstateActive().CoinsTip(), classical_out, CScript() << OP_TRUE);
@@ -763,8 +798,8 @@ BOOST_AUTO_TEST_CASE(assembler_cpfp_cannot_pull_pq_parent_past_cap)
     const CMutableTransaction parent = SignedPqSpend(pq_out, TEST_AMOUNT, key);
     const CMutableTransaction child = Spend(COutPoint(parent.GetHash(), 0));
     TestMemPoolEntryHelper entry;
-    m_node.mempool->addUnchecked(entry.Fee(1000).Time(GetTime()).FromTx(parent));
-    m_node.mempool->addUnchecked(entry.Fee(9000).Time(GetTime()).FromTx(child));
+    m_node.mempool->addUnchecked(entry.Fee(1000).Time(GetTime()).Pq(true).FromTx(parent));
+    m_node.mempool->addUnchecked(entry.Fee(9000).Time(GetTime()).Pq(false).FromTx(child));
     const auto chainparams = ActiveChainParams(GetTransactionWeight(CTransaction(parent)) - 1);
     std::unique_ptr<CBlockTemplate> block =
         BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
@@ -785,8 +820,8 @@ BOOST_AUTO_TEST_CASE(assembler_cpfp_package_included_atomically)
     const CMutableTransaction parent = SignedPqSpend(pq_out, TEST_AMOUNT, key);
     const CMutableTransaction child = Spend(COutPoint(parent.GetHash(), 0));
     TestMemPoolEntryHelper entry;
-    m_node.mempool->addUnchecked(entry.Fee(1000).Time(GetTime()).FromTx(parent));
-    m_node.mempool->addUnchecked(entry.Fee(9000).Time(GetTime()).FromTx(child));
+    m_node.mempool->addUnchecked(entry.Fee(1000).Time(GetTime()).Pq(true).FromTx(parent));
+    m_node.mempool->addUnchecked(entry.Fee(9000).Time(GetTime()).Pq(false).FromTx(child));
     const auto chainparams = ActiveChainParams(GetTransactionWeight(CTransaction(parent)));
     std::unique_ptr<CBlockTemplate> block =
         BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
@@ -805,7 +840,7 @@ BOOST_AUTO_TEST_CASE(assembler_final_pq_recount_guard)
     const COutPoint pq_out(uint256S("c001"), 0);
     AddTestCoin(::ChainstateActive().CoinsTip(), pq_out, key.script);
     const CMutableTransaction pq = SignedPqSpend(pq_out, TEST_AMOUNT, key);
-    AddAssemblerTransaction(*m_node.mempool, pq, 3000);
+    AddAssemblerTransaction(*m_node.mempool, pq, 3000, true);
 
     BlockAssembler::Options options;
     options.fSkipPqCapForTesting = true;
@@ -822,7 +857,7 @@ BOOST_AUTO_TEST_CASE(assembler_final_pq_recount_guard)
     const COutPoint valid_out(uint256S("c002"), 0);
     AddTestCoin(::ChainstateActive().CoinsTip(), valid_out, key.script);
     const CMutableTransaction valid_pq = SignedPqSpend(valid_out, TEST_AMOUNT, key);
-    AddAssemblerTransaction(*m_node.mempool, valid_pq, 3000);
+    AddAssemblerTransaction(*m_node.mempool, valid_pq, 3000, true);
     const auto valid_params = ActiveChainParams(GetTransactionWeight(CTransaction(valid_pq)));
     error = BlockTemplateError::PQ_CAP_INVALID;
     block = BlockAssembler(*m_node.mempool, *valid_params).CreateNewBlock(
@@ -831,6 +866,145 @@ BOOST_AUTO_TEST_CASE(assembler_final_pq_recount_guard)
     BOOST_CHECK(error == BlockTemplateError::NONE);
     block = BlockAssembler(*m_node.mempool, *valid_params).CreateNewBlock(CScript() << OP_TRUE);
     BOOST_CHECK(block != nullptr);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_classical_only_failure_cutoff_is_bounded)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    for (int i = 0; i < 1002; ++i) {
+        const CMutableTransaction tx = Spend(COutPoint(uint256S(strprintf("d%04d", i)), 0));
+        AddAssemblerTransaction(*m_node.mempool, tx, 3000);
+    }
+
+    BlockAssembler::Options options;
+    options.nBlockMaxWeight = 4000;
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
+    const auto chainparams = ActiveChainParams(400000);
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, *chainparams, options).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK_EQUAL(block->block.vtx.size(), 1);
+    // The common streak stops after 1001 expensive failures; the old AND
+    // condition instead evaluated all 1002 entries because the PQ streak was 0.
+    BOOST_CHECK_EQUAL(stats.packages_tested, 1001);
+    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_classical_failure_streak_does_not_stop_pq)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const CMutableTransaction filler = Spend(COutPoint(uint256S("e000"), 0));
+    CMutableTransaction large = Spend(COutPoint(uint256S("e001"), 0));
+    large.vout[0].scriptPubKey = CScript() << OP_RETURN << std::vector<unsigned char>(1000, 0x24);
+    const COutPoint pq_out(uint256S("e002"), 0);
+    AddTestCoin(::ChainstateActive().CoinsTip(), pq_out, PqScript());
+    const CMutableTransaction pq = Spend(pq_out);
+
+    const uint64_t filler_weight = GetTransactionWeight(CTransaction(filler));
+    const uint64_t large_weight = GetTransactionWeight(CTransaction(large));
+    const uint64_t pq_weight = GetTransactionWeight(CTransaction(pq));
+    BOOST_REQUIRE(large_weight > pq_weight + 1);
+    BOOST_REQUIRE(pq_weight + 1 < 4000);
+
+    AddAssemblerTransaction(*m_node.mempool, filler, 10000);
+    for (int i = 0; i < 1001; ++i) {
+        CMutableTransaction candidate = large;
+        candidate.vin[0].prevout = COutPoint(uint256S(strprintf("e1%04d", i)), 0);
+        AddAssemblerTransaction(*m_node.mempool, candidate, 5000);
+    }
+    AddAssemblerTransaction(*m_node.mempool, pq, 3000, true);
+
+    BlockAssembler::Options options;
+    // After the filler, less than 4000 WU remains. Every large classical
+    // package fails, while the small PQ package still fits exactly within the
+    // remaining space. PoS avoids script validation of this synthetic shape.
+    options.nBlockMaxWeight = 4000 + filler_weight + pq_weight + 1;
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
+    const auto chainparams = ActiveChainParams(400000);
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, *chainparams, options).CreateNewBlock(
+            CScript() << OP_TRUE, true);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK(BlockHasTransaction(*block, filler));
+    BOOST_CHECK(BlockHasTransaction(*block, pq));
+    BOOST_CHECK_EQUAL(stats.packages_tested, 1003);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_below_min_fee_cutoff_is_bounded)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    for (int i = 0; i < 8; ++i) {
+        const CMutableTransaction tx = Spend(COutPoint(uint256S(strprintf("f0%02d", i)), 0));
+        AddAssemblerTransaction(*m_node.mempool, tx, 1000);
+    }
+    BlockAssembler::Options options;
+    options.blockMinFeeRate = CFeeRate(2000);
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
+    const auto chainparams = ActiveChainParams(400000);
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, *chainparams, options).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK_EQUAL(block->block.vtx.size(), 1);
+    BOOST_CHECK_EQUAL(stats.packages_tested, 1);
+    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_inactive_cap_uses_no_view_classification)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const COutPoint pq_out(uint256S("f100"), 0);
+    AddTestCoin(::ChainstateActive().CoinsTip(), pq_out, PqScript());
+    const CMutableTransaction pq = Spend(pq_out);
+    AddAssemblerTransaction(*m_node.mempool, pq, 3000, true);
+    BlockAssembler::Options options;
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, Params(), options).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK(BlockHasTransaction(*block, pq));
+    BOOST_CHECK_EQUAL(stats.packages_tested, 1);
+    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_entry_flag_mismatch_cannot_publish_invalid_block)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const TestKey key = MakeTestKey();
+    const COutPoint pq_out(uint256S("f101"), 0);
+    AddTestCoin(::ChainstateActive().CoinsTip(), pq_out, key.script);
+    const CMutableTransaction pq = SignedPqSpend(pq_out, TEST_AMOUNT, key);
+
+    // Deliberately corrupt only the test entry's cached class. Selection treats
+    // it as classical and includes it, but the real prevout-based final recount
+    // must still reject the over-cap template before it can be published.
+    TestMemPoolEntryHelper entry;
+    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).Pq(false).FromTx(pq));
+    BlockAssembler::Options options;
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
+    const auto chainparams = ActiveChainParams(GetTransactionWeight(CTransaction(pq)) - 1);
+    BlockTemplateError error = BlockTemplateError::NONE;
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, *chainparams, options).CreateNewBlock(
+            CScript() << OP_TRUE, true, nullptr, 0, true, &error);
+    BOOST_CHECK(block == nullptr);
+    BOOST_CHECK(error == BlockTemplateError::PQ_CAP_INVALID);
+    BOOST_CHECK_EQUAL(stats.packages_tested, 1);
+    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
     m_node.mempool->clear();
 }
 

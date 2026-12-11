@@ -333,7 +333,6 @@ def reject_pruned_count_start():
 
 def make_pow_block(node, prev_hash, coinbase_script):
     """Build and solve a minimal PoW-era block with an explicit coinbase output."""
-    template = rpc(node, "getblocktemplate", {"rules": ["segwit"]})
     previous = rpc(node, "getblockheader", prev_hash)
     height = previous["height"] + 1
     coinbase = CTransaction()
@@ -341,10 +340,10 @@ def make_pow_block(node, prev_hash, coinbase_script):
     coinbase.vout.append(CTxOut(0, coinbase_script))
     coinbase.rehash()
     block = CBlock()
-    block.nVersion = template["version"]
+    block.nVersion = 0x20000000
     block.hashPrevBlock = int(prev_hash, 16)
-    block.nTime = max(template["curtime"], previous["time"] + 1)
-    block.nBits = int(template["bits"], 16)
+    block.nTime = max(base.last_time, previous["time"] + 16)
+    block.nBits = base.POS_BITS  # Regtest has fixed PoW/PoS difficulty.
     block.nNonce = 0
     block.vtx = [coinbase]
     block.hashMerkleRoot = block.calc_merkle_root()

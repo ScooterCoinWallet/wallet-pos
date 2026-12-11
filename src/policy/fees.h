@@ -52,6 +52,12 @@ enum class FeeEstimateMode {
     CONSERVATIVE, //!< Force estimateSmartFee to use conservative estimates
 };
 
+/** Independent fee markets tracked by the mempool. */
+enum class FeeEstimateLane {
+    CLASSICAL,
+    PQ,
+};
+
 /* Used to return detailed information about a feerate bucket */
 struct EstimatorBucket
 {
@@ -80,7 +86,7 @@ struct FeeCalculation
     int returnedTarget = 0;
 };
 
-/** \class CBlockPolicyEstimator
+/** \class CBlockPolicyEstimatorLane
  * The BlockPolicyEstimator is used for estimating the feerate needed
  * for a transaction to be included in a block within a certain number of
  * blocks.
@@ -128,7 +134,7 @@ struct FeeCalculation
  * a certain number of blocks.  Every time a block is added to the best chain, this class records
  * stats on the transactions included in that block
  */
-class CBlockPolicyEstimator
+class CBlockPolicyEstimatorLane
 {
 private:
     /** Track confirm delays up to 12 blocks for short horizon */
@@ -181,8 +187,8 @@ private:
 
 public:
     /** Create new BlockPolicyEstimator and initialize stats tracking classes with default values */
-    CBlockPolicyEstimator();
-    ~CBlockPolicyEstimator();
+    CBlockPolicyEstimatorLane();
+    ~CBlockPolicyEstimatorLane();
 
     /** Process all the transactions that have been included in a block */
     void processBlock(unsigned int nBlockHeight,
@@ -215,6 +221,9 @@ public:
 
     /** Read estimation data from a file */
     bool Read(CAutoFile& filein);
+
+    /** Read a legacy stream after its required-version field was consumed. */
+    bool Read(CAutoFile& filein, int nVersionRequired);
 
     /** Empty mempool transactions on shutdown to record failure to confirm for txs still in mempool */
     void FlushUnconfirmed();
@@ -264,6 +273,43 @@ private:
     unsigned int HistoricalBlockSpan() const EXCLUSIVE_LOCKS_REQUIRED(m_cs_fee_estimator);
     /** Calculation of highest target that reasonable estimate can be provided for */
     unsigned int MaxUsableEstimate() const EXCLUSIVE_LOCKS_REQUIRED(m_cs_fee_estimator);
+};
+
+/**
+ * Class-keyed fee estimator facade. Each lane owns a complete estimator engine,
+ * so confirmation history, buckets and unconfirmed queues cannot leak between
+ * classical and PQ transactions. Existing callers default to the classical lane.
+ */
+class CBlockPolicyEstimator
+{
+public:
+    CBlockPolicyEstimator();
+    ~CBlockPolicyEstimator();
+
+    void processBlock(unsigned int nBlockHeight,
+                      std::vector<const CTxMemPoolEntry*>& entries);
+    void processTransaction(const CTxMemPoolEntry& entry, bool validFeeEstimate);
+    bool removeTx(uint256 hash, bool inBlock);
+
+    CFeeRate estimateFee(int confTarget, FeeEstimateLane lane = FeeEstimateLane::CLASSICAL) const;
+    CFeeRate estimateSmartFee(int confTarget, FeeCalculation* feeCalc, bool conservative,
+                              FeeEstimateLane lane = FeeEstimateLane::CLASSICAL) const;
+    CFeeRate estimateRawFee(int confTarget, double successThreshold, FeeEstimateHorizon horizon,
+                            EstimationResult* result = nullptr,
+                            FeeEstimateLane lane = FeeEstimateLane::CLASSICAL) const;
+
+    bool Write(CAutoFile& fileout) const;
+    bool Read(CAutoFile& filein);
+    void FlushUnconfirmed();
+    unsigned int HighestTargetTracked(FeeEstimateHorizon horizon,
+                                      FeeEstimateLane lane = FeeEstimateLane::CLASSICAL) const;
+
+private:
+    std::unique_ptr<CBlockPolicyEstimatorLane> classical;
+    std::unique_ptr<CBlockPolicyEstimatorLane> pq;
+
+    CBlockPolicyEstimatorLane& Lane(FeeEstimateLane lane);
+    const CBlockPolicyEstimatorLane& Lane(FeeEstimateLane lane) const;
 };
 
 class FeeFilterRounder

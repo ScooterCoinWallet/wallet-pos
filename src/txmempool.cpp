@@ -953,6 +953,19 @@ size_t CTxMemPool::DynamicMemoryUsage() const {
     return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 12 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(mapLinks) + memusage::DynamicUsage(vTxHashes) + cachedInnerUsage;
 }
 
+std::pair<uint64_t, int64_t> CTxMemPool::GetPqQueueStats() const
+{
+    LOCK(cs);
+    uint64_t weight = 0;
+    int64_t oldest = 0;
+    for (const CTxMemPoolEntry& entry : mapTx) {
+        if (!entry.IsPq()) continue;
+        weight += entry.GetTxWeight();
+        if (oldest == 0 || entry.GetTime().count() < oldest) oldest = entry.GetTime().count();
+    }
+    return {weight, oldest};
+}
+
 void CTxMemPool::RemoveStaged(setEntries &stage, bool updateDescendants, MemPoolRemovalReason reason) {
     AssertLockHeld(cs);
     UpdateForRemoveFromMempool(stage, updateDescendants);

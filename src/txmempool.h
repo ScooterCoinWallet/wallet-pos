@@ -738,6 +738,9 @@ public:
         return cachedPqInnerUsage;
     }
 
+    /** Return PQ queue weight and oldest entry time (zero when the lane is empty). */
+    std::pair<uint64_t, int64_t> GetPqQueueStats() const;
+
 private:
     /** UpdateForDescendants is used by UpdateTransactionsFromBlock to update
      *  the descendants for a single transaction that has been added to the

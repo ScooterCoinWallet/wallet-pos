@@ -473,7 +473,7 @@ void TxConfirmStats::removeTx(unsigned int entryHeight, unsigned int nBestSeenHe
 // tracked. Txs that were part of a block have already been removed in
 // processBlockTx to ensure they are never double tracked, but it is
 // of no harm to try to remove them again.
-bool CBlockPolicyEstimator::removeTx(uint256 hash, bool inBlock)
+bool CBlockPolicyEstimatorLane::removeTx(uint256 hash, bool inBlock)
 {
     LOCK(m_cs_fee_estimator);
     std::map<uint256, TxStatsInfo>::iterator pos = mapMemPoolTxs.find(hash);
@@ -488,7 +488,7 @@ bool CBlockPolicyEstimator::removeTx(uint256 hash, bool inBlock)
     }
 }
 
-CBlockPolicyEstimator::CBlockPolicyEstimator()
+CBlockPolicyEstimatorLane::CBlockPolicyEstimatorLane()
     : nBestSeenHeight(0), firstRecordedHeight(0), historicalFirst(0), historicalBest(0), trackedTxs(0), untrackedTxs(0)
 {
     static_assert(MIN_BUCKET_FEERATE > 0, "Min feerate must be nonzero");
@@ -506,11 +506,11 @@ CBlockPolicyEstimator::CBlockPolicyEstimator()
     longStats = std::unique_ptr<TxConfirmStats>(new TxConfirmStats(buckets, bucketMap, LONG_BLOCK_PERIODS, LONG_DECAY, LONG_SCALE));
 }
 
-CBlockPolicyEstimator::~CBlockPolicyEstimator()
+CBlockPolicyEstimatorLane::~CBlockPolicyEstimatorLane()
 {
 }
 
-void CBlockPolicyEstimator::processTransaction(const CTxMemPoolEntry& entry, bool validFeeEstimate)
+void CBlockPolicyEstimatorLane::processTransaction(const CTxMemPoolEntry& entry, bool validFeeEstimate)
 {
     LOCK(m_cs_fee_estimator);
     unsigned int txHeight = entry.GetHeight();
@@ -549,7 +549,7 @@ void CBlockPolicyEstimator::processTransaction(const CTxMemPoolEntry& entry, boo
     assert(bucketIndex == bucketIndex3);
 }
 
-bool CBlockPolicyEstimator::processBlockTx(unsigned int nBlockHeight, const CTxMemPoolEntry* entry)
+bool CBlockPolicyEstimatorLane::processBlockTx(unsigned int nBlockHeight, const CTxMemPoolEntry* entry)
 {
     if (!removeTx(entry->GetTx().GetHash(), true)) {
         // This transaction wasn't being tracked for fee estimation
@@ -576,7 +576,7 @@ bool CBlockPolicyEstimator::processBlockTx(unsigned int nBlockHeight, const CTxM
     return true;
 }
 
-void CBlockPolicyEstimator::processBlock(unsigned int nBlockHeight,
+void CBlockPolicyEstimatorLane::processBlock(unsigned int nBlockHeight,
                                          std::vector<const CTxMemPoolEntry*>& entries)
 {
     LOCK(m_cs_fee_estimator);
@@ -625,7 +625,7 @@ void CBlockPolicyEstimator::processBlock(unsigned int nBlockHeight,
     untrackedTxs = 0;
 }
 
-CFeeRate CBlockPolicyEstimator::estimateFee(int confTarget) const
+CFeeRate CBlockPolicyEstimatorLane::estimateFee(int confTarget) const
 {
     // It's not possible to get reasonable estimates for confTarget of 1
     if (confTarget <= 1)
@@ -634,7 +634,7 @@ CFeeRate CBlockPolicyEstimator::estimateFee(int confTarget) const
     return estimateRawFee(confTarget, DOUBLE_SUCCESS_PCT, FeeEstimateHorizon::MED_HALFLIFE);
 }
 
-CFeeRate CBlockPolicyEstimator::estimateRawFee(int confTarget, double successThreshold, FeeEstimateHorizon horizon, EstimationResult* result) const
+CFeeRate CBlockPolicyEstimatorLane::estimateRawFee(int confTarget, double successThreshold, FeeEstimateHorizon horizon, EstimationResult* result) const
 {
     TxConfirmStats* stats;
     double sufficientTxs = SUFFICIENT_FEETXS;
@@ -653,7 +653,7 @@ CFeeRate CBlockPolicyEstimator::estimateRawFee(int confTarget, double successThr
         break;
     }
     default: {
-        throw std::out_of_range("CBlockPolicyEstimator::estimateRawFee unknown FeeEstimateHorizon");
+        throw std::out_of_range("CBlockPolicyEstimatorLane::estimateRawFee unknown FeeEstimateHorizon");
     }
     }
 
@@ -672,7 +672,7 @@ CFeeRate CBlockPolicyEstimator::estimateRawFee(int confTarget, double successThr
     return CFeeRate(llround(median));
 }
 
-unsigned int CBlockPolicyEstimator::HighestTargetTracked(FeeEstimateHorizon horizon) const
+unsigned int CBlockPolicyEstimatorLane::HighestTargetTracked(FeeEstimateHorizon horizon) const
 {
     LOCK(m_cs_fee_estimator);
     switch (horizon) {
@@ -686,12 +686,12 @@ unsigned int CBlockPolicyEstimator::HighestTargetTracked(FeeEstimateHorizon hori
         return longStats->GetMaxConfirms();
     }
     default: {
-        throw std::out_of_range("CBlockPolicyEstimator::HighestTargetTracked unknown FeeEstimateHorizon");
+        throw std::out_of_range("CBlockPolicyEstimatorLane::HighestTargetTracked unknown FeeEstimateHorizon");
     }
     }
 }
 
-unsigned int CBlockPolicyEstimator::BlockSpan() const
+unsigned int CBlockPolicyEstimatorLane::BlockSpan() const
 {
     if (firstRecordedHeight == 0) return 0;
     assert(nBestSeenHeight >= firstRecordedHeight);
@@ -699,7 +699,7 @@ unsigned int CBlockPolicyEstimator::BlockSpan() const
     return nBestSeenHeight - firstRecordedHeight;
 }
 
-unsigned int CBlockPolicyEstimator::HistoricalBlockSpan() const
+unsigned int CBlockPolicyEstimatorLane::HistoricalBlockSpan() const
 {
     if (historicalFirst == 0) return 0;
     assert(historicalBest >= historicalFirst);
@@ -709,7 +709,7 @@ unsigned int CBlockPolicyEstimator::HistoricalBlockSpan() const
     return historicalBest - historicalFirst;
 }
 
-unsigned int CBlockPolicyEstimator::MaxUsableEstimate() const
+unsigned int CBlockPolicyEstimatorLane::MaxUsableEstimate() const
 {
     // Block spans are divided by 2 to make sure there are enough potential failing data points for the estimate
     return std::min(longStats->GetMaxConfirms(), std::max(BlockSpan(), HistoricalBlockSpan()) / 2);
@@ -719,7 +719,7 @@ unsigned int CBlockPolicyEstimator::MaxUsableEstimate() const
  * time horizon which tracks confirmations up to the desired target.  If
  * checkShorterHorizon is requested, also allow short time horizon estimates
  * for a lower target to reduce the given answer */
-double CBlockPolicyEstimator::estimateCombinedFee(unsigned int confTarget, double successThreshold, bool checkShorterHorizon, EstimationResult *result) const
+double CBlockPolicyEstimatorLane::estimateCombinedFee(unsigned int confTarget, double successThreshold, bool checkShorterHorizon, EstimationResult *result) const
 {
     double estimate = -1;
     if (confTarget >= 1 && confTarget <= longStats->GetMaxConfirms()) {
@@ -758,7 +758,7 @@ double CBlockPolicyEstimator::estimateCombinedFee(unsigned int confTarget, doubl
 /** Ensure that for a conservative estimate, the DOUBLE_SUCCESS_PCT is also met
  * at 2 * target for any longer time horizons.
  */
-double CBlockPolicyEstimator::estimateConservativeFee(unsigned int doubleTarget, EstimationResult *result) const
+double CBlockPolicyEstimatorLane::estimateConservativeFee(unsigned int doubleTarget, EstimationResult *result) const
 {
     double estimate = -1;
     EstimationResult tempResult;
@@ -782,7 +782,7 @@ double CBlockPolicyEstimator::estimateConservativeFee(unsigned int doubleTarget,
  * estimates, however, required the 95% threshold at 2 * target be met for any
  * longer time horizons also.
  */
-CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation *feeCalc, bool conservative) const
+CFeeRate CBlockPolicyEstimatorLane::estimateSmartFee(int confTarget, FeeCalculation *feeCalc, bool conservative) const
 {
     LOCK(m_cs_fee_estimator);
 
@@ -861,7 +861,7 @@ CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation 
 }
 
 
-bool CBlockPolicyEstimator::Write(CAutoFile& fileout) const
+bool CBlockPolicyEstimatorLane::Write(CAutoFile& fileout) const
 {
     try {
         LOCK(m_cs_fee_estimator);
@@ -880,20 +880,32 @@ bool CBlockPolicyEstimator::Write(CAutoFile& fileout) const
         longStats->Write(fileout);
     }
     catch (const std::exception&) {
-        LogPrintf("CBlockPolicyEstimator::Write(): unable to write policy estimator data (non-fatal)\n");
+        LogPrintf("CBlockPolicyEstimatorLane::Write(): unable to write policy estimator data (non-fatal)\n");
         return false;
     }
     return true;
 }
 
-bool CBlockPolicyEstimator::Read(CAutoFile& filein)
+bool CBlockPolicyEstimatorLane::Read(CAutoFile& filein)
+{
+    int nVersionRequired;
+    try {
+        filein >> nVersionRequired;
+    } catch (const std::exception& e) {
+        LogPrintf("CBlockPolicyEstimatorLane::Read(): unable to read policy estimator data (non-fatal): %s\n", e.what());
+        return false;
+    }
+    return Read(filein, nVersionRequired);
+}
+
+bool CBlockPolicyEstimatorLane::Read(CAutoFile& filein, int nVersionRequired)
 {
     try {
         LOCK(m_cs_fee_estimator);
-        int nVersionRequired, nVersionThatWrote;
-        filein >> nVersionRequired >> nVersionThatWrote;
+        int nVersionThatWrote;
+        filein >> nVersionThatWrote;
         if (nVersionRequired > CLIENT_VERSION)
-            return error("CBlockPolicyEstimator::Read(): up-version (%d) fee estimate file", nVersionRequired);
+            return error("CBlockPolicyEstimatorLane::Read(): up-version (%d) fee estimate file", nVersionRequired);
 
         // Read fee estimates file into temporary variables so existing data
         // structures aren't corrupted if there is an exception.
@@ -940,13 +952,13 @@ bool CBlockPolicyEstimator::Read(CAutoFile& filein)
         }
     }
     catch (const std::exception& e) {
-        LogPrintf("CBlockPolicyEstimator::Read(): unable to read policy estimator data (non-fatal): %s\n",e.what());
+        LogPrintf("CBlockPolicyEstimatorLane::Read(): unable to read policy estimator data (non-fatal): %s\n",e.what());
         return false;
     }
     return true;
 }
 
-void CBlockPolicyEstimator::FlushUnconfirmed() {
+void CBlockPolicyEstimatorLane::FlushUnconfirmed() {
     int64_t startclear = GetTimeMicros();
     LOCK(m_cs_fee_estimator);
     size_t num_entries = mapMemPoolTxs.size();
@@ -957,6 +969,138 @@ void CBlockPolicyEstimator::FlushUnconfirmed() {
     }
     int64_t endclear = GetTimeMicros();
     LogPrint(BCLog::ESTIMATEFEE, "Recorded %u unconfirmed txs from mempool in %gs\n", num_entries, (endclear - startclear)*0.000001);
+}
+
+namespace {
+/** New outer format: an unpatched node rejects this before reading lane state. */
+constexpr int FEE_ESTIMATES_LANES_VERSION = 200101;
+static_assert(FEE_ESTIMATES_LANES_VERSION > CLIENT_VERSION, "lane file must be up-version to legacy readers");
+}
+
+CBlockPolicyEstimator::CBlockPolicyEstimator()
+    : classical(new CBlockPolicyEstimatorLane()), pq(new CBlockPolicyEstimatorLane())
+{
+}
+
+CBlockPolicyEstimator::~CBlockPolicyEstimator() = default;
+
+CBlockPolicyEstimatorLane& CBlockPolicyEstimator::Lane(FeeEstimateLane lane)
+{
+    switch (lane) {
+    case FeeEstimateLane::CLASSICAL:
+        return *classical;
+    case FeeEstimateLane::PQ:
+        return *pq;
+    }
+    throw std::out_of_range("CBlockPolicyEstimator::Lane unknown fee estimate lane");
+}
+
+const CBlockPolicyEstimatorLane& CBlockPolicyEstimator::Lane(FeeEstimateLane lane) const
+{
+    switch (lane) {
+    case FeeEstimateLane::CLASSICAL:
+        return *classical;
+    case FeeEstimateLane::PQ:
+        return *pq;
+    }
+    throw std::out_of_range("CBlockPolicyEstimator::Lane unknown fee estimate lane");
+}
+
+void CBlockPolicyEstimator::processTransaction(const CTxMemPoolEntry& entry, bool validFeeEstimate)
+{
+    Lane(entry.IsPq() ? FeeEstimateLane::PQ : FeeEstimateLane::CLASSICAL).processTransaction(entry, validFeeEstimate);
+}
+
+void CBlockPolicyEstimator::processBlock(unsigned int nBlockHeight,
+                                         std::vector<const CTxMemPoolEntry*>& entries)
+{
+    std::vector<const CTxMemPoolEntry*> classicalEntries;
+    std::vector<const CTxMemPoolEntry*> pqEntries;
+    for (const CTxMemPoolEntry* entry : entries) {
+        (entry->IsPq() ? pqEntries : classicalEntries).push_back(entry);
+    }
+    // Both engines observe every height, including blocks with no entry in their lane.
+    classical->processBlock(nBlockHeight, classicalEntries);
+    pq->processBlock(nBlockHeight, pqEntries);
+}
+
+bool CBlockPolicyEstimator::removeTx(uint256 hash, bool inBlock)
+{
+    // Exactly one lane owns a hash. Calling both keeps removal independent of a
+    // second class tag and is harmless when the other lane never tracked it.
+    const bool classicalRemoved = classical->removeTx(hash, inBlock);
+    const bool pqRemoved = pq->removeTx(hash, inBlock);
+    return classicalRemoved || pqRemoved;
+}
+
+CFeeRate CBlockPolicyEstimator::estimateFee(int confTarget, FeeEstimateLane lane) const
+{
+    return Lane(lane).estimateFee(confTarget);
+}
+
+CFeeRate CBlockPolicyEstimator::estimateSmartFee(int confTarget, FeeCalculation* feeCalc,
+                                                 bool conservative, FeeEstimateLane lane) const
+{
+    return Lane(lane).estimateSmartFee(confTarget, feeCalc, conservative);
+}
+
+CFeeRate CBlockPolicyEstimator::estimateRawFee(int confTarget, double successThreshold,
+                                               FeeEstimateHorizon horizon, EstimationResult* result,
+                                               FeeEstimateLane lane) const
+{
+    return Lane(lane).estimateRawFee(confTarget, successThreshold, horizon, result);
+}
+
+unsigned int CBlockPolicyEstimator::HighestTargetTracked(FeeEstimateHorizon horizon,
+                                                         FeeEstimateLane lane) const
+{
+    return Lane(lane).HighestTargetTracked(horizon);
+}
+
+bool CBlockPolicyEstimator::Write(CAutoFile& fileout) const
+{
+    try {
+        fileout << FEE_ESTIMATES_LANES_VERSION;
+        fileout << CLIENT_VERSION;
+        return classical->Write(fileout) && pq->Write(fileout);
+    } catch (const std::exception&) {
+        LogPrintf("CBlockPolicyEstimator::Write(): unable to write class-keyed estimator data (non-fatal)\n");
+        return false;
+    }
+}
+
+bool CBlockPolicyEstimator::Read(CAutoFile& filein)
+{
+    try {
+        int nVersionRequired;
+        filein >> nVersionRequired;
+        if (nVersionRequired > CLIENT_VERSION && nVersionRequired != FEE_ESTIMATES_LANES_VERSION) {
+            return error("CBlockPolicyEstimator::Read(): up-version (%d) fee estimate file", nVersionRequired);
+        }
+
+        std::unique_ptr<CBlockPolicyEstimatorLane> fileClassical(new CBlockPolicyEstimatorLane());
+        std::unique_ptr<CBlockPolicyEstimatorLane> filePq(new CBlockPolicyEstimatorLane());
+        if (nVersionRequired == FEE_ESTIMATES_LANES_VERSION) {
+            int nVersionThatWrote;
+            filein >> nVersionThatWrote;
+            if (!fileClassical->Read(filein) || !filePq->Read(filein)) return false;
+        } else {
+            // Legacy fee_estimates.dat contained only the classical engine.
+            if (!fileClassical->Read(filein, nVersionRequired)) return false;
+        }
+        classical = std::move(fileClassical);
+        pq = std::move(filePq);
+        return true;
+    } catch (const std::exception& e) {
+        LogPrintf("CBlockPolicyEstimator::Read(): unable to read class-keyed estimator data (non-fatal): %s\n", e.what());
+        return false;
+    }
+}
+
+void CBlockPolicyEstimator::FlushUnconfirmed()
+{
+    classical->FlushUnconfirmed();
+    pq->FlushUnconfirmed();
 }
 
 FeeFilterRounder::FeeFilterRounder(const CFeeRate& minIncrementalFee)

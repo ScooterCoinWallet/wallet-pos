@@ -1016,6 +1016,15 @@ static UniValue submitheader(const JSONRPCRequest& request)
     throw JSONRPCError(RPC_VERIFY_ERROR, state.GetRejectReason());
 }
 
+static FeeEstimateLane ParseFeeEstimateLane(const JSONRPCRequest& request, size_t index)
+{
+    if (request.params[index].isNull() || request.params[index].get_str() == "classical") {
+        return FeeEstimateLane::CLASSICAL;
+    }
+    if (request.params[index].get_str() == "pq") return FeeEstimateLane::PQ;
+    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid lane parameter; expected \"classical\" or \"pq\"");
+}
+
 static UniValue estimatesmartfee(const JSONRPCRequest& request)
 {
             RPCHelpMan{"estimatesmartfee",
@@ -1034,6 +1043,7 @@ static UniValue estimatesmartfee(const JSONRPCRequest& request)
             "       \"UNSET\"\n"
             "       \"ECONOMICAL\"\n"
             "       \"CONSERVATIVE\""},
+                    {"lane", RPCArg::Type::STR, /* default */ "classical", "Fee market to estimate: \"classical\" or \"pq\"."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -1048,15 +1058,21 @@ static UniValue estimatesmartfee(const JSONRPCRequest& request)
             "fee estimation is able to return based on how long it has been running.\n"
             "An error is returned if not enough transactions and blocks\n"
             "have been observed to make an estimate for any number of blocks."},
+                        {RPCResult::Type::OBJ, "pq", /* optional */ true, "PQ queue context (present only for lane=\"pq\")",
+                            {
+                                {RPCResult::Type::NUM, "queueweight", "Total weight of PQ-classed mempool entries in weight units"},
+                                {RPCResult::Type::NUM, "oldestentryage", "Age in seconds of the oldest PQ entry, or zero for an empty lane"},
+                            }},
                     }},
                 RPCExamples{
                     HelpExampleCli("estimatesmartfee", "6")
                 },
             }.Check(request);
 
-    RPCTypeCheck(request.params, {UniValue::VNUM, UniValue::VSTR});
+    RPCTypeCheck(request.params, {UniValue::VNUM, UniValue::VSTR, UniValue::VSTR});
     RPCTypeCheckArgument(request.params[0], UniValue::VNUM);
-    unsigned int max_target = ::feeEstimator.HighestTargetTracked(FeeEstimateHorizon::LONG_HALFLIFE);
+    const FeeEstimateLane lane = ParseFeeEstimateLane(request, 2);
+    unsigned int max_target = ::feeEstimator.HighestTargetTracked(FeeEstimateHorizon::LONG_HALFLIFE, lane);
     unsigned int conf_target = ParseConfirmTarget(request.params[0], max_target);
     bool conservative = true;
     if (!request.params[1].isNull()) {
@@ -1070,7 +1086,7 @@ static UniValue estimatesmartfee(const JSONRPCRequest& request)
     UniValue result(UniValue::VOBJ);
     UniValue errors(UniValue::VARR);
     FeeCalculation feeCalc;
-    CFeeRate feeRate = ::feeEstimator.estimateSmartFee(conf_target, &feeCalc, conservative);
+    CFeeRate feeRate = ::feeEstimator.estimateSmartFee(conf_target, &feeCalc, conservative, lane);
     if (feeRate != CFeeRate(0)) {
         result.pushKV("feerate", ValueFromAmount(feeRate.GetFeePerK()));
     } else {
@@ -1078,6 +1094,13 @@ static UniValue estimatesmartfee(const JSONRPCRequest& request)
         result.pushKV("errors", errors);
     }
     result.pushKV("blocks", feeCalc.returnedTarget);
+    if (lane == FeeEstimateLane::PQ) {
+        const auto queue = EnsureMemPool().GetPqQueueStats();
+        UniValue pqInfo(UniValue::VOBJ);
+        pqInfo.pushKV("queueweight", (int64_t)queue.first);
+        pqInfo.pushKV("oldestentryage", queue.second == 0 ? 0 : std::max<int64_t>(0, GetTime() - queue.second));
+        result.pushKV("pq", pqInfo);
+    }
     return result;
 }
 
@@ -1096,6 +1119,7 @@ static UniValue estimaterawfee(const JSONRPCRequest& request)
                     {"threshold", RPCArg::Type::NUM, /* default */ "0.95", "The proportion of transactions in a given feerate range that must have been\n"
             "               confirmed within conf_target in order to consider those feerates as high enough and proceed to check\n"
             "               lower buckets."},
+                    {"lane", RPCArg::Type::STR, /* default */ "classical", "Fee market to estimate: \"classical\" or \"pq\"."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "Results are returned for any horizon which tracks blocks up to the confirmation target",
@@ -1137,9 +1161,10 @@ static UniValue estimaterawfee(const JSONRPCRequest& request)
                 },
             }.Check(request);
 
-    RPCTypeCheck(request.params, {UniValue::VNUM, UniValue::VNUM}, true);
+    RPCTypeCheck(request.params, {UniValue::VNUM, UniValue::VNUM, UniValue::VSTR}, true);
     RPCTypeCheckArgument(request.params[0], UniValue::VNUM);
-    unsigned int max_target = ::feeEstimator.HighestTargetTracked(FeeEstimateHorizon::LONG_HALFLIFE);
+    const FeeEstimateLane lane = ParseFeeEstimateLane(request, 2);
+    unsigned int max_target = ::feeEstimator.HighestTargetTracked(FeeEstimateHorizon::LONG_HALFLIFE, lane);
     unsigned int conf_target = ParseConfirmTarget(request.params[0], max_target);
     double threshold = 0.95;
     if (!request.params[1].isNull()) {
@@ -1156,9 +1181,9 @@ static UniValue estimaterawfee(const JSONRPCRequest& request)
         EstimationResult buckets;
 
         // Only output results for horizons which track the target
-        if (conf_target > ::feeEstimator.HighestTargetTracked(horizon)) continue;
+        if (conf_target > ::feeEstimator.HighestTargetTracked(horizon, lane)) continue;
 
-        feeRate = ::feeEstimator.estimateRawFee(conf_target, threshold, horizon, &buckets);
+        feeRate = ::feeEstimator.estimateRawFee(conf_target, threshold, horizon, &buckets, lane);
         UniValue horizon_result(UniValue::VOBJ);
         UniValue errors(UniValue::VARR);
         UniValue passbucket(UniValue::VOBJ);
@@ -1216,9 +1241,9 @@ static const CRPCCommand commands[] =
     { "generating",         "generatetoaddress",      &generatetoaddress,      {"nblocks","address","maxtries"} },
     { "generating",         "generatetodescriptor",   &generatetodescriptor,   {"num_blocks","descriptor","maxtries"} },
 
-    { "util",               "estimatesmartfee",       &estimatesmartfee,       {"conf_target", "estimate_mode"} },
+    { "util",               "estimatesmartfee",       &estimatesmartfee,       {"conf_target", "estimate_mode", "lane"} },
 
-    { "hidden",             "estimaterawfee",         &estimaterawfee,         {"conf_target", "threshold"} },
+    { "hidden",             "estimaterawfee",         &estimaterawfee,         {"conf_target", "threshold", "lane"} },
 };
 // clang-format on
 

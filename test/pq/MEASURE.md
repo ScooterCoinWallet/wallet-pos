@@ -7,6 +7,8 @@ it activates the deployment, submits every accepted spend with
 `testmempoolaccept` and `sendrawtransaction`, and confirms it in a synthetic PoS
 block. It does not import the consensus or wallet harnesses.
 
+For the measured weight-cap versus count-plus-window comparison, see [CAP-COMPARE.md](CAP-COMPARE.md).
+
 ## Serialization expectation before measuring
 
 `SerializeTransaction` writes one witness stack per input. Each stack has a

@@ -448,6 +448,8 @@ void SetupServerArgs()
     gArgs.AddArg("-onion=<ip:port>", "Use separate SOCKS5 proxy to reach peers via Tor hidden services, set -noonion to disable (default: -proxy)", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     gArgs.AddArg("-onlynet=<net>", "Make outgoing connections only through network <net> (ipv4, ipv6 or onion). Incoming connections are not affected by this option. This option can be specified multiple times to allow multiple networks.", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     gArgs.AddArg("-peerbloomfilters", strprintf("Support filtering of blocks and transaction with bloom filters (default: %u)", DEFAULT_PEERBLOOMFILTERS), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
+    gArgs.AddArg("-pqrelaybytespersec=<n>", strprintf("Refill each peer's PQ relay token bucket at <n> bytes per second (1 to %d, default: %u)", MAX_PQ_RELAY_RATE, DEFAULT_PQ_RELAY_BYTES_PER_SECOND), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
+    gArgs.AddArg("-pqrelayburst=<bytes>", strprintf("Allow each peer a PQ relay burst of <bytes> before refilling (1 to %d, default: %u)", MAX_PQ_RELAY_RATE, DEFAULT_PQ_RELAY_BURST), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     gArgs.AddArg("-permitbaremultisig", strprintf("Relay non-P2SH multisig (default: %u)", DEFAULT_PERMIT_BAREMULTISIG), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     gArgs.AddArg("-port=<port>", strprintf("Listen for connections on <port> (default: %u, testnet: %u, regtest: %u)", defaultChainParams->GetDefaultPort(), testnetChainParams->GetDefaultPort(), regtestChainParams->GetDefaultPort()), ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     gArgs.AddArg("-proxy=<ip:port>", "Connect through SOCKS5 proxy, set -noproxy to disable (default: disabled)", ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
@@ -1088,6 +1090,10 @@ bool AppInitParameterInteraction()
     std::string pq_mempool_error;
     if (!CheckPqMempoolSizeLimit(gArgs, nMempoolSizeMax, pq_mempool_error)) {
         return InitError(pq_mempool_error);
+    }
+    std::string pq_relay_error;
+    if (!CheckPqRelayOptions(gArgs, pq_relay_error)) {
+        return InitError(pq_relay_error);
     }
     // incremental relay fee sets the minimum feerate increase necessary for BIP 125 replacement in the mempool
     // and the amount the mempool min fee increases above the feerate of txs evicted due to mempool limiting.

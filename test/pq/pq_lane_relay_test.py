@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+# Run PQ per-peer relay policy, normally via: ./run.sh --suite lanes --profile mldsa65 --u U --p P --workdir WORK
+"""Exercise PQ byte budgets, pre-signature ordering, classical relay and PQ announcement fees."""
+
+import argparse
+import os
+import re
+import secrets
+import struct
+import subprocess
+import sys
+import time
+import traceback
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+
+import pq_cap_test as cap
+import pq_lane_mempool_test as lane
+import pq_softfork_test as pq
+import pos_softfork_test as base
+from test_framework.messages import ToHex, deser_compact_size
+
+HERE = Path(__file__).resolve().parent
+NODES = base.NODES
+COIN = base.COIN
+
+
+def require(label, ok, detail=""):
+    base.check(label, ok, detail)
+    if not ok:
+        raise RuntimeError(label)
+
+
+def start_receiver(ordinal, burst, rate):
+    port = 29300 + ordinal
+    datadir = base.RUN / "Q"
+    datadir.mkdir(mode=0o700)
+    cfg = {"bin": pq.daemon_for("P"), "cli": pq.cli_for("P"), "p2p": port,
+           "rpc": port + 20, "password": secrets.token_hex(24),
+           "now": base.last_time, "label": "P"}
+    NODES["Q"] = cfg
+    conf = datadir / "scootercoin.conf"
+    conf.write_text(f"regtest=1\n[regtest]\nrpcuser=poc\nrpcpassword={cfg['password']}\n")
+    conf.chmod(0o600)
+    selected = lane.DEFAULT_CAP
+    args = [
+        str(cfg["bin"]), f"-datadir={datadir}", "-regtest", "-server=1", "-listen=1",
+        "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4", "-keypool=6",
+        f"-bind=127.0.0.1:{port}", f"-port={port}", "-rpcbind=127.0.0.1",
+        "-rpcallowip=127.0.0.1", f"-rpcport={cfg['rpc']}", "-par=1", "-persistmempool=0",
+        "-printtoconsole=0", f"-mocktime={base.last_time}", "-staking=0", "-maxmempool=5",
+        "-wallet=", "-walletbroadcast=0", "-fallbackfee=0.0001", "-peerbloomfilters=1",
+        "-debug=net", "-debug=validation", "-debug=mempool", "-debug=mempoolrej",
+        f"-vbparams=pqmldsa:1:{pq.MAX_TIME}", f"-pqprofile={pq.PROFILE_NAME}",
+        f"-pqcap={selected['mode']}", f"-pqcapweight={selected['weight_limit']}",
+        f"-pqcapcount={selected['count_limit']}", f"-pqcapwindow={selected['window']}",
+        f"-pqcapwindowmax={selected['window_max']}", "-maxpqmempool=1",
+        f"-pqrelaybytespersec={rate}", f"-pqrelayburst={burst}",
+    ]
+    base.log(f"START Q patched receiver loopback p2p={port} burst={burst} rate={rate}")
+    with (datadir / "console.log").open("ab") as output:
+        base.procs["Q"] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+
+    def ready():
+        if base.procs["Q"].poll() is not None:
+            raise RuntimeError(f"Q exited before RPC readiness with {base.procs['Q'].returncode}")
+        try:
+            base.rpc("Q", "getblockcount", quiet=True)
+            return True
+        except (OSError, base.RPCError):
+            return False
+
+    require("Q RPC ready", base.wait_for("Q RPC", ready, laps=120, pause=0.25))
+
+
+def ping(peer):
+    nonce = struct.pack("<Q", secrets.randbits(64))
+    peer.send("ping", nonce)
+    while True:
+        command, payload = peer.recv()
+        if command == "ping":
+            peer.send("pong", payload)
+        elif command == "pong" and payload == nonce:
+            return
+
+
+def wait_relayed(transactions, label):
+    expected = {tx.hash for tx in transactions}
+
+    def arrived():
+        return expected <= set(base.rpc("P", "getrawmempool", quiet=True))
+
+    for _ in range(120):
+        if arrived():
+            require(label, True)
+            return
+        base.last_time += 1
+        base.set_time(base.last_time)
+        time.sleep(0.25)
+    require(label, False, f"missing={sorted(expected - set(base.rpc('P', 'getrawmempool')))}")
+
+
+def inv_hashes(payload):
+    stream = BytesIO(payload)
+    count = deser_compact_size(stream)
+    result = []
+    for _ in range(count):
+        inv_type = struct.unpack("<I", stream.read(4))[0]
+        txid = stream.read(32)[::-1].hex()
+        if inv_type & 0xffff == 1:
+            result.append(txid)
+    return result
+
+
+def announcement_case(low_pq, classical):
+    observer = base.Peer("Q")
+    try:
+        observer.send("filterclear", b"")
+        observer.send("feefilter", struct.pack("<Q", 0))
+        ping(observer)
+        observer.send("mempool", b"")
+        announced = set()
+        classical_seen_laps = 0
+        observer.sock.settimeout(0.2)
+        for _ in range(100):
+            try:
+                command, payload = observer.recv()
+                if command == "inv":
+                    announced.update(inv_hashes(payload))
+                elif command == "ping":
+                    observer.send("pong", payload)
+            except (TimeoutError, OSError):
+                pass
+            if classical.hash in announced:
+                classical_seen_laps += 1
+            if classical_seen_laps >= 12:
+                break
+            base.last_time += 1
+            base.set_time(base.last_time)
+            time.sleep(0.1)
+        require("classical transaction at the same feerate is announced", classical.hash in announced,
+                f"classical={classical.hash} announced={len(announced)}")
+        require("PQ transaction below the rolling PQ lane fee is not announced", low_pq not in announced,
+                f"low_pq={low_pq} announced={len(announced)}")
+    finally:
+        observer.close()
+
+
+def fee_rate_sat_kvb(entry):
+    amount = Decimal(str(entry["fees"]["base"])) * COIN
+    return amount * 1000 / Decimal(entry["vsize"])
+
+
+def announcement_setup():
+    for index in range(240):
+        tx = lane.lane_tx([cap.NATIVE.pop(0)], fee=5000 + index * 10)
+        require(f"local RPC PQ lane filler {index}", base.rpc("Q", "sendrawtransaction", ToHex(tx)) == tx.hash)
+    info = base.rpc("Q", "getmempoolinfo")["pq"]
+    rolling = Decimal(str(info["pqmempoolminfee"])) * COIN
+    require("PQ filler raises the independent rolling fee above its static floor",
+            rolling > Decimal(str(info["pqminrelaytxfee"])) * COIN, repr(info))
+    verbose = base.rpc("Q", "getrawmempool", True)
+    candidates = [(txid, entry) for txid, entry in verbose.items()
+                  if entry["pqclass"] and fee_rate_sat_kvb(entry) < rolling]
+    require("a retained PQ entry lies below the new rolling fee", bool(candidates))
+    low_txid, low_entry = min(candidates, key=lambda item: fee_rate_sat_kvb(item[1]))
+
+    low_fee = int(Decimal(str(low_entry["fees"]["base"])) * COIN)
+    coin = cap.CLASSICAL.pop(0)
+    probe = lane.classical_tx(coin, fee=500)
+    classical_vsize = (cap.weight(probe) + 3) // 4
+    classical_fee = max(1, low_fee * classical_vsize // low_entry["vsize"])
+    classical = lane.classical_tx(coin, fee=classical_fee)
+    require("matched-fee classical transaction enters Q", base.rpc("Q", "sendrawtransaction", ToHex(classical)) == classical.hash)
+    classical_entry = base.rpc("Q", "getrawmempool", True)[classical.hash]
+    require("classical and low PQ survivor have equal feerates within one sat/vB rounding",
+            abs(fee_rate_sat_kvb(classical_entry) - fee_rate_sat_kvb(low_entry)) < 1000,
+            f"classical={fee_rate_sat_kvb(classical_entry)} pq={fee_rate_sat_kvb(low_entry)}")
+    require("both announcement probes are above the peer zero filter and classical remains below PQ rolling",
+            fee_rate_sat_kvb(low_entry) > 0 and fee_rate_sat_kvb(classical_entry) < rolling)
+    announcement_case(low_txid, classical)
+
+
+def main():
+    interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
+    require("relay suite namespace has loopback only",
+            [line.split(": ")[1] for line in interfaces.splitlines()] == ["lo"])
+    NODES.clear()
+    base.last_time = int(time.time()) // 16 * 16
+    cap.KEY = pq.MlDsaKey()
+    cap.PQ_SCRIPT = cap.KEY.script()
+    cap.WRAPPED_SCRIPT = pq.p2sh_script(cap.PQ_SCRIPT)
+    cap.CAP = dict(lane.DEFAULT_CAP)
+    lane.start("U", "U", 1)
+    lane.start("P", "P", 2)
+    pq.add_peer("P", "U")
+    pq.peers("start", ("U", "P"))
+    base.rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-relay-staker", False)
+    fund, _ = cap.fund_and_activate()
+    tip = lane.fund_more_pq(fund, base.rpc("P", "getbestblockhash"), count=350, classical_count=50)
+
+    sample = lane.lane_tx([cap.NATIVE[0]], fee=20000)
+    serialized_size = len(sample.serialize_with_witness())
+    accepted_in_burst = 4
+    burst = accepted_in_burst * serialized_size
+    rate = serialized_size
+    start_receiver(3, burst, rate)
+    pq.add_peer("Q", "P")
+    pq.agree(tip, ("P", "Q"))
+    pq.peers("start", ("U", "P", "Q"))
+
+    sender = base.Peer("Q")
+    raw_peers = [sender]
+    try:
+        pq_transactions = [lane.lane_tx([cap.NATIVE.pop(0)], fee=20000 + index * 1000)
+                           for index in range(8)]
+        require("all burst PQ transactions have the budgeted serialized size",
+                all(len(tx.serialize_with_witness()) == serialized_size for tx in pq_transactions))
+        classical = [lane.classical_tx(cap.CLASSICAL.pop(0), fee=1000 + index * 100)
+                     for index in range(6)]
+        debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
+        for index in range(8):
+            sender.send("tx", pq_transactions[index].serialize_with_witness())
+            if index < len(classical):
+                sender.send("tx", classical[index].serialize_with_witness())
+        ping(sender)
+
+        q_pool = set(base.rpc("Q", "getrawmempool"))
+        accepted = pq_transactions[:accepted_in_burst]
+        overflow = pq_transactions[accepted_in_burst:]
+        debug = base.debug_tail("Q", debug_start)[1]
+        require("only within-budget PQ transactions reach ML-DSA script checks",
+                debug.count("PQ relay policy passed:") == accepted_in_burst,
+                f"policy-lines={debug.count('PQ relay policy passed:')}")
+        require("receiver accepts exactly the PQ bytes in the peer burst",
+                all(tx.hash in q_pool for tx in accepted) and all(tx.hash not in q_pool for tx in overflow),
+                f"pool={len(q_pool)}")
+        require("all classical transactions in the same burst arrive", all(tx.hash in q_pool for tx in classical))
+        require("every PQ overflow is rejected for the byte budget before scripts",
+                debug.count("pq-relay-byte-budget") == len(overflow),
+                f"budget-lines={debug.count('pq-relay-byte-budget')}")
+        sender_port = sender.sock.getsockname()[1]
+        require("honest PQ overflow does not disconnect or ban the sender",
+                any(peer["addr"] == f"127.0.0.1:{sender_port}" for peer in base.rpc("Q", "getpeerinfo")))
+        wait_relayed(accepted + classical, "accepted PQ and every classical burst transaction relay to P")
+
+        time.sleep(accepted_in_burst + 0.2)
+        for tx in overflow:
+            sender.send("tx", tx.serialize_with_witness())
+        ping(sender)
+        require("after token refill every remaining PQ transaction is accepted",
+                all(tx.hash in base.rpc("Q", "getrawmempool") for tx in overflow))
+        debug = base.debug_tail("Q", debug_start)[1]
+        require("refilled overflow reaches script checks only when resent",
+                debug.count("PQ relay policy passed:") == len(pq_transactions),
+                f"policy-lines={debug.count('PQ relay policy passed:')}")
+        wait_relayed(overflow, "refilled PQ transactions relay to P")
+
+        announcement_setup()
+        pq.peers("end", ("U", "P", "Q"))
+    finally:
+        for peer in raw_peers:
+            peer.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    if cap.MODE not in ("weight", "count"):
+        sys.exit("PQ_CAP must be weight or count")
+    if not re.fullmatch(r"run-[0-9]+", args.run_id):
+        sys.exit("expected a fresh run-NN identifier")
+    base.RUN = Path(os.environ.get("PQ_WORKDIR", HERE)).resolve() / "run" / args.run_id
+    base.RUN.mkdir(mode=0o700, parents=True)
+    status = 1
+    with (base.RUN / "harness.log").open("x") as base._log:
+        try:
+            main()
+            status = 0 if all(ok for _, ok in base.results) else 1
+        except Exception:
+            base.log(traceback.format_exc())
+        finally:
+            base.stop_nodes()
+            leftovers = [name for name, process in base.procs.items() if process.poll() is None]
+            status |= bool(leftovers)
+            base.log(f"leftover daemons tracked by harness: {leftovers}")
+            passed = sum(ok for _, ok in base.results)
+            base.log(f"SUMMARY {passed}/{len(base.results)} checks passed; exit={status}")
+    sys.exit(status)

@@ -31,6 +31,8 @@
 #include <checkpoints.h>
 
 #include <memory>
+#include <functional>
+#include <limits>
 #include <typeinfo>
 
 #if defined(NDEBUG)
@@ -84,6 +86,100 @@ static_assert(INBOUND_PEER_TX_DELAY >= MAX_GETDATA_RANDOM_DELAY,
 /** Limit to avoid sending big packets. Not used in processing incoming GETDATA for compatibility */
 static const unsigned int MAX_GETDATA_SZ = 1000;
 
+namespace {
+
+int64_t PqRelayOption(const ArgsManager& args, const std::string& name, uint64_t default_value)
+{
+    return args.GetArg(name, static_cast<int64_t>(default_value));
+}
+
+} // namespace
+
+bool CheckPqRelayOptions(const ArgsManager& args, std::string& error)
+{
+    const int64_t rate = PqRelayOption(args, "-pqrelaybytespersec", DEFAULT_PQ_RELAY_BYTES_PER_SECOND);
+    const int64_t burst = PqRelayOption(args, "-pqrelayburst", DEFAULT_PQ_RELAY_BURST);
+    if (rate < 1 || rate > MAX_PQ_RELAY_RATE) {
+        error = strprintf("-pqrelaybytespersec must be between 1 and %d bytes per second", MAX_PQ_RELAY_RATE);
+        return false;
+    }
+    if (burst < 1 || burst > MAX_PQ_RELAY_RATE) {
+        error = strprintf("-pqrelayburst must be between 1 and %d bytes", MAX_PQ_RELAY_RATE);
+        return false;
+    }
+    return true;
+}
+
+uint64_t GetPqRelayBytesPerSecond(const ArgsManager& args)
+{
+    return static_cast<uint64_t>(PqRelayOption(args, "-pqrelaybytespersec", DEFAULT_PQ_RELAY_BYTES_PER_SECOND));
+}
+
+uint64_t GetPqRelayBurst(const ArgsManager& args)
+{
+    return static_cast<uint64_t>(PqRelayOption(args, "-pqrelayburst", DEFAULT_PQ_RELAY_BURST));
+}
+
+PqTokenBucket::PqTokenBucket(uint64_t rate, uint64_t burst)
+    : m_rate(rate), m_burst(burst), m_tokens(burst) {}
+
+bool PqTokenBucket::TrySpend(uint64_t bytes, std::chrono::microseconds now)
+{
+    if (now > m_last_refill && m_tokens < m_burst && m_rate != 0) {
+        const uint64_t elapsed = static_cast<uint64_t>((now - m_last_refill).count());
+        const uint64_t seconds = elapsed / 1000000;
+        const uint64_t remainder = elapsed % 1000000;
+        const uint64_t missing = m_burst - m_tokens;
+        uint64_t refill = 0;
+        bool full = false;
+        if (seconds > 0 && (seconds > std::numeric_limits<uint64_t>::max() / m_rate ||
+                            seconds * m_rate >= missing)) {
+            full = true;
+        } else {
+            refill = seconds * m_rate;
+            if (remainder > (std::numeric_limits<uint64_t>::max() - m_refill_fraction) / m_rate) {
+                full = true;
+            } else {
+                const uint64_t product = remainder * m_rate + m_refill_fraction;
+                const uint64_t extra = product / 1000000;
+                m_refill_fraction = product % 1000000;
+                if (extra >= missing - refill) {
+                    full = true;
+                } else {
+                    refill += extra;
+                }
+            }
+        }
+        if (full) {
+            m_tokens = m_burst;
+            m_refill_fraction = 0;
+        } else {
+            m_tokens += refill;
+        }
+    }
+    if (now != m_last_refill) m_last_refill = now;
+    if (bytes > m_tokens) return false;
+    m_tokens -= bytes;
+    return true;
+}
+
+bool PqInFlightCount::TryAcquire()
+{
+    if (m_count >= MAX_PEER_PQ_TX_IN_FLIGHT) return false;
+    ++m_count;
+    return true;
+}
+
+void PqInFlightCount::Release()
+{
+    assert(m_count > 0);
+    --m_count;
+}
+
+CFeeRate PqAnnouncementMinFee(const CFeeRate& peer_filter, const CFeeRate& pq_rolling_min_fee)
+{
+    return std::max({peer_filter, pq_rolling_min_fee, CFeeRate(PQ_MIN_RELAY_TX_FEE)});
+}
 
 struct COrphanTx {
     // When modifying, adapt the copy of this definition in tests/DoS_tests.
@@ -456,6 +552,12 @@ struct CNodeState {
 
     TxDownloadState m_tx_download;
 
+    // DoS protection, not Sybil protection: each connection gets independent PQ
+    // bandwidth and active receive accounting. An inv carries only a txid, so
+    // the existing shared request queue cannot know the class before download.
+    PqTokenBucket m_pq_relay_bucket;
+    PqInFlightCount m_pq_tx_in_flight;
+
     //! Whether this peer is an inbound connection
     bool m_is_inbound;
 
@@ -463,8 +565,9 @@ struct CNodeState {
     bool m_is_manual_connection;
 
     CNodeState(CAddress addrIn, std::string addrNameIn, bool is_inbound, bool is_manual) :
-        address(addrIn), name(std::move(addrNameIn)), m_is_inbound(is_inbound),
-        m_is_manual_connection (is_manual)
+        address(addrIn), name(std::move(addrNameIn)),
+        m_pq_relay_bucket(GetPqRelayBytesPerSecond(gArgs), GetPqRelayBurst(gArgs)),
+        m_is_inbound(is_inbound), m_is_manual_connection (is_manual)
     {
         fCurrentlyConnected = false;
         nMisbehavior = 0;
@@ -1502,6 +1605,18 @@ bool static AlreadyHave(const CInv& inv, const CTxMemPool& mempool) EXCLUSIVE_LO
     return true;
 }
 
+static CFeeRate AnnouncementMinFee(CTxMemPool& mempool, const uint256& txid, const CFeeRate& peer_filter)
+{
+    {
+        LOCK(mempool.cs);
+        const auto it = mempool.mapTx.find(txid);
+        if (it == mempool.mapTx.end() || !it->IsPq()) return peer_filter;
+    }
+    // A single peer feefilter cannot describe both markets. Keep classical
+    // announcements unchanged and apply the local PQ floor only to PQ entries.
+    return PqAnnouncementMinFee(peer_filter, mempool.GetPqMinFee(GetPqMempoolSizeLimit(gArgs)));
+}
+
 void RelayTransaction(const uint256& txid, const CConnman& connman)
 {
     CInv inv(MSG_TX, txid);
@@ -2002,6 +2117,49 @@ bool static ProcessHeadersMessage(CNode* pfrom, CConnman* connman, CTxMemPool& m
     return true;
 }
 
+namespace {
+
+/** Holds one PQ receive slot across acceptance and recursive orphan processing. */
+class PqRelaySlot
+{
+public:
+    PqRelaySlot(CNodeState* state, NodeId peer) : m_state(state), m_peer(peer)
+    {
+        m_check = [this](size_t bytes) {
+            if (!m_state->m_pq_tx_in_flight.TryAcquire()) {
+                return PqRelayCheckResult::IN_FLIGHT_LIMIT;
+            }
+            const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch());
+            if (!m_state->m_pq_relay_bucket.TrySpend(bytes, now)) {
+                m_state->m_pq_tx_in_flight.Release();
+                LogPrint(BCLog::NET, "PQ relay byte budget exceeded: peer=%d bytes=%u remaining=%u\n",
+                         m_peer, bytes, m_state->m_pq_relay_bucket.GetTokens());
+                return PqRelayCheckResult::BYTE_BUDGET_EXCEEDED;
+            }
+            m_acquired = true;
+            LogPrint(BCLog::NET, "PQ relay bytes charged: peer=%d bytes=%u remaining=%u\n",
+                     m_peer, bytes, m_state->m_pq_relay_bucket.GetTokens());
+            return PqRelayCheckResult::OK;
+        };
+    }
+
+    ~PqRelaySlot()
+    {
+        if (m_acquired) m_state->m_pq_tx_in_flight.Release();
+    }
+
+    const PqRelayCheck* Check() const { return &m_check; }
+
+private:
+    CNodeState* m_state;
+    NodeId m_peer;
+    bool m_acquired{false};
+    PqRelayCheck m_check;
+};
+
+} // namespace
+
 void static ProcessOrphanTx(CConnman* connman, CTxMemPool& mempool, std::set<uint256>& orphan_work_set, std::list<CTransactionRef>& removed_txn) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_cs_orphans)
 {
     AssertLockHeld(cs_main);
@@ -2024,7 +2182,12 @@ void static ProcessOrphanTx(CConnman* connman, CTxMemPool& mempool, std::set<uin
         TxValidationState orphan_state;
 
         if (setMisbehaving.count(fromPeer)) continue;
-        if (AcceptToMemoryPool(mempool, orphan_state, porphanTx, &removed_txn, false /* bypass_limits */, 0 /* nAbsurdFee */)) {
+        CNodeState* origin_state = State(fromPeer);
+        std::unique_ptr<PqRelaySlot> pq_relay_slot;
+        if (origin_state) pq_relay_slot = MakeUnique<PqRelaySlot>(origin_state, fromPeer);
+        const PqRelayCheck* pq_relay_check = pq_relay_slot ? pq_relay_slot->Check() : nullptr;
+        if (AcceptToMemoryPool(mempool, orphan_state, porphanTx, &removed_txn, false /* bypass_limits */, 0 /* nAbsurdFee */,
+                               false /* test_accept */, pq_relay_check)) {
             LogPrint(BCLog::MEMPOOL, "   accepted orphan tx %s\n", orphanHash.ToString());
             RelayTransaction(orphanHash, *connman);
             for (unsigned int i = 0; i < orphanTx.vout.size(); i++) {
@@ -2685,9 +2848,11 @@ bool ProcessMessage(CNode* pfrom, const std::string& msg_type, CDataStream& vRec
         EraseTxRequest(inv.hash);
 
         std::list<CTransactionRef> lRemovedTxn;
+        PqRelaySlot pq_relay_slot(nodestate, pfrom->GetId());
 
         if (!AlreadyHave(inv, mempool) &&
-            AcceptToMemoryPool(mempool, state, ptx, &lRemovedTxn, false /* bypass_limits */, 0 /* nAbsurdFee */)) {
+            AcceptToMemoryPool(mempool, state, ptx, &lRemovedTxn, false /* bypass_limits */, 0 /* nAbsurdFee */,
+                               false /* test_accept */, pq_relay_slot.Check())) {
             mempool.check(&::ChainstateActive().CoinsTip());
             RelayTransaction(tx.GetHash(), *connman);
             for (unsigned int i = 0; i < tx.vout.size(); i++) {
@@ -3994,7 +4159,8 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                         CInv inv(MSG_TX, hash);
                         pto->m_tx_relay->setInventoryTxToSend.erase(hash);
                         // Don't send transactions that peers will not put into their mempool
-                        if (txinfo.fee < filterrate.GetFee(txinfo.vsize)) {
+                        const CFeeRate min_announcement_fee = AnnouncementMinFee(m_mempool, hash, filterrate);
+                        if (txinfo.fee < min_announcement_fee.GetFee(txinfo.vsize)) {
                             continue;
                         }
                         if (pto->m_tx_relay->pfilter) {
@@ -4049,7 +4215,8 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                             continue;
                         }
                         // Peer told you to not send transactions at that feerate? Don't bother sending it.
-                        if (txinfo.fee < filterrate.GetFee(txinfo.vsize)) {
+                        const CFeeRate min_announcement_fee = AnnouncementMinFee(m_mempool, hash, filterrate);
+                        if (txinfo.fee < min_announcement_fee.GetFee(txinfo.vsize)) {
                             continue;
                         }
                         if (pto->m_tx_relay->pfilter && !pto->m_tx_relay->pfilter->IsRelevantAndUpdate(*txinfo.tx)) continue;

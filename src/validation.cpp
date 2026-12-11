@@ -489,6 +489,7 @@ public:
          */
         std::vector<COutPoint>& m_coins_to_uncache;
         const bool m_test_accept;
+        const PqRelayCheck* m_pq_relay_check;
     };
 
     // Single transaction acceptance
@@ -504,6 +505,7 @@ private:
         CTxMemPool::setEntries m_ancestors;
         std::unique_ptr<CTxMemPoolEntry> m_entry;
         bool m_is_pq{false};
+        bool m_pq_relay_charged{false};
 
         bool m_replacement_transaction;
         CAmount m_modified_fees;
@@ -608,6 +610,19 @@ bool MemPoolAccept::CheckPqLanePolicy(ATMPArgs& args, Workspace& ws, bool includ
     if (required_fee > 0 && ws.m_modified_fees < required_fee) {
         return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-mempool-min-fee-not-met",
                                     strprintf("%d < %d", ws.m_modified_fees, required_fee));
+    }
+    if (args.m_pq_relay_check && !ws.m_pq_relay_charged) {
+        const size_t serialized_bytes = ::GetSerializeSize(entry.GetTx(), PROTOCOL_VERSION);
+        switch ((*args.m_pq_relay_check)(serialized_bytes)) {
+        case PqRelayCheckResult::OK:
+            ws.m_pq_relay_charged = true;
+            break;
+        case PqRelayCheckResult::BYTE_BUDGET_EXCEEDED:
+            return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-relay-byte-budget",
+                                        strprintf("serialized bytes %d", serialized_bytes));
+        case PqRelayCheckResult::IN_FLIGHT_LIMIT:
+            return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-relay-in-flight-limit");
+        }
     }
     return true;
 }
@@ -1141,6 +1156,11 @@ bool MemPoolAccept::AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs
 
     if (!PreChecks(args, workspace)) return false;
 
+    if (workspace.m_is_pq && args.m_pq_relay_check) {
+        LogPrint(BCLog::MEMPOOL, "PQ relay policy passed: tx=%s mldsa-verifications-before=%u\n",
+                 workspace.m_hash.ToString(), GetPqMldsaVerificationCount());
+    }
+
     // Only compute the precomputed transaction data if we need to verify
     // scripts (ie, other policy checks pass). We perform the inexpensive
     // checks first and avoid hashing and signature verification unless those
@@ -1166,10 +1186,11 @@ bool MemPoolAccept::AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs
 /** (try to) add transaction to memory pool with a specified acceptance time **/
 static bool AcceptToMemoryPoolWithTime(const CChainParams& chainparams, CTxMemPool& pool, TxValidationState &state, const CTransactionRef &tx,
                         int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced,
-                        bool bypass_limits, const CAmount nAbsurdFee, bool test_accept) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+                        bool bypass_limits, const CAmount nAbsurdFee, bool test_accept,
+                        const PqRelayCheck* pq_relay_check) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     std::vector<COutPoint> coins_to_uncache;
-    MemPoolAccept::ATMPArgs args { chainparams, state, nAcceptTime, plTxnReplaced, bypass_limits, nAbsurdFee, coins_to_uncache, test_accept };
+    MemPoolAccept::ATMPArgs args { chainparams, state, nAcceptTime, plTxnReplaced, bypass_limits, nAbsurdFee, coins_to_uncache, test_accept, pq_relay_check };
     bool res = MemPoolAccept(pool).AcceptSingleTransaction(tx, args);
     if (!res) {
         // Remove coins that were not present in the coins cache before calling ATMPW;
@@ -1188,10 +1209,11 @@ static bool AcceptToMemoryPoolWithTime(const CChainParams& chainparams, CTxMemPo
 
 bool AcceptToMemoryPool(CTxMemPool& pool, TxValidationState &state, const CTransactionRef &tx,
                         std::list<CTransactionRef>* plTxnReplaced,
-                        bool bypass_limits, const CAmount nAbsurdFee, bool test_accept)
+                        bool bypass_limits, const CAmount nAbsurdFee, bool test_accept,
+                        const PqRelayCheck* pq_relay_check)
 {
     const CChainParams& chainparams = Params();
-    return AcceptToMemoryPoolWithTime(chainparams, pool, state, tx, GetTime(), plTxnReplaced, bypass_limits, nAbsurdFee, test_accept);
+    return AcceptToMemoryPoolWithTime(chainparams, pool, state, tx, GetTime(), plTxnReplaced, bypass_limits, nAbsurdFee, test_accept, pq_relay_check);
 }
 
 /**
@@ -6023,7 +6045,7 @@ bool LoadMempool(CTxMemPool& pool)
                 LOCK(cs_main);
                 AcceptToMemoryPoolWithTime(chainparams, pool, state, tx, nTime,
                                            nullptr /* plTxnReplaced */, false /* bypass_limits */, 0 /* nAbsurdFee */,
-                                           false /* test_accept */);
+                                           false /* test_accept */, nullptr /* pq_relay_check */);
                 if (state.IsValid()) {
                     ++count;
                 } else {

@@ -14,6 +14,49 @@
 #include <chainparams.h>
 
 class CTxMemPool;
+class CFeeRate;
+
+/** Maximum number of PQ transactions being processed from one peer. */
+static constexpr size_t MAX_PEER_PQ_TX_IN_FLIGHT = 10;
+/** Three full 10% PQ blocks per 150-second target interval, per peer. */
+static constexpr uint64_t DEFAULT_PQ_RELAY_BYTES_PER_SECOND = 8000;
+static constexpr uint64_t DEFAULT_PQ_RELAY_BURST = 1200000;
+static constexpr int64_t MAX_PQ_RELAY_RATE = 100000000;
+
+/** Check and expose the per-peer PQ relay startup options. */
+bool CheckPqRelayOptions(const ArgsManager& args, std::string& error);
+uint64_t GetPqRelayBytesPerSecond(const ArgsManager& args);
+uint64_t GetPqRelayBurst(const ArgsManager& args);
+
+/** A byte token bucket with saturating 64-bit refill arithmetic. */
+class PqTokenBucket
+{
+public:
+    PqTokenBucket(uint64_t rate, uint64_t burst);
+    bool TrySpend(uint64_t bytes, std::chrono::microseconds now);
+    uint64_t GetTokens() const { return m_tokens; }
+
+private:
+    const uint64_t m_rate;
+    const uint64_t m_burst;
+    uint64_t m_tokens;
+    uint64_t m_refill_fraction{0};
+    std::chrono::microseconds m_last_refill{0};
+};
+
+/** Separate active PQ receive slots; the existing 100 request slots stay class-blind. */
+class PqInFlightCount
+{
+public:
+    bool TryAcquire();
+    void Release();
+    size_t Size() const { return m_count; }
+
+private:
+    size_t m_count{0};
+};
+
+CFeeRate PqAnnouncementMinFee(const CFeeRate& peer_filter, const CFeeRate& pq_rolling_min_fee);
 
 extern RecursiveMutex cs_main;
 extern RecursiveMutex g_cs_orphans;

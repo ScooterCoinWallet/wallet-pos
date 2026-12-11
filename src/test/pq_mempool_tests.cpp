@@ -6,6 +6,7 @@
 #include <coins.h>
 #include <consensus/validation.h>
 #include <key.h>
+#include <net_processing.h>
 #include <policy/policy.h>
 #include <util/rbf.h>
 #include <script/interpreter.h>
@@ -24,6 +25,7 @@ extern "C" {
 #include <boost/test/unit_test.hpp>
 #include <univalue.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -131,10 +133,11 @@ struct PqMempoolTestingSetup : RegTestingSetup {
         versionbitscache.Clear();
     }
 
-    bool Accept(const CMutableTransaction& tx, TxValidationState& state, bool test_accept = false)
+    bool Accept(const CMutableTransaction& tx, TxValidationState& state, bool test_accept = false,
+                const PqRelayCheck* pq_relay_check = nullptr)
     {
         LOCK(cs_main);
-        return AcceptToMemoryPool(::mempool, state, MakeTransactionRef(tx), nullptr, false, 0, test_accept);
+        return AcceptToMemoryPool(::mempool, state, MakeTransactionRef(tx), nullptr, false, 0, test_accept, pq_relay_check);
     }
 };
 
@@ -374,6 +377,118 @@ BOOST_AUTO_TEST_CASE(maxpqmempool_option_bounds)
     BOOST_CHECK(CheckPqMempoolSizeLimit(args, 8000000, error));
     args.ForceSetArg("-maxpqmempool", "9");
     BOOST_CHECK(!CheckPqMempoolSizeLimit(args, 8000000, error));
+}
+
+BOOST_AUTO_TEST_CASE(pq_relay_token_bucket_refill_burst_and_overflow)
+{
+    PqTokenBucket bucket(1000, 2000);
+    BOOST_CHECK(bucket.TrySpend(2000, std::chrono::microseconds(0)));
+    BOOST_CHECK_EQUAL(bucket.GetTokens(), 0U);
+    BOOST_CHECK(!bucket.TrySpend(1, std::chrono::microseconds(1)));
+    BOOST_CHECK_EQUAL(bucket.GetTokens(), 0U);
+
+    // Fractional refill survives calls which individually produce no whole byte.
+    BOOST_CHECK(!bucket.TrySpend(1, std::chrono::microseconds(500)));
+    BOOST_CHECK(bucket.TrySpend(1, std::chrono::microseconds(1000)));
+    BOOST_CHECK_EQUAL(bucket.GetTokens(), 0U);
+    BOOST_CHECK(bucket.TrySpend(2000, std::chrono::microseconds(3000000)));
+    BOOST_CHECK_EQUAL(bucket.GetTokens(), 0U);
+
+    // Burst is a hard ceiling and backwards clocks never mint tokens.
+    BOOST_CHECK(bucket.TrySpend(2000, std::chrono::microseconds(5000000)));
+    BOOST_CHECK(!bucket.TrySpend(1, std::chrono::microseconds(4000000)));
+
+    const uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    PqTokenBucket saturated(maximum, maximum);
+    BOOST_CHECK(saturated.TrySpend(maximum, std::chrono::microseconds(0)));
+    BOOST_CHECK_EQUAL(saturated.GetTokens(), 0U);
+    BOOST_CHECK(saturated.TrySpend(maximum, std::chrono::microseconds::max()));
+    BOOST_CHECK_EQUAL(saturated.GetTokens(), 0U);
+
+    PqTokenBucket forced_empty(0, 0);
+    BOOST_CHECK(!forced_empty.TrySpend(1, std::chrono::microseconds::max()));
+    BOOST_CHECK(forced_empty.TrySpend(0, std::chrono::microseconds::max()));
+}
+
+BOOST_AUTO_TEST_CASE(pq_in_flight_limit_is_separate_from_classical_capacity)
+{
+    PqInFlightCount pq_slots;
+    for (size_t i = 0; i < MAX_PEER_PQ_TX_IN_FLIGHT; ++i) {
+        BOOST_REQUIRE(pq_slots.TryAcquire());
+    }
+    BOOST_CHECK_EQUAL(pq_slots.Size(), MAX_PEER_PQ_TX_IN_FLIGHT);
+    // Ninety classical request slots can remain: PQ still has its own ceiling.
+    BOOST_CHECK(MAX_PEER_PQ_TX_IN_FLIGHT < 100);
+    BOOST_CHECK(!pq_slots.TryAcquire());
+    pq_slots.Release();
+    BOOST_CHECK(pq_slots.TryAcquire());
+    while (pq_slots.Size() != 0) pq_slots.Release();
+}
+
+BOOST_AUTO_TEST_CASE(pq_announcement_uses_lane_and_peer_fee_floors)
+{
+    const CFeeRate zero(0);
+    const CFeeRate peer(5000);
+    const CFeeRate rolling(9000);
+    BOOST_CHECK_EQUAL(PqAnnouncementMinFee(zero, zero).GetFeePerK(), PQ_MIN_RELAY_TX_FEE);
+    BOOST_CHECK_EQUAL(PqAnnouncementMinFee(peer, zero).GetFeePerK(), peer.GetFeePerK());
+    BOOST_CHECK_EQUAL(PqAnnouncementMinFee(peer, rolling).GetFeePerK(), rolling.GetFeePerK());
+    const size_t vsize = 1500;
+    BOOST_CHECK(rolling.GetFee(vsize) > peer.GetFee(vsize));
+}
+
+BOOST_AUTO_TEST_CASE(pq_relay_budget_precedes_mldsa_and_charges_once)
+{
+    const TestPqKey key = MakePqKey();
+    const COutPoint outpoint(uint256S("90"), 0);
+    AddTestCoin(outpoint, key.script, LARGE_AMOUNT);
+    CKey output_key;
+    output_key.MakeNewKey(true);
+    const CScript output = CScript() << ToByteVector(output_key.GetPubKey()) << OP_CHECKSIG;
+    CMutableTransaction tx = Spend(outpoint, output, LARGE_AMOUNT, 10000);
+    tx.vin[0].scriptWitness.stack = {{key.profile->id}, key.pubkey,
+                                      std::vector<unsigned char>(key.profile->signature_size, 0x42)};
+    ResetPqMldsaVerificationCount();
+    int calls = 0;
+    PqRelayCheck deny = [&calls, &key](size_t bytes) {
+        ++calls;
+        BOOST_CHECK(bytes > key.profile->signature_size);
+        return PqRelayCheckResult::BYTE_BUDGET_EXCEEDED;
+    };
+    TxValidationState state;
+    BOOST_CHECK(!Accept(tx, state, false, &deny));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "pq-relay-byte-budget");
+    BOOST_CHECK_EQUAL(GetPqMldsaVerificationCount(), 0U);
+    BOOST_CHECK_EQUAL(calls, 1);
+
+    PqRelayCheck allow = [&calls](size_t) {
+        ++calls;
+        return PqRelayCheckResult::OK;
+    };
+    state = TxValidationState();
+    BOOST_CHECK(!Accept(tx, state, false, &allow));
+    BOOST_CHECK(state.GetRejectReason().find("mandatory-script-verify-flag-failed") == 0);
+    BOOST_CHECK_EQUAL(GetPqMldsaVerificationCount(), 1U);
+    // The second package/RBF lane check does not charge the same bytes again.
+    BOOST_CHECK_EQUAL(calls, 2);
+}
+
+BOOST_AUTO_TEST_CASE(pq_relay_option_defaults_and_bounds)
+{
+    ArgsManager args;
+    std::string error;
+    BOOST_CHECK(CheckPqRelayOptions(args, error));
+    BOOST_CHECK_EQUAL(GetPqRelayBytesPerSecond(args), DEFAULT_PQ_RELAY_BYTES_PER_SECOND);
+    BOOST_CHECK_EQUAL(GetPqRelayBurst(args), DEFAULT_PQ_RELAY_BURST);
+    for (const std::string option : {"-pqrelaybytespersec", "-pqrelayburst"}) {
+        for (const std::string value : {"0", "-1", "abc", "100000001"}) {
+            ArgsManager invalid;
+            invalid.ForceSetArg(option, value);
+            error.clear();
+            BOOST_CHECK(!CheckPqRelayOptions(invalid, error));
+            BOOST_CHECK(!error.empty());
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

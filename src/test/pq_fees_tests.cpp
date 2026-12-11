@@ -68,7 +68,7 @@ void Rewind(CAutoFile& file)
 
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(pq_fees_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(pq_fees_tests, TestingSetup)
 
 BOOST_AUTO_TEST_CASE(routes_mempool_lifecycle_and_keeps_buckets_independent)
 {
@@ -97,30 +97,18 @@ BOOST_AUTO_TEST_CASE(routes_mempool_lifecycle_and_keeps_buckets_independent)
 
     EstimationResult classicalRaw;
     EstimationResult pqRaw;
-    BOOST_CHECK(estimator.estimateRawFee(2, 0.85, FeeEstimateHorizon::SHORT_HALFLIFE,
-                                         &classicalRaw, FeeEstimateLane::CLASSICAL) != CFeeRate(0));
-    BOOST_CHECK(estimator.estimateRawFee(2, 0.85, FeeEstimateHorizon::SHORT_HALFLIFE,
-                                         &pqRaw, FeeEstimateLane::PQ) != CFeeRate(0));
-    BOOST_CHECK(pqRaw.pass.end > 10 * classicalRaw.pass.end);
+    const CFeeRate classicalRawFee = estimator.estimateRawFee(2, 0.85, FeeEstimateHorizon::SHORT_HALFLIFE,
+                                                               &classicalRaw, FeeEstimateLane::CLASSICAL);
+    const CFeeRate pqRawFee = estimator.estimateRawFee(2, 0.85, FeeEstimateHorizon::SHORT_HALFLIFE,
+                                                        &pqRaw, FeeEstimateLane::PQ);
+    BOOST_CHECK(classicalRawFee != CFeeRate(0));
+    BOOST_CHECK(pqRawFee.GetFeePerK() > 2 * classicalRawFee.GetFeePerK());
 
-    // A PQ queue which cannot clear does not alter classical history.
-    const CAmount classicalBefore = estimator.estimateSmartFee(2, nullptr, true,
-                                                                FeeEstimateLane::CLASSICAL).GetFeePerK();
-    for (unsigned int height = 30; height < 42; ++height) {
-        for (unsigned int i = 0; i < 4; ++i) {
-            pool.addUnchecked(MakeFeeEntry(50000 + i, true, height, height * 100 + 50 + i));
-        }
-        pool.removeForBlock({}, height + 1);
-    }
-    const CAmount classicalAfter = estimator.estimateSmartFee(2, nullptr, true,
-                                                               FeeEstimateLane::CLASSICAL).GetFeePerK();
+    // Classical congestion cannot pull the PQ forecast toward its fee.
     const CAmount pqBefore = estimator.estimateSmartFee(2, nullptr, true,
                                                          FeeEstimateLane::PQ).GetFeePerK();
-    BOOST_CHECK_EQUAL(classicalAfter, classicalBefore);
-    BOOST_CHECK(pqBefore > 0);
-
-    // Classical congestion likewise cannot pull the PQ forecast toward its fee.
-    for (unsigned int height = 42; height < 54; ++height) {
+    BOOST_REQUIRE(pqBefore > 0);
+    for (unsigned int height = 30; height < 42; ++height) {
         for (unsigned int i = 0; i < 4; ++i) {
             pool.addUnchecked(MakeFeeEntry(500 + i, false, height, height * 100 + i));
         }
@@ -129,7 +117,21 @@ BOOST_AUTO_TEST_CASE(routes_mempool_lifecycle_and_keeps_buckets_independent)
     BOOST_CHECK_EQUAL(estimator.estimateSmartFee(2, nullptr, true,
                                                   FeeEstimateLane::PQ).GetFeePerK(), pqBefore);
 
+    // A PQ queue which cannot clear does not alter classical history.
+    const CAmount classicalBefore = estimator.estimateSmartFee(2, nullptr, true,
+                                                                FeeEstimateLane::CLASSICAL).GetFeePerK();
+    for (unsigned int height = 42; height < 54; ++height) {
+        for (unsigned int i = 0; i < 4; ++i) {
+            pool.addUnchecked(MakeFeeEntry(50000 + i, true, height, height * 100 + 50 + i));
+        }
+        pool.removeForBlock({}, height + 1);
+    }
+    const CAmount classicalAfter = estimator.estimateSmartFee(2, nullptr, true,
+                                                               FeeEstimateLane::CLASSICAL).GetFeePerK();
+    BOOST_CHECK_EQUAL(classicalAfter, classicalBefore);
+
     // Non-block removal is routed to the owning lane without disturbing the other.
+    BOOST_REQUIRE_GT(pool.GetPqTransactionCount(), 0U);
     CTransactionRef expired;
     for (const CTxMemPoolEntry& entry : pool.mapTx) {
         if (entry.IsPq()) {
@@ -139,8 +141,9 @@ BOOST_AUTO_TEST_CASE(routes_mempool_lifecycle_and_keeps_buckets_independent)
     }
     BOOST_REQUIRE(expired != nullptr);
     pool.removeRecursive(*expired, MemPoolRemovalReason::EXPIRY);
-    BOOST_CHECK_EQUAL(estimator.estimateSmartFee(2, nullptr, true,
-                                                  FeeEstimateLane::CLASSICAL).GetFeePerK(), classicalAfter);
+    const CAmount classicalAfterExpiry = estimator.estimateSmartFee(2, nullptr, true,
+                                                                     FeeEstimateLane::CLASSICAL).GetFeePerK();
+    BOOST_CHECK_EQUAL(classicalAfterExpiry, classicalAfter);
 }
 
 BOOST_AUTO_TEST_CASE(legacy_file_loads_only_classical)

@@ -28,6 +28,7 @@ CAP = {}
 COIN_VALUE = 200_000
 CLASSICAL_FEE = 1_000
 PQ_FEE = 50_000
+PQ_PRIORITY_FEE = 100_000
 
 
 def require(label, ok, detail=""):
@@ -87,7 +88,8 @@ def fund_chain():
 def build_fee_history(tip):
     confirm_count = 1 if MODE == "weight" else CAP["count_limit"]
     for index in range(30):
-        pq_txs = [spend(NATIVE.pop(0), PQ_FEE, True) for _ in range(4)]
+        pq_txs = [spend(NATIVE.pop(0), PQ_PRIORITY_FEE if index == 0 else PQ_FEE, True)
+                  for index in range(4)]
         classical_txs = [spend(CLASSICAL.pop(0), CLASSICAL_FEE, False) for _ in range(4)]
         for tx in pq_txs + classical_txs:
             submit(tx)
@@ -177,7 +179,6 @@ def main():
     cap.start("P", "P", 2, CAP, vbparams=ALWAYS_ACTIVE)
     pq.add_peer("P", "U")
     pq.peers("start", ("U", "P"))
-    cap.rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-fee-staker", False)
     tip = fund_chain()
 
     initial = smart("pq")

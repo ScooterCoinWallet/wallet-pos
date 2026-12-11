@@ -460,7 +460,7 @@ BOOST_AUTO_TEST_CASE(window_activation_straddle)
         history[i] = MakeIndex(i == 0 ? ::ChainActive().Tip() : &history[i - 1]);
         history[i].prevoutStake.n = 0;
         history[i].nVersion = VERSIONBITS_TOP_BITS;
-        if (i < 3) history[i].nVersion |= 1 << Consensus::DEPLOYMENT_PQ_MLDSA;
+        if (i < 3) history[i].nVersion |= 1U << params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit;
     }
     BOOST_REQUIRE(!IsPqMldsaActiveAfter(&history[5], params));
     BOOST_REQUIRE(IsPqMldsaActiveAfter(&history[6], params));

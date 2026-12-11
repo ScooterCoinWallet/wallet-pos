@@ -139,6 +139,16 @@ def rpc_send(tx):
     return cap.rpc("P", "sendrawtransaction", ToHex(tx))
 
 
+def reject_over_cap_package(tx, label):
+    reason = "pq-lane-package-too-large"
+    data = cap.rpc("P", "testmempoolaccept", [ToHex(tx)])[0]
+    require(f"{label} is rejected with {reason}",
+            not data["allowed"] and data.get("reject-reason") == reason, repr(data))
+    ok, message = base.rpc_try("P", "sendrawtransaction", ToHex(tx))
+    require(f"{label} is not admitted for relay",
+            not ok and reason in str(message) and tx.hash not in cap.rpc("P", "getrawmempool"))
+
+
 def template_txids():
     data = cap.rpc("P", "getblocktemplate", {"rules": ["segwit", "pqmldsa"]})
     return {entry["txid"] for entry in data["transactions"]}
@@ -181,43 +191,90 @@ def pow_lane_case(label, pq_fee, classical_fee, slots):
     generate_and_agree(label, pq_txs, classical_txs, slots)
 
 
-def cpfp_case():
+def over_cap_package_case():
+    """J1's mempool policy rejects packages that can never fit the block cap."""
     restart_p()
-    parents = []
     previous = CLASSICAL.pop(0)
-    for index in range(4):
-        extra = [NATIVE.pop(0) for _ in range(3)] if index == 0 else []
-        parent = pq_parent(previous, NATIVE.pop(0), 12000, extra)
-        parents.append(parent)
-        previous = pq.outpoint(parent, 0)
-    child = classical_spend(previous, 100_000)
+    first = pq_parent(previous, NATIVE.pop(0), 12000,
+                      [NATIVE.pop(0) for _ in range(3)])
+    if MODE == "weight":
+        require("multi-input PQ parent alone exceeds the weight cap",
+                weight(first) > CAP["weight_limit"],
+                f"weight={weight(first)} cap={CAP['weight_limit']}")
+        reject_over_cap_package(first, "over-cap multi-input PQ parent")
+        return
+
+    parents = [first]
+    submit(parents)
+    previous = pq.outpoint(first, 0)
+    second = pq_parent(previous, NATIVE.pop(0), 12000)
+    parents.append(second)
+    submit([second])
+    previous = pq.outpoint(second, 0)
+    third = pq_parent(previous, NATIVE.pop(0), 12000)
+    parents.append(third)
+    require("three-entry PQ package exceeds the count cap",
+            len(parents) > CAP["count_limit"],
+            f"count={len(parents)} cap={CAP['count_limit']}")
+    reject_over_cap_package(third, "over-cap PQ ancestor package")
+
+
+def cpfp_fixture(slots):
+    """Build a mempool-admissible package that no longer fits after earlier PQ."""
+    earlier = [pq_spend(NATIVE.pop(0), 100_000) for _ in range(slots)]
+    previous = CLASSICAL.pop(0)
+    parent = pq_parent(previous, NATIVE.pop(0), 12000)
+    child = classical_spend(pq.outpoint(parent, 0), 100_000)
     standalone = classical_spend(CLASSICAL.pop(0), 100_000)
-    submit(parents + [child, standalone])
-    selected = template_txids()
-    require("CPFP package with four PQ ancestors exceeds both small-cap forms",
-            (sum(weight(tx) for tx in parents) > CAP["weight_limit"] if MODE == "weight"
-             else len(parents) > CAP["count_limit"]))
-    require("first multi-input PQ parent alone exceeds the weight cap",
-            MODE != "weight" or weight(parents[0]) > CAP["weight_limit"],
-            f"weight={weight(parents[0])}")
-    selected_parents = [tx for tx in parents if tx.hash in selected]
-    require("classical CPFP child cannot pull its PQ ancestors past the cap",
-            child.hash not in selected and
-            (not selected_parents if MODE == "weight" else len(selected_parents) <= CAP["count_limit"]),
-            f"selected_parents={len(selected_parents)}")
-    require("independent classical transaction survives the rejected CPFP package",
+    submit(earlier + [parent, child, standalone])
+
+    package_weight = weight(parent) + weight(child)
+    if MODE == "weight":
+        earlier_weight = sum(weight(tx) for tx in earlier)
+        remaining = CAP["weight_limit"] - earlier_weight
+        require("CPFP parent and classical child fit the mempool package limit",
+                package_weight <= CAP["weight_limit"],
+                f"package_weight={package_weight} cap={CAP['weight_limit']}")
+        require("higher-feerate PQ leaves insufficient weight for the CPFP parent",
+                0 <= remaining < weight(parent),
+                f"remaining={remaining} parent={weight(parent)} earlier={earlier_weight}")
+        base.log(f"CPFP fixture: earlier={earlier_weight} remaining={remaining} "
+                 f"parent={weight(parent)} child={weight(child)} package={package_weight}")
+    else:
+        require("earlier PQ transactions fill the count cap",
+                len(earlier) == CAP["count_limit"])
+        require("one-parent CPFP package fits the mempool count limit",
+                1 <= CAP["count_limit"])
+    return earlier, parent, child, standalone
+
+
+def check_cpfp_selection(label, selected, earlier, parent, child, standalone):
+    require(f"{label}: earlier higher-feerate PQ transactions are selected",
+            all(tx.hash in selected for tx in earlier))
+    require(f"{label}: PQ parent and classical child are skipped atomically",
+            parent.hash not in selected and child.hash not in selected)
+    require(f"{label}: independent classical transaction is selected",
             standalone.hash in selected)
+
+
+def pow_cpfp_case(slots):
+    restart_p()
+    earlier, parent, child, standalone = cpfp_fixture(slots)
+    selected = template_txids()
+    check_cpfp_selection("PoW template", selected, earlier, parent, child, standalone)
     desc = cap.rpc("P", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
     block_hash = cap.rpc("P", "generatetodescriptor", 1, desc)[0]
     block_txs = {tx["txid"] for tx in cap.rpc("P", "getblock", block_hash, 2)["tx"]}
-    block_parents = [tx for tx in parents if tx.hash in block_txs]
-    require("generated CPFP block keeps the classical child and excess ancestors out",
-            child.hash not in block_txs and
-            (not block_parents if MODE == "weight" else len(block_parents) <= CAP["count_limit"]),
-            f"block_parents={len(block_parents)}")
-    require("generated CPFP block includes independent classical traffic", standalone.hash in block_txs)
+    check_cpfp_selection("generated PoW block", block_txs, earlier, parent, child, standalone)
     cap.agree(block_hash)
-    require("U follows the valid CPFP block", cap.rpc("U", "getbestblockhash") == block_hash)
+    require("P and U accept the generated atomic-CPFP block",
+            cap.rpc("P", "getbestblockhash") == block_hash and
+            cap.rpc("U", "getbestblockhash") == block_hash)
+
+
+def cpfp_case(slots):
+    over_cap_package_case()
+    pow_cpfp_case(slots)
 
 
 def find_staker_slot():
@@ -264,6 +321,40 @@ def staker_lane_case(label, pq_fee, classical_fee, slots):
     check_lane_selection(label + " PoS block", pq_txs, classical_txs, selected, slots)
     cap.agree(block_hash)
     require(f"{label}: P and U accept the staker's PoS block",
+            cap.rpc("P", "getbestblockhash") == block_hash and
+            cap.rpc("U", "getbestblockhash") == block_hash)
+    restart_p()
+
+
+def staker_cpfp_case(slots):
+    restart_p()
+    find_staker_slot()
+    restart_p(staking=True)
+    height = cap.rpc("P", "getblockcount")
+    earlier, parent, child, standalone = cpfp_fixture(slots)
+    expected = {tx.hash for tx in earlier + [parent, child, standalone]}
+
+    found = None
+    for poll in range(160):
+        current_height = cap.rpc("P", "getblockcount", quiet=True)
+        if poll and poll % 8 == 0:
+            find_staker_slot()
+        if current_height > height:
+            for candidate_height in range(height + 1, current_height + 1):
+                candidate_hash = cap.rpc("P", "getblockhash", candidate_height)
+                data = cap.rpc("P", "getblock", candidate_hash, 2)
+                selected = {tx["txid"] for tx in data["tx"]}
+                if expected & selected:
+                    found = (candidate_hash, selected)
+                    break
+        if found:
+            break
+        time.sleep(0.25)
+    require("native wallet staker produces an atomic-CPFP PoS block", found is not None)
+    block_hash, selected = found
+    check_cpfp_selection("staker PoS block", selected, earlier, parent, child, standalone)
+    cap.agree(block_hash)
+    require("P and U accept the staker's atomic-CPFP PoS block",
             cap.rpc("P", "getbestblockhash") == block_hash and
             cap.rpc("U", "getbestblockhash") == block_hash)
     restart_p()
@@ -322,7 +413,7 @@ def main():
 
     pow_lane_case("high-PQ/low-classical-fees", 100_000, 300, slots)
     pow_lane_case("low-PQ/high-classical-fees", 3000, 100_000, slots)
-    cpfp_case()
+    cpfp_case(slots)
     restart_p()
     while cap.rpc("P", "getblockcount") < base.LAST_POW_BLOCK:
         desc = cap.rpc("P", "getdescriptorinfo", f"pk({base.PUB.hex()})")["descriptor"]
@@ -333,6 +424,7 @@ def main():
 
     staker_lane_case("staker-high-PQ/low-classical-fees", 100_000, 300, slots)
     staker_lane_case("staker-low-PQ/high-classical-fees", 3000, 100_000, slots)
+    staker_cpfp_case(slots)
     pq.peers("end", running())
 
 

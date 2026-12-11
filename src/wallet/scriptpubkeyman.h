@@ -37,7 +37,12 @@ public:
     virtual const CKeyingMaterial& GetEncryptionKey() const = 0;
     virtual bool HasEncryptionKeys() const = 0;
     virtual bool IsLocked() const = 0;
-    /** Exposure history depends on IsMine; key/script changes must invalidate it. */
+    /**
+     * Exposure history depends on IsMine; key/script changes must invalidate it.
+     * CWallet's override requires cs_wallet and asserts that it is held. This
+     * storage interface cannot name that derived-class mutex in a capability
+     * annotation, so the override carries the static lock requirement.
+     */
     virtual void InvalidateExposureHistory() {}
 };
 
@@ -256,7 +261,7 @@ private:
 
     int64_t nTimeFirstKey GUARDED_BY(cs_KeyStore) = 0;
 
-    bool AddKeyPubKeyInner(const CKey& key, const CPubKey &pubkey);
+    bool AddKeyPubKeyInner(const CKey& key, const CPubKey &pubkey, bool invalidate_exposure_history = true);
     bool AddCryptedKeyInner(const CPubKey &vchPubKey, const std::vector<unsigned char> &vchCryptedSecret);
 
     /**
@@ -275,7 +280,7 @@ private:
     bool AddWatchOnlyWithDB(WalletBatch &batch, const CScript& dest, int64_t create_time) EXCLUSIVE_LOCKS_REQUIRED(cs_KeyStore);
 
     //! Adds a key to the store, and saves it to disk.
-    bool AddKeyPubKeyWithDB(WalletBatch &batch,const CKey& key, const CPubKey &pubkey) EXCLUSIVE_LOCKS_REQUIRED(cs_KeyStore);
+    bool AddKeyPubKeyWithDB(WalletBatch &batch, const CKey& key, const CPubKey &pubkey, bool invalidate_exposure_history = true) EXCLUSIVE_LOCKS_REQUIRED(cs_KeyStore);
 
     void AddKeypoolPubkeyWithDB(const CPubKey& pubkey, const bool internal, WalletBatch& batch);
 

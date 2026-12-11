@@ -15,6 +15,7 @@ from pathlib import Path
 import fas0_exposure_test as exposure
 import pq_softfork_test as pq
 import pq_wallet_test as wallet
+from test_framework.address import byte_to_base58
 
 base = pq.base
 rpc = pq.rpc
@@ -72,7 +73,7 @@ def create_blank_wallet(name):
     require(f"blank synthetic wallet {name} is created", created["name"] == name, repr(created))
 
 
-def make_initial_chain():
+def make_initial_chain(reserve_external=False):
     owned = []
     tip = None
     for height in (1, 2):
@@ -95,10 +96,55 @@ def make_initial_chain():
         tip = block_hash
     pq.agree(tip)
     base.last_time = rpc("P", "getblockheader", tip)["time"]
+
+    external = None
+    if reserve_external:
+        # Reserve the earliest mature synthetic staker coin for a blank wallet.
+        # Its in-memory key is unknown to both node wallets until explicitly imported.
+        external_coin = base.stake_pool.pop(0)
+        external_block = base.stake_heights[external_coin[:2]][1]
+        external = {
+            "coin": external_coin,
+            "block": external_block,
+            "proof": rpc("P", "gettxoutproof", [external_coin[0]], external_block),
+            "pub": base.PUB.hex(),
+            "secret": byte_to_base58(base.KEY.get_bytes() + b"\x01", 130),
+        }
+    expected_stake_coins = 107 if reserve_external else 108
     require("cache fixtures have two mature wallet coins and a synthetic staker",
-            len(owned) == 2 and len(base.stake_pool) == 108 and
+            len(owned) == 2 and len(base.stake_pool) == expected_stake_coins and
             all(rpc("P", "gettransaction", coin[0])["confirmations"] >= 100 for coin in owned))
+    if reserve_external:
+        return tip, owned, external
     return tip, owned
+
+
+def exposure_rebuilds_since(debug, offset):
+    with debug.open() as stream:
+        stream.seek(offset)
+        return [line for line in stream if "Exposure history rebuilt" in line]
+
+
+def prove_keypool_rebuilds(wallet_name, coin):
+    debug = base.RUN / "P" / "regtest" / "debug.log"
+    named_rpc(wallet_name, "listexposure")  # Warm the cache before generating keys.
+
+    offset = debug.stat().st_size
+    fresh = named_rpc(wallet_name, "getnewaddress", "fresh-keypool-receive", "legacy")
+    funding_tx(coin, [(2 * COIN, script_for(fresh))])
+    named_rpc(wallet_name, "listexposure")
+    rebuilds = exposure_rebuilds_since(debug, offset)
+    require("fresh keypool generation and receive do not rebuild exposure history",
+            len(rebuilds) == 0, repr(rebuilds))
+
+    imported = rpc("U", "getnewaddress", "cache-explicit-import", "legacy")
+    secret = rpc("U", "dumpprivkey", imported)
+    offset = debug.stat().st_size
+    named_rpc(wallet_name, "importprivkey", secret, "explicit-import", False)
+    named_rpc(wallet_name, "listexposure")
+    rebuilds = exposure_rebuilds_since(debug, offset)
+    require("explicit key import still causes exactly one lazy exposure rebuild",
+            len(rebuilds) == 1, repr(rebuilds))
 
 
 def make_fixtures(tip, owned, key_a, key_b):
@@ -193,6 +239,44 @@ def prove_partial_multisig_and_warning(secret_b, bare, multisig, proof):
             sum(f"{txid}:0" in line and WARNING in line for line in lines) == 1, repr(lines))
 
 
+def prove_wholly_owned_multisig_warning(external):
+    name = "cache-owned-multisig"
+    create_blank_wallet(name)
+    other = rpc("U", "getnewaddress", "owned-multisig-other-key", "legacy")
+    other_info = rpc("U", "getaddressinfo", other)
+    other_secret = rpc("U", "dumpprivkey", other)
+    coin = external["coin"]
+    parent_hex = rpc("P", "getrawtransaction", coin[0], False, external["block"])
+    named_rpc(name, "importprivkey", external["secret"], "owned-input", False)
+    named_rpc(name, "importprivkey", other_secret, "owned-multisig-key", False)
+    named_rpc(name, "importprunedfunds", parent_hex, external["proof"])
+
+    # Spend the blank wallet's mature input to a single bare-multisig output.
+    # Both keys are private keys in that wallet, the script is not imported as
+    # watch-only, and there is no standard owned sibling output.
+    bare = rpc("P", "createmultisig", 1, [external["pub"], other_info["pubkey"]])["redeemScript"]
+    tx = raw_tx([(coin[0], coin[1])], [(coin[2] - FEE, exposure.CScript(bytes.fromhex(bare)))])
+    signed = named_rpc(name, "signrawtransactionwithwallet", exposure.ToHex(tx))
+    require("wholly-owned bare-multisig fixture is completely signed", signed["complete"], repr(signed))
+    decoded = exposure.FromHex(exposure.CTransaction(), signed["hex"])
+    decoded.rehash()
+    debug = base.RUN / "P" / "regtest" / "debug.log"
+    offset = debug.stat().st_size
+    txid = rpc("P", "sendrawtransaction", signed["hex"])
+    confirm(rpc("P", "getbestblockhash"), (decoded,))
+    inventory = named_rpc(name, "listexposure")
+    bare_entry = exposure_entry(inventory, txid, 0)
+    require("transaction has only a wholly-owned unwatched bare-multisig output",
+            len(decoded.vout) == 1 and txid == decoded.hash and bare_entry is not None and
+            "bare_multisig" in bare_entry["classes"] and "revealed_key" in bare_entry["classes"],
+            repr(bare_entry))
+    with debug.open() as stream:
+        stream.seek(offset)
+        lines = [line for line in stream if "Exposure warning:" in line]
+    require("wholly-owned bare multisig alone triggers the receive warning",
+            sum(f"{txid}:0" in line and WARNING in line for line in lines) == 1, repr(lines))
+
+
 def prove_unfunded_message_destination(wallet_name, key_b):
     identity = named_rpc(wallet_name, "getnewaddress", "unfunded-signed-identity", "legacy")
     signature = named_rpc(wallet_name, "signmessage", identity, "unfunded identity signature")
@@ -214,15 +298,19 @@ def main():
     pq.peers("start", ("U", "P"))
 
     default_wallet_name = rpc("P", "getwalletinfo")["walletname"]
-    tip, owned = make_initial_chain()
+    tip, owned, external = make_initial_chain(reserve_external=True)
     key_a = rpc("P", "getnewaddress", "cache-key-a", "legacy")
     key_b = rpc("P", "getnewaddress", "cache-key-b", "legacy")
     secret_a = rpc("P", "dumpprivkey", key_a)
     secret_b = rpc("P", "dumpprivkey", key_b)
     tip, parent, child, proof, bare, multisig, multisig_proof = make_fixtures(tip, owned, key_a, key_b)
+    change_index = len(multisig.vout) - 1
+    change_coin = multisig.hash, change_index, multisig.vout[change_index].nValue
+    prove_keypool_rebuilds(default_wallet_name, change_coin)
 
     prove_import_invalidation(key_b, secret_a, secret_b, parent, child, proof)
     prove_out_of_order_insert(key_b, secret_a, secret_b, parent, child, proof)
+    prove_wholly_owned_multisig_warning(external)
     prove_partial_multisig_and_warning(secret_b, bare, multisig, multisig_proof)
     prove_unfunded_message_destination(default_wallet_name, key_b)
 

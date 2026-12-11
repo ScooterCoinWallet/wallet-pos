@@ -622,7 +622,7 @@ bool LegacyScriptPubKeyMan::AddKeyPubKey(const CKey& secret, const CPubKey &pubk
     return LegacyScriptPubKeyMan::AddKeyPubKeyWithDB(batch, secret, pubkey);
 }
 
-bool LegacyScriptPubKeyMan::AddKeyPubKeyWithDB(WalletBatch& batch, const CKey& secret, const CPubKey& pubkey)
+bool LegacyScriptPubKeyMan::AddKeyPubKeyWithDB(WalletBatch& batch, const CKey& secret, const CPubKey& pubkey, bool invalidate_exposure_history)
 {
     AssertLockHeld(cs_KeyStore);
 
@@ -636,7 +636,7 @@ bool LegacyScriptPubKeyMan::AddKeyPubKeyWithDB(WalletBatch& batch, const CKey& s
     if (needsDB) {
         encrypted_batch = &batch;
     }
-    if (!AddKeyPubKeyInner(secret, pubkey)) {
+    if (!AddKeyPubKeyInner(secret, pubkey, invalidate_exposure_history)) {
         if (needsDB) encrypted_batch = nullptr;
         return false;
     }
@@ -694,13 +694,13 @@ void LegacyScriptPubKeyMan::LoadScriptMetadata(const CScriptID& script_id, const
     m_script_metadata[script_id] = meta;
 }
 
-bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pubkey)
+bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pubkey, bool invalidate_exposure_history)
 {
     LOCK(cs_KeyStore);
     const bool had_key = HaveKey(pubkey.GetID());
     if (!m_storage.HasEncryptionKeys()) {
         const bool added = FillableSigningProvider::AddKeyPubKey(key, pubkey);
-        if (added && !had_key) m_storage.InvalidateExposureHistory();
+        if (invalidate_exposure_history && added && !had_key) m_storage.InvalidateExposureHistory();
         return added;
     }
 
@@ -717,7 +717,7 @@ bool LegacyScriptPubKeyMan::AddKeyPubKeyInner(const CKey& key, const CPubKey &pu
     if (!AddCryptedKey(pubkey, vchCryptedSecret)) {
         return false;
     }
-    if (!had_key) m_storage.InvalidateExposureHistory();
+    if (invalidate_exposure_history && !had_key) m_storage.InvalidateExposureHistory();
     return true;
 }
 
@@ -961,7 +961,9 @@ CPubKey LegacyScriptPubKeyMan::GenerateNewKey(WalletBatch &batch, bool internal)
     mapKeyMetadata[pubkey.GetID()] = metadata;
     UpdateTimeFirstKey(nCreationTime);
 
-    if (!AddKeyPubKeyWithDB(batch, secret, pubkey)) {
+    // A freshly generated keypool key cannot occur in any existing wallet
+    // transaction, so it cannot change their IsMine or exposure classification.
+    if (!AddKeyPubKeyWithDB(batch, secret, pubkey, false)) {
         throw std::runtime_error(std::string(__func__) + ": AddKey failed");
     }
     return pubkey;

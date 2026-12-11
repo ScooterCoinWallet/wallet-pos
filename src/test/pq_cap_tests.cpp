@@ -533,11 +533,11 @@ BOOST_AUTO_TEST_CASE(window_real_disconnect_invalidate_reconsider)
     BOOST_REQUIRE(::ChainActive().Tip() == ::ChainActive().Genesis());
     CBlockIndex* replacement = nullptr;
     for (int tag = 10; tag <= 12; ++tag) replacement = ProcessEmptyBlock(*chainparams, tag);
-    replacement->nPqTxCount = 0;
-    replacement->pprev->nPqTxCount = 0;
+    replacement->nPqTxCount = 1;
+    replacement->pprev->nPqTxCount = 1;
     uint64_t window = 0;
     BOOST_CHECK(GetPqWindowCount(replacement, 2, chainparams->GetConsensus(), window));
-    BOOST_CHECK_EQUAL(window, 0); // Disconnected heavy blocks cannot leak into this branch.
+    BOOST_CHECK_EQUAL(window, 2); // Sum this branch, never the disconnected heavier counts.
     ResetBlockFailureFlags(old_first);
     BOOST_REQUIRE(ActivateBestChain(state, *chainparams));
     BOOST_CHECK(::ChainActive().Tip() == replacement);

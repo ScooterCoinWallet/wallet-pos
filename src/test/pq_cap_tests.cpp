@@ -455,26 +455,28 @@ BOOST_AUTO_TEST_CASE(window_activation_straddle)
     params.pqCapCount = 2;
     params.pqCapWindow = 3;
     params.pqCapWindowMax = 2;
-    std::vector<CBlockIndex> history(9);
+    std::vector<CBlockIndex> history(12);
     for (size_t i = 0; i < history.size(); ++i) {
         history[i] = MakeIndex(i == 0 ? ::ChainActive().Tip() : &history[i - 1]);
         history[i].prevoutStake.n = 0;
         history[i].nVersion = VERSIONBITS_TOP_BITS;
-        if (i < 3) history[i].nVersion |= 1U << params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit;
+        // Blocks 1-3 are the initial DEFINED period. Signal in the first
+        // STARTED period (blocks 4-7), then pass the LOCKED_IN period.
+        if (i >= 3 && i < 6) history[i].nVersion |= 1U << params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit;
     }
-    BOOST_REQUIRE(!IsPqMldsaActiveAfter(&history[5], params));
-    BOOST_REQUIRE(IsPqMldsaActiveAfter(&history[6], params));
-    history[7].nPqTxCount = 100; // Pre-cap block: must not enter the window.
-    history[8].nPqTxCount = 1;   // First block whose parent is ACTIVE.
+    BOOST_REQUIRE(!IsPqMldsaActiveAfter(&history[9], params));
+    BOOST_REQUIRE(IsPqMldsaActiveAfter(&history[10], params));
+    history[10].nPqTxCount = 100; // Pre-cap block: must not enter the window.
+    history[11].nPqTxCount = 1;   // First block whose parent is ACTIVE.
     uint64_t window = 0;
-    BOOST_CHECK(GetPqWindowCount(&history[8], 3, params, window));
+    BOOST_CHECK(GetPqWindowCount(&history[11], 3, params, window));
     BOOST_CHECK_EQUAL(window, 1);
 
     CCoinsView base;
     CCoinsViewCache view(&base);
     const COutPoint outpoint(uint256S("48"), 0);
     AddTestCoin(view, outpoint, PqScript());
-    CBlockIndex candidate = MakeIndex(&history[8]);
+    CBlockIndex candidate = MakeIndex(&history[11]);
     BOOST_CHECK(CheckCap(MakeBlock({Spend(outpoint)}), candidate, view, params));
     versionbitscache.Clear();
 }

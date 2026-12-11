@@ -1104,22 +1104,43 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
     AssertLockHeld(cs);
 
     unsigned nTxnRemoved = 0;
+    unsigned nPqTxnRemoved = 0;
     CFeeRate maxFeeRateRemoved(0);
+    CFeeRate maxPqFeeRateRemoved(0);
     while (!mapTx.empty() && DynamicMemoryUsage() > sizelimit) {
-        indexed_transaction_set::index<descendant_score>::type::iterator it = mapTx.get<descendant_score>().begin();
+        // PQ also counts toward the shared limit, but its growth must not evict
+        // standalone classical transactions or raise their rolling fee. Evict
+        // the worst PQ-rooted package first; classical trimming resumes once no
+        // PQ entries remain. A classical descendant of a PQ root is not standalone.
+        const bool remove_pq = cachedPqInnerUsage != 0;
+        txiter it;
+        if (remove_pq) {
+            auto& pq_index = mapTx.get<pq_descendant_score>();
+            const auto range = pq_index.equal_range(true);
+            if (range.first == range.second) {
+                LogPrint(BCLog::MEMPOOL, "PQ usage accounting has no matching entry; stopping global size trim\n");
+                break;
+            }
+            it = mapTx.project<0>(range.first);
+        } else {
+            it = mapTx.project<0>(mapTx.get<descendant_score>().begin());
+        }
 
-        // We set the new mempool min fee to the feerate of the removed set, plus the
-        // "minimum reasonable fee rate" (ie some value under which we consider txn
-        // to have 0 fee). This way, we don't allow txn to enter mempool with feerate
-        // equal to txn which were removed with no block in between.
+        // A size-limit eviction raises only its own lane's rolling minimum.
         CFeeRate removed(it->GetModFeesWithDescendants(), it->GetSizeWithDescendants());
         removed += incrementalRelayFee;
-        trackPackageRemoved(removed);
-        maxFeeRateRemoved = std::max(maxFeeRateRemoved, removed);
+        if (remove_pq) {
+            trackPqPackageRemoved(removed);
+            maxPqFeeRateRemoved = std::max(maxPqFeeRateRemoved, removed);
+        } else {
+            trackPackageRemoved(removed);
+            maxFeeRateRemoved = std::max(maxFeeRateRemoved, removed);
+        }
 
         setEntries stage;
-        CalculateDescendants(mapTx.project<0>(it), stage);
-        nTxnRemoved += stage.size();
+        CalculateDescendants(it, stage);
+        if (remove_pq) nPqTxnRemoved += stage.size();
+        else nTxnRemoved += stage.size();
 
         std::vector<CTransaction> txn;
         if (pvNoSpendsRemaining) {
@@ -1141,6 +1162,9 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
     if (maxFeeRateRemoved > CFeeRate(0)) {
         LogPrint(BCLog::MEMPOOL, "Removed %u txn, rolling minimum fee bumped to %s\n", nTxnRemoved, maxFeeRateRemoved.ToString());
     }
+    if (maxPqFeeRateRemoved > CFeeRate(0)) {
+        LogPrint(BCLog::MEMPOOL, "Removed %u PQ-lane txn from global trim, PQ rolling minimum fee bumped to %s\n", nPqTxnRemoved, maxPqFeeRateRemoved.ToString());
+    }
 }
 
 void CTxMemPool::TrimPqToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining) {
@@ -1149,10 +1173,13 @@ void CTxMemPool::TrimPqToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpen
     unsigned nTxnRemoved = 0;
     CFeeRate maxFeeRateRemoved(0);
     while (cachedPqInnerUsage > sizelimit) {
-        auto it = mapTx.get<descendant_score>().begin();
-        const auto end = mapTx.get<descendant_score>().end();
-        while (it != end && !it->IsPq()) ++it;
-        assert(it != end);
+        auto& pq_index = mapTx.get<pq_descendant_score>();
+        const auto range = pq_index.equal_range(true);
+        if (range.first == range.second) {
+            LogPrint(BCLog::MEMPOOL, "PQ usage exceeds its limit but no PQ entry exists; stopping PQ size trim\n");
+            break;
+        }
+        const txiter it = mapTx.project<0>(range.first);
 
         CFeeRate removed(it->GetModFeesWithDescendants(), it->GetSizeWithDescendants());
         removed += incrementalRelayFee;
@@ -1160,7 +1187,7 @@ void CTxMemPool::TrimPqToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpen
         maxFeeRateRemoved = std::max(maxFeeRateRemoved, removed);
 
         setEntries stage;
-        CalculateDescendants(mapTx.project<0>(it), stage);
+        CalculateDescendants(it, stage);
         nTxnRemoved += stage.size();
 
         std::vector<CTransaction> txn;

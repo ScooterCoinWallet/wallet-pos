@@ -134,10 +134,10 @@ struct PqMempoolTestingSetup : RegTestingSetup {
     }
 
     bool Accept(const CMutableTransaction& tx, TxValidationState& state, bool test_accept = false,
-                const PqRelayCheck* pq_relay_check = nullptr)
+                const PqRelayCheck* pq_relay_check = nullptr, bool bypass_limits = false)
     {
         LOCK(cs_main);
-        return AcceptToMemoryPool(::mempool, state, MakeTransactionRef(tx), nullptr, false, 0, test_accept, pq_relay_check);
+        return AcceptToMemoryPool(::mempool, state, MakeTransactionRef(tx), nullptr, bypass_limits, 0, test_accept, pq_relay_check);
     }
 };
 
@@ -198,6 +198,60 @@ BOOST_AUTO_TEST_CASE(precheck_precedes_mldsa_and_tags_entry)
     BOOST_CHECK_EQUAL(GetPqMldsaVerificationCount(), 1U);
 }
 
+BOOST_AUTO_TEST_CASE(atmp_tags_pq_funding_as_classical_and_spend_as_pq)
+{
+    const TestPqKey pq_key = MakePqKey();
+    CKey classical_key;
+    classical_key.MakeNewKey(true);
+    const CScript classical_script = CScript() << ToByteVector(classical_key.GetPubKey()) << OP_CHECKSIG;
+    const COutPoint root(uint256S("11"), 0);
+    AddTestCoin(root, classical_script, LARGE_AMOUNT);
+
+    CMutableTransaction funding = Spend(root, pq_key.script, LARGE_AMOUNT, 1000);
+    SignClassicalInput(funding, 0, classical_script, classical_key);
+    TxValidationState state;
+    BOOST_REQUIRE(Accept(funding, state));
+    BOOST_REQUIRE(::mempool.exists(funding.GetHash()));
+    BOOST_CHECK(!::mempool.mapTx.find(funding.GetHash())->IsPq());
+    BOOST_CHECK_EQUAL(::mempool.GetPqTransactionCount(), 0U);
+
+    CMutableTransaction spend = Spend(COutPoint(funding.GetHash(), 0), classical_script,
+                                      LARGE_AMOUNT - 1000, 10000);
+    SignPqInput(spend, 0, pq_key.script, LARGE_AMOUNT - 1000, pq_key);
+    state = TxValidationState();
+    BOOST_REQUIRE(Accept(spend, state));
+    BOOST_REQUIRE(::mempool.exists(spend.GetHash()));
+    BOOST_CHECK(::mempool.mapTx.find(spend.GetHash())->IsPq());
+    BOOST_CHECK_EQUAL(::mempool.GetPqTransactionCount(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(package_cap_excludes_classical_members)
+{
+    const TestPqKey pq_key = MakePqKey();
+    CKey classical_key;
+    classical_key.MakeNewKey(true);
+    const CScript classical_script = CScript() << ToByteVector(classical_key.GetPubKey()) << OP_CHECKSIG;
+    const COutPoint root(uint256S("12"), 0);
+    AddTestCoin(root, pq_key.script, LARGE_AMOUNT);
+
+    CMutableTransaction parent = Spend(root, classical_script, LARGE_AMOUNT, 10000);
+    SignPqInput(parent, 0, pq_key.script, LARGE_AMOUNT, pq_key);
+    TxValidationState state;
+    BOOST_REQUIRE(Accept(parent, state));
+    const uint64_t parent_weight = GetTransactionWeight(CTransaction(parent));
+
+    CMutableTransaction child = Spend(COutPoint(parent.GetHash(), 0), classical_script,
+                                      LARGE_AMOUNT - 10000, 10000);
+    SignClassicalInput(child, 0, classical_script, classical_key);
+    const uint64_t child_weight = GetTransactionWeight(CTransaction(child));
+    SelectActiveParams(parent_weight);
+    BOOST_REQUIRE(parent_weight + child_weight > parent_weight);
+    state = TxValidationState();
+    BOOST_CHECK(Accept(child, state));
+    BOOST_REQUIRE(::mempool.exists(child.GetHash()));
+    BOOST_CHECK(!::mempool.mapTx.find(child.GetHash())->IsPq());
+}
+
 BOOST_AUTO_TEST_CASE(package_weight_limit_includes_pq_ancestors)
 {
     const TestPqKey key = MakePqKey();
@@ -227,6 +281,45 @@ BOOST_AUTO_TEST_CASE(package_weight_limit_includes_pq_ancestors)
     BOOST_REQUIRE(::mempool.exists(child.GetHash()));
     BOOST_CHECK(::mempool.mapTx.find(parent.GetHash())->IsPq());
     BOOST_CHECK(::mempool.mapTx.find(child.GetHash())->IsPq());
+}
+
+BOOST_AUTO_TEST_CASE(reorg_bypasses_pq_rolling_fee_but_not_capacity)
+{
+    const TestPqKey key = MakePqKey();
+    const COutPoint pressure_root(uint256S("21"), 0);
+    AddTestCoin(pressure_root, key.script, LARGE_AMOUNT);
+    CMutableTransaction pressure = Spend(pressure_root, key.script, LARGE_AMOUNT, 900000);
+    SignPqInput(pressure, 0, key.script, LARGE_AMOUNT, key);
+    TxValidationState state;
+    BOOST_REQUIRE(Accept(pressure, state));
+    {
+        LOCK2(cs_main, ::mempool.cs);
+        ::mempool.TrimPqToSize(0);
+    }
+    BOOST_CHECK(::mempool.GetPqMinFee(1000000).GetFeePerK() > PQ_MIN_RELAY_TX_FEE);
+
+    const COutPoint restored_root(uint256S("22"), 0);
+    AddTestCoin(restored_root, key.script, LARGE_AMOUNT);
+    CMutableTransaction restored = Spend(restored_root, key.script, LARGE_AMOUNT, 10000);
+    SignPqInput(restored, 0, key.script, LARGE_AMOUNT, key);
+    ResetPqMldsaVerificationCount();
+    state = TxValidationState();
+    BOOST_CHECK(!Accept(restored, state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "pq-mempool-min-fee-not-met");
+    BOOST_CHECK_EQUAL(GetPqMldsaVerificationCount(), 0U);
+
+    state = TxValidationState();
+    BOOST_CHECK(Accept(restored, state, false, nullptr, true));
+    BOOST_CHECK(::mempool.exists(restored.GetHash()));
+
+    const COutPoint overcap_root(uint256S("23"), 0);
+    AddTestCoin(overcap_root, key.script, LARGE_AMOUNT);
+    CMutableTransaction overcap = Spend(overcap_root, key.script, LARGE_AMOUNT, 10000);
+    SignPqInput(overcap, 0, key.script, LARGE_AMOUNT, key);
+    SelectActiveParams(GetTransactionWeight(CTransaction(overcap)) - 1);
+    state = TxValidationState();
+    BOOST_CHECK(!Accept(overcap, state, false, nullptr, true));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "pq-lane-package-too-large");
 }
 
 BOOST_AUTO_TEST_CASE(rbf_changes_class_and_accounting_both_ways)
@@ -355,6 +448,47 @@ BOOST_AUTO_TEST_CASE(pq_eviction_preserves_classical_and_decays_separately)
     BOOST_CHECK_EQUAL(pool.GetPqMinFee(3 * entry_usage).GetFeePerK(), 0);
     BOOST_CHECK_EQUAL(pool.GetMinFee(1000000).GetFeePerK(), global_before.GetFeePerK());
     SetMockTime(0);
+}
+
+BOOST_AUTO_TEST_CASE(global_trim_preserves_classical_and_uses_pq_index)
+{
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    std::vector<CMutableTransaction> classical;
+    for (int i = 0; i < 2; ++i) {
+        classical.push_back(Spend(COutPoint(uint256S(strprintf("%02x", 0x70 + i)), 0),
+                                  CScript() << OP_TRUE, TEST_AMOUNT, 100 + i));
+        pool.addUnchecked(MakeEntry(classical.back(), 100 + i, false));
+    }
+
+    std::vector<CMutableTransaction> pq;
+    size_t pq_usage = 0;
+    for (int i = 0; i < 3; ++i) {
+        pq.push_back(Spend(COutPoint(uint256S(strprintf("%02x", 0x80 + i)), 0),
+                           CScript() << OP_TRUE, TEST_AMOUNT, 10000 + i * 1000));
+        pq.back().vin[0].scriptWitness.stack = {std::vector<unsigned char>(1952, i + 1),
+                                                std::vector<unsigned char>(3309, i + 2)};
+        const CTxMemPoolEntry entry = MakeEntry(pq.back(), 10000 + i * 1000, true);
+        pq_usage += entry.DynamicMemoryUsage();
+        pool.addUnchecked(entry);
+    }
+
+    // The class-keyed index selects the lowest PQ descendant score directly,
+    // even though both classical entries sort before every PQ entry.
+    const auto& pq_index = pool.mapTx.get<pq_descendant_score>();
+    const auto range = pq_index.equal_range(true);
+    BOOST_REQUIRE(range.first != range.second);
+    BOOST_CHECK(range.first->IsPq());
+    BOOST_CHECK_EQUAL(range.first->GetTx().GetHash(), pq.front().GetHash());
+
+    const CFeeRate global_before = pool.GetMinFee(1000000);
+    const size_t trim_target = pool.DynamicMemoryUsage() - pq_usage;
+    pool.TrimToSize(trim_target);
+    BOOST_CHECK(pool.DynamicMemoryUsage() <= trim_target);
+    for (const auto& tx : classical) BOOST_CHECK(pool.exists(tx.GetHash()));
+    for (const auto& tx : pq) BOOST_CHECK(!pool.exists(tx.GetHash()));
+    BOOST_CHECK_EQUAL(pool.GetMinFee(1000000).GetFeePerK(), global_before.GetFeePerK());
+    BOOST_CHECK(pool.GetPqMinFee(1000000).GetFeePerK() > PQ_MIN_RELAY_TX_FEE);
 }
 
 BOOST_AUTO_TEST_CASE(maxpqmempool_option_bounds)

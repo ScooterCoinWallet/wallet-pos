@@ -50,7 +50,7 @@ def start(node, kind, ordinal, settings=None, restart=False):
         "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4", "-keypool=6",
         f"-bind=127.0.0.1:{port}", f"-port={port}", "-rpcbind=127.0.0.1",
         "-rpcallowip=127.0.0.1", f"-rpcport={cfg['rpc']}", "-par=1", "-persistmempool=0",
-        "-printtoconsole=0", f"-mocktime={base.last_time}", "-staking=0", "-maxmempool=5",
+        "-printtoconsole=0", f"-mocktime={base.last_time}", "-staking=0", f"-maxmempool={(settings or cap.CAP).get('maxmempool', 5)}",
         "-wallet=", "-fallbackfee=0.0001", "-debug=net", "-debug=validation",
         "-debug=mempool", "-debug=mempoolrej",
     ]
@@ -60,7 +60,7 @@ def start(node, kind, ordinal, settings=None, restart=False):
         args.extend([f"-vbparams=pqmldsa:1:{pq.MAX_TIME}", f"-pqprofile={pq.PROFILE_NAME}",
                      f"-pqcap={selected['mode']}", f"-pqcapweight={selected['weight_limit']}",
                      f"-pqcapcount={selected['count_limit']}", f"-pqcapwindow={selected['window']}",
-                     f"-pqcapwindowmax={selected['window_max']}", "-maxpqmempool=1"])
+                     f"-pqcapwindowmax={selected['window_max']}", f"-maxpqmempool={selected.get('maxpqmempool', 1)}"])
     log(f"START {node} kind={kind} loopback p2p={port} rpc={cfg['rpc']} cap={selected if kind == 'P' else 'unsupported'}")
     with (datadir / "console.log").open("ab") as output:
         base.procs[node] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
@@ -126,6 +126,16 @@ def classical_tx(coin, fee=500):
     return lane_tx([], [coin], fee=fee, output=pq.P2PK)
 
 
+def large_classical_tx(coin, outputs=900):
+    # About 31 KiB of standard outputs per transaction; large enough to make
+    # classical usage exceed maxmempool - maxpqmempool without nonstandard data.
+    value = (coin[2] - 50_000) // outputs
+    tx = base.make_tx([(coin[0], coin[1], pq.P2PK)], [(value, pq.P2PK) for _ in range(outputs)])
+    base.sign_p2pk_input(tx, 0, pq.P2PK)
+    tx.rehash()
+    return tx
+
+
 def accept_tx(tx, label):
     data = rpc("P", "testmempoolaccept", [ToHex(tx)])[0]
     require(f"{label} passes testmempoolaccept", data["allowed"], repr(data))
@@ -149,7 +159,7 @@ def assert_classical_present(transactions, label):
             f"missing={[tx.hash for tx in transactions if tx.hash not in pool]}")
 
 
-def fund_more_pq(fund, tip, count=600, classical_count=200):
+def fund_more_pq(fund, tip, count=1200, classical_count=200):
     coin = pq.outpoint(fund, 9100)
     outputs = [(PQ_VALUE, cap.PQ_SCRIPT) for _ in range(count)]
     outputs += [(PQ_VALUE, pq.P2PK) for _ in range(classical_count)]
@@ -225,8 +235,20 @@ def package_case():
         accept_tx(parent, "package PQ parent with classical output")
         require("package parent is PQ-tagged", rpc("P", "getmempoolentry", parent.hash)["pqclass"] is True)
         child = classical_tx(pq.outpoint(parent, 0), fee=100_000)
-        log(f"PACKAGE weight parent={cap.weight(parent)} child={cap.weight(child)} total={cap.weight(parent) + cap.weight(child)} cap={small['weight_limit']}")
-        reject_tx(child, "high-fee classical child above PQ package weight cap", "pq-lane-package-too-large")
+        total_weight = cap.weight(parent) + cap.weight(child)
+        log(f"PACKAGE weight parent={cap.weight(parent)} child={cap.weight(child)} total={total_weight} cap={small['weight_limit']}")
+        require("classical child makes the old all-member package rule exceed the cap",
+                cap.weight(parent) <= small["weight_limit"] < total_weight)
+        accept_tx(child, "high-fee classical child with only PQ member weight below cap")
+        require("classical child stays classical despite its PQ parent",
+                rpc("P", "getmempoolentry", child.hash)["pqclass"] is False)
+
+        # A single PQ transaction above the cap is still rejected. This also
+        # proves that classical members were not merely dropped from all checks.
+        tiny = dict(small, weight_limit=cap.weight(parent) - 1)
+        restart_p(tiny)
+        reject_tx(lane_tx([cap.NATIVE.pop(0)], output=pq.P2PK),
+                  "single PQ transaction above weight cap", "pq-lane-package-too-large")
     else:
         parent = lane_tx([cap.NATIVE.pop(0)], output=cap.PQ_SCRIPT)
         accept_tx(parent, "package PQ parent")
@@ -239,10 +261,17 @@ def package_case():
 
 def spam_case():
     restart_p(DEFAULT_CAP)
-    classical = [classical_tx(cap.CLASSICAL.pop(0)) for _ in range(6)]
-    for index, tx in enumerate(classical):
+    classical = []
+    for index in range(140):
+        tx = large_classical_tx(cap.CLASSICAL.pop(0))
         accept_tx(tx, f"classical survivor {index}")
-    global_before = rpc("P", "getmempoolinfo")["mempoolminfee"]
+        classical.append(tx)
+        if rpc("P", "getmempoolinfo")["usage"] > 4_000_000:
+            break
+    classical_info = rpc("P", "getmempoolinfo")
+    require("classical usage crosses maxmempool minus the PQ lane before spam",
+            4_000_000 < classical_info["usage"] < 5_000_000, repr(classical_info))
+    global_before = classical_info["mempoolminfee"]
     accepted = 0
     for index in range(240):
         tx = lane_tx([cap.NATIVE.pop(0)], fee=5_000 + index * 2_500)
@@ -260,6 +289,44 @@ def spam_case():
             info["pq"]["size"] == sum(entry["pqclass"] for entry in verbose.values())
             and info["pq"]["bytes"] == sum(entry["vsize"] for entry in verbose.values() if entry["pqclass"]))
     require("unpatched U has no PQ RPC extension", "pq" not in rpc("U", "getmempoolinfo"))
+
+
+def reorg_bypass_fee_case():
+    restart_p(DEFAULT_CAP)
+    pressure = [lane_tx([cap.NATIVE.pop(0)], fee=5_000 + index * 2_500) for index in range(240)]
+    for index, tx in enumerate(pressure):
+        accept_tx(tx, f"rolling-fee pressure {index}")
+    elevated = pq_info()["pqmempoolminfee"]
+    require("PQ rolling fee is elevated before the disconnected block",
+            elevated > pq_info()["pqminrelaytxfee"], repr(pq_info()))
+
+    # Confirm the pressure transactions without lowering the rolling fee, then
+    # disconnect a later block containing transactions below that fee floor.
+    tip = rpc("P", "getbestblockhash")
+    for group in range(4):
+        block = cap.accept(tip, f"lane-rolling-fee-pressure-block-{group}",
+                           pressure[group * 60:(group + 1) * 60])
+        tip = block.hash
+    low_pq = lane_tx([cap.NATIVE.pop(0)], fee=10_000)
+    low_classical = classical_tx(cap.CLASSICAL.pop(0), fee=500)
+    block = cap.accept(tip, "lane-reorg-below-rolling-pq-fee", (low_pq, low_classical))
+    tip = block.hash
+    require("confirmed PQ fee is below the elevated rolling floor",
+            10_000 / cap.weight(low_pq) * 4000 < elevated * COIN,
+            f"fee={10_000} elevated={elevated}")
+
+    pq.drop_peer("P", "U")
+    rpc("P", "invalidateblock", tip)
+    pool = rpc("P", "getrawmempool", True)
+    require("reorg bypass restores low-fee PQ transaction",
+            low_pq.hash in pool and pool.get(low_pq.hash, {}).get("pqclass") is True, repr(pool))
+    require("reorg bypass restores classical transaction alongside PQ",
+            low_classical.hash in pool and pool.get(low_classical.hash, {}).get("pqclass") is False)
+    require("reorg restoration remains inside the PQ lane",
+            pq_info()["usage"] <= 1_000_000 and pq_info()["size"] == 1, repr(pq_info()))
+    rpc("P", "reconsiderblock", tip)
+    pq.add_peer("P", "U")
+    pq.agree(tip, ("P", "U"))
 
 
 def reorg_restore_case():
@@ -330,8 +397,8 @@ def main():
     rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-lane-staker", False)
     fund, blocks = cap.fund_and_activate()
     tip = fund_more_pq(fund, blocks[120].hash)
-    selected = set(filter(None, os.environ.get("PQ_LANE_CASES", "ordering,rbf,package,spam,reorg").split(",")))
-    require("lane case selection is valid", selected <= {"ordering", "rbf", "package", "spam", "reorg"}, repr(selected))
+    selected = set(filter(None, os.environ.get("PQ_LANE_CASES", "ordering,rbf,package,spam,reorgfee,reorg").split(",")))
+    require("lane case selection is valid", selected <= {"ordering", "rbf", "package", "spam", "reorgfee", "reorg"}, repr(selected))
     if "ordering" in selected:
         rpc_and_ordering_case()
     if "rbf" in selected:
@@ -340,6 +407,8 @@ def main():
         package_case()
     if "spam" in selected:
         spam_case()
+    if "reorgfee" in selected:
+        reorg_bypass_fee_case()
     if "reorg" in selected:
         tip = reorg_restore_case()
         below_activation_case(blocks)

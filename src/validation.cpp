@@ -581,14 +581,15 @@ bool MemPoolAccept::CheckPqLanePolicy(ATMPArgs& args, Workspace& ws, bool includ
     }
 
     if (include_package) {
-        // Packages are atomic: once any entry is PQ-classed, every entry's
-        // weight participates, including a classical child paying for the package.
-        uint64_t package_weight = entry.GetTxWeight();
+        // Match consensus and block assembly: only PQ-classed members consume
+        // the PQ cap. Classical members remain in the atomic package but do
+        // not add weight or count to the lane's block-limit precheck.
+        uint64_t package_weight = ws.m_is_pq ? entry.GetTxWeight() : 0;
         uint64_t package_count = ws.m_is_pq ? 1 : 0;
         for (const auto& ancestor : ws.m_ancestors) {
-            if (ws.m_all_conflicting.count(ancestor)) continue;
+            if (ws.m_all_conflicting.count(ancestor) || !ancestor->IsPq()) continue;
             package_weight += ancestor->GetTxWeight();
-            if (ancestor->IsPq()) ++package_count;
+            ++package_count;
         }
         if (package_count != 0) {
             const auto& params = args.m_chainparams.GetConsensus();
@@ -603,13 +604,18 @@ bool MemPoolAccept::CheckPqLanePolicy(ATMPArgs& args, Workspace& ws, bool includ
     }
 
     if (!ws.m_is_pq) return true;
-    const size_t global_limit = gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000;
-    const CFeeRate required_rate = std::max({m_pool.GetMinFee(global_limit), m_pool.GetPqMinFee(pq_limit),
-                                             CFeeRate(PQ_MIN_RELAY_TX_FEE), ::minRelayTxFee});
-    const CAmount required_fee = required_rate.GetFee(entry.GetTxSize());
-    if (required_fee > 0 && ws.m_modified_fees < required_fee) {
-        return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-mempool-min-fee-not-met",
-                                    strprintf("%d < %d", ws.m_modified_fees, required_fee));
+    // Like the classical fee checks, disconnected-block transactions bypass
+    // rolling and relay fee floors. Capacity and package-cap checks above stay
+    // unconditional, and ordinary relay still reaches this check before scripts.
+    if (!args.m_bypass_limits) {
+        const size_t global_limit = gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000;
+        const CFeeRate required_rate = std::max({m_pool.GetMinFee(global_limit), m_pool.GetPqMinFee(pq_limit),
+                                                 CFeeRate(PQ_MIN_RELAY_TX_FEE), ::minRelayTxFee});
+        const CAmount required_fee = required_rate.GetFee(entry.GetTxSize());
+        if (required_fee > 0 && ws.m_modified_fees < required_fee) {
+            return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-mempool-min-fee-not-met",
+                                        strprintf("%d < %d", ws.m_modified_fees, required_fee));
+        }
     }
     if (args.m_pq_relay_check && !ws.m_pq_relay_charged) {
         const size_t serialized_bytes = ::GetSerializeSize(entry.GetTx(), PROTOCOL_VERSION);

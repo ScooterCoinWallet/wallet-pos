@@ -7,6 +7,7 @@
 #define BITCOIN_TXMEMPOOL_H
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -24,7 +25,9 @@
 #include <random.h>
 
 #include <boost/multi_index_container.hpp>
+#include <boost/multi_index/composite_key.hpp>
 #include <boost/multi_index/hashed_index.hpp>
+#include <boost/multi_index/mem_fun.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index/sequenced_index.hpp>
 
@@ -318,6 +321,7 @@ public:
 
 // Multi_index tag names
 struct descendant_score {};
+struct pq_descendant_score {};
 struct entry_time {};
 struct ancestor_score {};
 
@@ -483,6 +487,20 @@ public:
                 boost::multi_index::tag<descendant_score>,
                 boost::multi_index::identity<CTxMemPoolEntry>,
                 CompareTxMemPoolEntryByDescendantScore
+            >,
+            // PQ class first, then descendant fee rate. equal_range(true)
+            // selects the worst PQ package without scanning classical entries.
+            boost::multi_index::ordered_non_unique<
+                boost::multi_index::tag<pq_descendant_score>,
+                boost::multi_index::composite_key<
+                    CTxMemPoolEntry,
+                    boost::multi_index::const_mem_fun<CTxMemPoolEntry, bool, &CTxMemPoolEntry::IsPq>,
+                    boost::multi_index::identity<CTxMemPoolEntry>
+                >,
+                boost::multi_index::composite_key_compare<
+                    std::less<bool>,
+                    CompareTxMemPoolEntryByDescendantScore
+                >
             >,
             // sorted by entry time
             boost::multi_index::ordered_non_unique<

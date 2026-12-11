@@ -182,7 +182,10 @@ PoW branch.
 The assembler cases fill the real P wallet staker's mempool beyond the cap. Its
 accepted block must be at/under the limit and all remaining transactions must
 confirm later. Synthetic mock-time advancement handles an initial empty native
-block without changing node rules.
+block without changing node rules. The C++ cap suite separately proves that a
+window-history read failure is retryable by the staker and that a restored undo
+position permits a later template, and that an unknown genesis count terminates
+as zero on a short always-active chain after a simulated restart.
 
 Expected cap summaries are:
 

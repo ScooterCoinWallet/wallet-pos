@@ -190,11 +190,15 @@ spend.
 
 Count-mode window totals are branch-local. A node reconstructs an unknown count
 from that block and its undo data after restart, reading no more than the Y-block
-window; pre-activation blocks contribute zero. Block assembly skips an entire
-package that would exceed the active cap, without changing fee ordering. If
-count-mode window history is unreadable, assembly returns no template: consensus
-requires that history even for a classical-only block, and a PoS staker must not
-sign and broadcast a template that patched nodes will reject.
+window; pre-activation blocks contribute zero. Genesis is always a zero-count
+terminator, including with an always-active deployment, because it has no
+spendable inputs or undo data. Block assembly skips an entire package that would
+exceed the active cap, without changing fee ordering. If count-mode window
+history is unreadable, assembly returns no template: consensus requires that
+history even for a classical-only block, and a PoS staker must not sign and
+broadcast a template that patched nodes will reject. This specific failure is
+reported separately to the staker, which waits its normal polling interval and
+retries; other null-template failures retain their existing fatal handling.
 
 `getblockchaininfo` reports these values in `softforks.pqmldsa.pq_cap` as `mode`,
 `weight_limit`, `count_limit`, `window`, and `window_max`.
@@ -228,7 +232,9 @@ The C++ `pq_mldsa_tests` suite covers both profiles, native and wrapped,
 positive and negative cases, unknown and cross-profile witnesses, and the
 `-pqprofile` parsing. The `pq_cap_tests` suite covers cap option parsing, exact
 weight/count/window boundaries, native/wrapped and same-block classification,
-activation, reorg branches, output bans, and block assembly. Build them with the
+activation, reorg branches, output bans, block assembly, staker retry after a
+transient window-read failure, and genesis termination after a simulated restart.
+Build them with the
 same pinned liboqs prefix and wallet options, replacing `--disable-tests` with
 `--enable-tests`, then run `src/test/test_bitcoin --run_test=pq_mldsa_tests` and
 `src/test/test_bitcoin --run_test=pq_cap_tests`.

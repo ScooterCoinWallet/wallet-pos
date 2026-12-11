@@ -139,6 +139,14 @@ struct update_for_parent_inclusion
     CTxMemPool::txiter iter;
 };
 
+enum class BlockTemplateError {
+    NONE,
+    PQ_WINDOW_HISTORY_UNAVAILABLE,
+};
+
+/** Whether the staker may wait and retry instead of exiting its thread. */
+bool IsRetryableBlockTemplateError(BlockTemplateError error);
+
 /** Generate a new block, without valid proof-of-work */
 class BlockAssembler
 {
@@ -184,8 +192,9 @@ public:
     explicit BlockAssembler(const CTxMemPool& mempool, const CChainParams& params);
     explicit BlockAssembler(const CTxMemPool& mempool, const CChainParams& params, const Options& options);
 
-    /** Construct a new block template with coinbase to scriptPubKeyIn */
-    std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, bool fProofOfStake = false, int64_t* pTotalFees = 0, int32_t nTime = 0, bool fAddTxs = true);
+    /** Construct a new block template with coinbase to scriptPubKeyIn.
+     *  A null template with PQ_WINDOW_HISTORY_UNAVAILABLE is retryable. */
+    std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, bool fProofOfStake = false, int64_t* pTotalFees = 0, int32_t nTime = 0, bool fAddTxs = true, BlockTemplateError* error = nullptr);
 
     static Optional<int64_t> m_last_block_num_txs;
     static Optional<int64_t> m_last_block_weight;

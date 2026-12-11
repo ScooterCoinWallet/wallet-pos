@@ -2055,6 +2055,13 @@ bool GetPqWindowCount(CBlockIndex* tip, uint32_t max_blocks, const Consensus::Pa
     count = 0;
     CBlockIndex* walk = tip;
     for (uint32_t depth = 0; walk && depth < max_blocks; ++depth) {
+        // Genesis has no spendable inputs or undo data and contributes zero.
+        // This terminator is required even for an always-active deployment,
+        // whose activation check alone would otherwise try to read genesis undo.
+        if (walk->pprev == nullptr) {
+            walk->nPqTxCount = 0;
+            break;
+        }
         // Pre-activation history contributes zero and terminates the window.
         if (!PqActiveAfter(walk->pprev, params)) break;
         if (walk->nPqTxCount < 0) {

@@ -291,6 +291,27 @@ BOOST_AUTO_TEST_CASE(count_and_window_boundaries)
     BOOST_CHECK_EQUAL(window, 1);
 }
 
+BOOST_AUTO_TEST_CASE(window_restart_always_active_genesis_terminator)
+{
+    LOCK(cs_main);
+    Consensus::Params params = ActiveParams();
+    params.pqCapMode = Consensus::PqCapMode::COUNT;
+    params.pqCapWindow = 24;
+
+    // Simulate the in-memory state after a restart on a chain shorter than the
+    // window. Genesis has an unknown cached count and no undo data to read.
+    CBlockIndex genesis = MakeIndex(nullptr);
+    CBlockIndex tip = MakeIndex(&genesis);
+    genesis.nPqTxCount = -1;
+    genesis.nUndoPos = 0;
+    tip.nPqTxCount = 0;
+
+    uint64_t window = 1;
+    BOOST_CHECK(GetPqWindowCount(&tip, params.pqCapWindow - 1, params, window));
+    BOOST_CHECK_EQUAL(window, 0);
+    BOOST_CHECK_EQUAL(genesis.nPqTxCount, 0);
+}
+
 BOOST_AUTO_TEST_CASE(classification_and_same_block_inputs)
 {
     Consensus::Params params = ActiveParams();
@@ -543,17 +564,31 @@ BOOST_AUTO_TEST_CASE(window_real_disconnect_invalidate_reconsider)
     BOOST_CHECK(::ChainActive().Tip() == replacement);
 }
 
-BOOST_AUTO_TEST_CASE(assembler_unreadable_window_returns_no_template)
+BOOST_AUTO_TEST_CASE(staker_retries_after_window_history_recovers)
 {
     LOCK2(cs_main, m_node.mempool->cs);
     m_node.mempool->clear();
     const auto chainparams = ActiveChainParams(400000, "count", 3, 4);
     CBlockIndex* connected = ProcessEmptyBlock(*chainparams, 1);
+    const unsigned int undo_pos = connected->nUndoPos;
     connected->nPqTxCount = -1;
     connected->nUndoPos = 0;
+
+    BlockTemplateError error = BlockTemplateError::NONE;
     std::unique_ptr<CBlockTemplate> block =
-        BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
+        BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(
+            CScript() << OP_TRUE, true, nullptr, 0, false, &error);
     BOOST_CHECK(block == nullptr);
+    BOOST_CHECK(error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE);
+    BOOST_CHECK(IsRetryableBlockTemplateError(error));
+    BOOST_CHECK(!IsRetryableBlockTemplateError(BlockTemplateError::NONE));
+
+    // A transient read failure must not permanently disable later templates.
+    connected->nUndoPos = undo_pos;
+    block = BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(
+        CScript() << OP_TRUE, true, nullptr, 0, false, &error);
+    BOOST_CHECK(block != nullptr);
+    BOOST_CHECK(error == BlockTemplateError::NONE);
     m_node.mempool->clear();
 }
 

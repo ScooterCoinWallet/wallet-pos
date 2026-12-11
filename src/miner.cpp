@@ -100,8 +100,14 @@ void BlockAssembler::resetBlock()
 Optional<int64_t> BlockAssembler::m_last_block_num_txs{nullopt};
 Optional<int64_t> BlockAssembler::m_last_block_weight{nullopt};
 
-std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fProofOfStake, int64_t* pTotalFees, int32_t nTime, bool fAddTxs)
+bool IsRetryableBlockTemplateError(BlockTemplateError error)
 {
+    return error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE;
+}
+
+std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, bool fProofOfStake, int64_t* pTotalFees, int32_t nTime, bool fAddTxs, BlockTemplateError* error)
+{
+    if (error) *error = BlockTemplateError::NONE;
     resetBlock();
 
     pblocktemplate.reset(new CBlockTemplate());
@@ -156,7 +162,9 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         if (!pqWindowValid) {
             // Consensus requires this history even for a classical-only block.
             // Returning a template would therefore let the PoS staker sign and
-            // broadcast a block that every patched node rejects.
+            // broadcast a block that every patched node rejects. Tell the staker
+            // explicitly that a later attempt may succeed after an I/O recovery.
+            if (error) *error = BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE;
             LogPrintf("BlockAssembler: PQ window history unavailable; no block template created\n");
             return nullptr;
         }
@@ -658,8 +666,14 @@ void ThreadStakeMiner(CWallet *pwallet, CConnman* connman, CTxMemPool* mempool)
         {
             int64_t nTotalFees = 0;
             // First just create an empty block. No need to process transactions until we know we can create a block
-            std::unique_ptr<CBlockTemplate> pblocktemplate(BlockAssembler(*mempool, Params()).CreateNewBlock(CScript(), true, &nTotalFees, 0, false));
+            BlockTemplateError template_error;
+            std::unique_ptr<CBlockTemplate> pblocktemplate(BlockAssembler(*mempool, Params()).CreateNewBlock(CScript(), true, &nTotalFees, 0, false, &template_error));
             if (!pblocktemplate.get()) {
+                if (IsRetryableBlockTemplateError(template_error)) {
+                    LogPrintf("ThreadStakeMiner(): PQ window history unavailable; retrying after the normal staking interval\n");
+                    UninterruptibleSleep(std::chrono::milliseconds{nMinerSleep});
+                    continue;
+                }
                 LogPrintf("ThreadStakeMiner(): Failed to create block template; thread exiting...\n");
                 return;
             }
@@ -687,9 +701,16 @@ void ThreadStakeMiner(CWallet *pwallet, CConnman* connman, CTxMemPool* mempool)
                         break;
                     }
                     // Create a block that's properly populated with transactions
+                    BlockTemplateError filled_template_error;
                     std::unique_ptr<CBlockTemplate> pblocktemplatefilled(
-                            BlockAssembler(*mempool, Params()).CreateNewBlock(pblock->vtx[1]->vout[1].scriptPubKey, true, &nTotalFees, i));
+                            BlockAssembler(*mempool, Params()).CreateNewBlock(pblock->vtx[1]->vout[1].scriptPubKey, true, &nTotalFees, i, true, &filled_template_error));
                     if (!pblocktemplatefilled.get()) {
+                        if (IsRetryableBlockTemplateError(filled_template_error)) {
+                            // Leave this timestamp search. The common sleep below
+                            // supplies the normal interval before the next attempt.
+                            LogPrintf("ThreadStakeMiner(): PQ window history unavailable; retrying after the normal staking interval\n");
+                            break;
+                        }
                         LogPrintf("ThreadStakeMiner(): Failed to create block template; thread exiting...\n");
                         return;
                     }

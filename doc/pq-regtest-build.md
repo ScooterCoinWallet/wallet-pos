@@ -153,6 +153,38 @@ To change profiles, either use a fresh datadir or restart with `-reindex`, which
 rebuilds the chain and rewrites the marker. An invalid marker also fails closed;
 `-reindex` is the explicit recovery path.
 
+### PQ transaction caps
+
+Once `pqmldsa` is ACTIVE, transactions spending at least one native or revealed
+P2SH-wrapped v1/32 input are PQ-classed. Coinbase and coinstake are excluded. A
+transaction that only creates a PQ output is not counted; a mixed transaction
+counts with its whole weight. The cap is selected per regtest run:
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `-pqcap=weight|count` | `weight` | Select weight-only or count-plus-window mode. |
+| `-pqcapweight=<WU>` | `400000` | Weight-mode limit, range 1..4000000. Exactly the limit is valid. |
+| `-pqcapcount=<N>` | `4` | Count-mode per-block limit, range 2..4. |
+| `-pqcapwindow=<Y>` | `24` | Count-mode window in blocks, including the candidate; range 1..256. |
+| `-pqcapwindowmax=<X>` | `48` | Count-mode window limit, range 1..1000000 and at least N. |
+
+Invalid values, out-of-range values, repeated options, X below N, or any of
+these options on another chain are startup errors. Consensus rejections are
+`bad-pqcap-weight`, `bad-pqcap-count`, and `bad-pqcap-window`; unavailable
+bounded history fails closed as `bad-pqcap-window-history`. After activation,
+native `OP_1 <32>` outputs in coinbase or coinstake are rejected as
+`bad-pqmldsa-coinbase-output` or `bad-pqmldsa-coinstake-output`. A P2SH-wrapped
+PQ output cannot be recognised when created because only the script hash is
+visible; the existing spend-side coinstake ban covers its later spend.
+
+Count-mode window totals are branch-local. A node reconstructs an unknown count
+from that block and its undo data after restart, reading no more than the Y-block
+window; pre-activation blocks contribute zero. Block assembly skips an entire
+package that would exceed the active cap, without changing fee ordering.
+
+`getblockchaininfo` reports these values in `softforks.pqmldsa.pq_cap` as `mode`,
+`weight_limit`, `count_limit`, `window`, and `window_max`.
+
 ### Native and P2SH-wrapped witness programs
 
 The same rule applies to native and P2SH-wrapped `OP_1 <32-byte program>`
@@ -180,9 +212,12 @@ far below `MAX_STANDARD_TX_WEIGHT` (400,000). The wrapped scriptSig is a
 
 The C++ `pq_mldsa_tests` suite covers both profiles, native and wrapped,
 positive and negative cases, unknown and cross-profile witnesses, and the
-`-pqprofile` parsing. Build it with the same pinned liboqs prefix and wallet options, replacing
-`--disable-tests` with `--enable-tests`, then run
-`src/test/test_bitcoin --run_test=pq_mldsa_tests`.
+`-pqprofile` parsing. The `pq_cap_tests` suite covers cap option parsing, exact
+weight/count/window boundaries, native/wrapped and same-block classification,
+activation, reorg branches, output bans, and block assembly. Build them with the
+same pinned liboqs prefix and wallet options, replacing `--disable-tests` with
+`--enable-tests`, then run `src/test/test_bitcoin --run_test=pq_mldsa_tests` and
+`src/test/test_bitcoin --run_test=pq_cap_tests`.
 
 ### Known prototype limitations
 

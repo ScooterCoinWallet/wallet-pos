@@ -90,6 +90,11 @@ void BlockAssembler::resetBlock()
     // These counters do not include coinbase tx
     nBlockTx = 0;
     nFees = 0;
+    pqCapActive = false;
+    pqWindowValid = true;
+    nPqWeight = 0;
+    nPqCount = 0;
+    nPqWindowCount = 0;
 }
 
 Optional<int64_t> BlockAssembler::m_last_block_num_txs{nullopt};
@@ -144,6 +149,16 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // TODO: replace this with a call to main to assess validity of a mempool
     // transaction (which in most cases can be a no-op).
     fIncludeWitness = IsWitnessEnabled(pindexPrev, chainparams.GetConsensus());
+    pqCapActive = IsPqMldsaActiveAfter(pindexPrev, chainparams.GetConsensus());
+    if (pqCapActive && chainparams.GetConsensus().pqCapMode == Consensus::PqCapMode::COUNT) {
+        pqWindowValid = GetPqWindowCount(pindexPrev, chainparams.GetConsensus().pqCapWindow - 1,
+                                         chainparams.GetConsensus(), nPqWindowCount);
+        if (!pqWindowValid) {
+            // A miner must not guess consensus history. Classical transactions
+            // remain eligible, but every PQ package is skipped fail-closed.
+            LogPrintf("BlockAssembler: PQ window history unavailable; skipping PQ transactions\n");
+        }
+    }
 
     if (fAddTxs) {
         int nPackagesSelected = 0;
@@ -247,6 +262,31 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     return true;
 }
 
+bool BlockAssembler::TestPackagePq(const CTxMemPool::setEntries& package, CCoinsViewCache& view,
+                                   uint64_t& package_weight, uint32_t& package_count) const
+{
+    package_weight = 0;
+    package_count = 0;
+    if (!pqCapActive) return true;
+    for (const CTxMemPool::txiter entry : package) {
+        const CTransaction& tx = entry->GetTx();
+        const bool is_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
+            return IsPqMldsaSpend(view.AccessCoin(input.prevout).out, input);
+        });
+        if (is_pq) {
+            package_weight += GetTransactionWeight(tx);
+            ++package_count;
+        }
+    }
+    if (!pqWindowValid && package_count != 0) return false;
+    const Consensus::Params& params = chainparams.GetConsensus();
+    if (params.pqCapMode == Consensus::PqCapMode::WEIGHT) {
+        return nPqWeight + package_weight <= params.pqCapWeight;
+    }
+    return nPqCount + package_count <= params.pqCapCount &&
+           nPqWindowCount + package_count <= params.pqCapWindowMax;
+}
+
 void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
 {
     pblock->vtx.emplace_back(iter->GetSharedTx());
@@ -331,6 +371,8 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, std::ve
 // transaction package to work on next.
 void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpdated)
 {
+    CCoinsViewMemPool mempool_view(&::ChainstateActive().CoinsTip(), m_mempool);
+    CCoinsViewCache pq_view(&mempool_view);
     // mapModifiedTx will store sorted packages after they are modified
     // because some of their txs are already in the block
     indexed_modified_transaction_set mapModifiedTx;
@@ -438,8 +480,21 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
             continue;
         }
 
+        uint64_t packagePqWeight = 0;
+        uint32_t packagePqCount = 0;
+        if (!TestPackagePq(ancestors, pq_view, packagePqWeight, packagePqCount)) {
+            if (fUsingModified) {
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+            continue;
+        }
+
         // This transaction will make it in; reset the failed counter.
         nConsecutiveFailed = 0;
+        nPqWeight += packagePqWeight;
+        nPqCount += packagePqCount;
+        nPqWindowCount += packagePqCount;
 
         // Package can be added. Sort the entries in a valid order.
         std::vector<CTxMemPool::txiter> sortedEntries;

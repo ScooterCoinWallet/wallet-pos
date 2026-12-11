@@ -173,6 +173,11 @@ public:
     //! Change to 64-bit type when necessary; won't happen before 2030
     unsigned int nChainTx{0};
 
+    //! (memory only) PQ-classed transactions in this block; -1 means unknown.
+    //! Counts belong to this branch index and are reconstructed from block and
+    //! undo data after restart, never copied between branches.
+    int32_t nPqTxCount{-1};
+
     //! Verification status of this block. See enum BlockStatus
     uint32_t nStatus{0};
 
@@ -210,6 +215,7 @@ public:
         nChainWork = arith_uint256();
         nTx = 0;
         nChainTx = 0;
+        nPqTxCount = -1;
         nStatus = 0;
         nSequenceId = 0;
         nTimeMax = 0;

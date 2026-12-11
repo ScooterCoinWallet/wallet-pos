@@ -8,6 +8,7 @@
 #include <chainparamsseeds.h>
 #include <consensus/merkle.h>
 #include <consensus/consensus.h>
+#include <optional.h>
 #include <script/interpreter.h>
 #include <tinyformat.h>
 #include <util/system.h>
@@ -323,6 +324,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, Consensus::BIP9Deployment::NO_TIMEOUT};
         // Exactly one PQ witness profile, selected by -pqprofile (default ML-DSA-65).
         consensus.pqEnabledProfiles = ParsePqProfileArgs(args, CBaseChainParams::REGTEST);
+        ParsePqCapArgs(args, CBaseChainParams::REGTEST, consensus);
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 
@@ -453,6 +455,63 @@ uint32_t ParsePqProfileArgs(const ArgsManager& args, const std::string& chain)
     return PqProfileMaskBit(profile->id);
 }
 
+const char* PqCapModeName(Consensus::PqCapMode mode)
+{
+    return mode == Consensus::PqCapMode::COUNT ? "count" : "weight";
+}
+
+void ParsePqCapArgs(const ArgsManager& args, const std::string& chain, Consensus::Params& params)
+{
+    const auto values = [&](const char* option) {
+        const std::vector<std::string> result = args.GetArgs(option);
+        if (result.empty()) return result;
+        if (chain != CBaseChainParams::REGTEST) {
+            throw std::runtime_error(strprintf("%s is only supported on regtest", option));
+        }
+        if (result.size() != 1) {
+            throw std::runtime_error(strprintf("%s requires exactly one value", option));
+        }
+        return result;
+    };
+    const auto number = [&](const char* option, int64_t minimum, int64_t maximum) {
+        const std::vector<std::string> option_values = values(option);
+        if (option_values.empty()) return Optional<int64_t>{};
+        int64_t value;
+        if (!ParseInt64(option_values.front(), &value) || value < minimum || value > maximum) {
+            throw std::runtime_error(strprintf("Invalid %s value '%s' (allowed range: %d..%d)",
+                                               option, option_values.front(), minimum, maximum));
+        }
+        return Optional<int64_t>{value};
+    };
+
+    const std::vector<std::string> mode = values("-pqcap");
+    if (!mode.empty()) {
+        if (mode.front() == "weight") {
+            params.pqCapMode = Consensus::PqCapMode::WEIGHT;
+        } else if (mode.front() == "count") {
+            params.pqCapMode = Consensus::PqCapMode::COUNT;
+        } else {
+            throw std::runtime_error(strprintf("Invalid -pqcap value '%s' (allowed: weight, count)", mode.front()));
+        }
+    }
+    if (const auto value = number("-pqcapweight", 1, Consensus::MAX_PQ_CAP_WEIGHT)) {
+        params.pqCapWeight = static_cast<uint64_t>(*value);
+    }
+    if (const auto value = number("-pqcapcount", 2, 4)) {
+        params.pqCapCount = static_cast<uint32_t>(*value);
+    }
+    if (const auto value = number("-pqcapwindow", 1, Consensus::MAX_PQ_CAP_WINDOW)) {
+        params.pqCapWindow = static_cast<uint32_t>(*value);
+    }
+    if (const auto value = number("-pqcapwindowmax", 1, Consensus::MAX_PQ_CAP_WINDOW_MAX)) {
+        params.pqCapWindowMax = static_cast<uint64_t>(*value);
+    }
+    if (params.pqCapWindowMax < params.pqCapCount) {
+        throw std::runtime_error(strprintf("Invalid -pqcapwindowmax: value %d must be greater than or equal to -pqcapcount (%d)",
+                                           params.pqCapWindowMax, params.pqCapCount));
+    }
+}
+
 static std::unique_ptr<const CChainParams> globalChainParams;
 
 const CChainParams &Params() {
@@ -462,8 +521,10 @@ const CChainParams &Params() {
 
 std::unique_ptr<const CChainParams> CreateChainParams(const std::string& chain)
 {
-    // Rejects -pqprofile outside regtest and invalid values before any chain is used.
+    // Reject regtest-only PQ options before any chain is used.
     ParsePqProfileArgs(gArgs, chain);
+    Consensus::Params pq_option_check;
+    ParsePqCapArgs(gArgs, chain, pq_option_check);
     if (chain == CBaseChainParams::MAIN)
         return std::unique_ptr<CChainParams>(new CMainParams());
     else if (chain == CBaseChainParams::TESTNET)

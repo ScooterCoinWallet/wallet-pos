@@ -2011,6 +2011,134 @@ bool IsPqMldsaSpend(const CTxOut& prevout, const CTxIn& input)
            IsPqWitnessScript(effectiveScript);
 }
 
+bool IsPqMldsaActiveAfter(const CBlockIndex* prev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    return PqActiveAfter(prev, params);
+}
+
+bool RecomputePqTxCount(const CBlock& block, const CBlockUndo& undo, uint32_t& count)
+{
+    count = 0;
+    if (block.vtx.empty() || undo.vtxundo.size() != block.vtx.size() - 1) return false;
+    std::map<uint256, const CTransaction*> earlier;
+    for (size_t i = 0; i < block.vtx.size(); ++i) {
+        const CTransaction& tx = *block.vtx[i];
+        if (!tx.IsCoinBase() && undo.vtxundo[i - 1].vprevout.size() != tx.vin.size()) return false;
+        bool is_pq = false;
+        if (!tx.IsCoinBase() && !tx.IsCoinStake()) {
+            for (size_t input_index = 0; input_index < tx.vin.size(); ++input_index) {
+                const CTxIn& input = tx.vin[input_index];
+                const auto created = earlier.find(input.prevout.hash);
+                if (created != earlier.end()) {
+                    if (input.prevout.n >= created->second->vout.size()) return false;
+                    is_pq = IsPqMldsaSpend(created->second->vout[input.prevout.n], input);
+                } else {
+                    is_pq = IsPqMldsaSpend(undo.vtxundo[i - 1].vprevout[input_index].out, input);
+                }
+                if (is_pq) break;
+            }
+        }
+        if (is_pq) ++count;
+        earlier.emplace(tx.GetHash(), &tx);
+    }
+    return true;
+}
+
+bool GetPqWindowCount(CBlockIndex* tip, uint32_t max_blocks, const Consensus::Params& params, uint64_t& count)
+{
+    AssertLockHeld(cs_main);
+    count = 0;
+    CBlockIndex* walk = tip;
+    for (uint32_t depth = 0; walk && depth < max_blocks; ++depth) {
+        // Pre-activation history contributes zero and terminates the window.
+        if (!PqActiveAfter(walk->pprev, params)) break;
+        if (walk->nPqTxCount < 0) {
+            CBlock block;
+            CBlockUndo undo;
+            uint32_t reconstructed = 0;
+            if (!ReadBlockFromDisk(block, walk, params) || !UndoReadFromDisk(undo, walk) ||
+                !RecomputePqTxCount(block, undo, reconstructed)) {
+                return false;
+            }
+            walk->nPqTxCount = reconstructed;
+        }
+        count += static_cast<uint64_t>(walk->nPqTxCount);
+        walk = walk->pprev;
+    }
+    return true;
+}
+
+bool CheckPqCapBlock(const CBlock& block, CBlockIndex* pindex, CCoinsViewCache& view,
+                     const Consensus::Params& params, BlockValidationState& state)
+{
+    AssertLockHeld(cs_main);
+    pindex->nPqTxCount = -1;
+    if (!PqActiveAfter(pindex->pprev, params)) {
+        pindex->nPqTxCount = 0;
+        return true;
+    }
+
+    const auto has_native_pq_output = [](const CTransaction& tx) {
+        return std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& out) {
+            // A wrapped PQ output cannot be recognised at creation: only its
+            // P2SH hash is visible. The spend-side coinstake ban covers it.
+            return IsPqWitnessScript(out.scriptPubKey);
+        });
+    };
+    if (has_native_pq_output(*block.vtx[0])) {
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-coinbase-output");
+    }
+    if (block.IsProofOfStake() && has_native_pq_output(*block.vtx[1])) {
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqmldsa-coinstake-output");
+    }
+
+    uint64_t pq_weight = 0;
+    uint32_t pq_count = 0;
+    std::map<uint256, const CTransaction*> earlier;
+    for (const CTransactionRef& tx_ref : block.vtx) {
+        const CTransaction& tx = *tx_ref;
+        bool is_pq = false;
+        if (!tx.IsCoinBase() && !tx.IsCoinStake()) {
+            for (const CTxIn& input : tx.vin) {
+                const auto created = earlier.find(input.prevout.hash);
+                if (created != earlier.end()) {
+                    if (input.prevout.n < created->second->vout.size()) {
+                        is_pq = IsPqMldsaSpend(created->second->vout[input.prevout.n], input);
+                    }
+                } else {
+                    is_pq = IsPqMldsaSpend(view.AccessCoin(input.prevout).out, input);
+                }
+                if (is_pq) break;
+            }
+        }
+        if (is_pq) {
+            pq_weight += GetTransactionWeight(tx);
+            ++pq_count;
+        }
+        earlier.emplace(tx.GetHash(), &tx);
+    }
+
+    if (params.pqCapMode == Consensus::PqCapMode::WEIGHT) {
+        if (pq_weight > params.pqCapWeight) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqcap-weight");
+        }
+    } else {
+        if (pq_count > params.pqCapCount) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqcap-count");
+        }
+        uint64_t history = 0;
+        if (!GetPqWindowCount(pindex->pprev, params.pqCapWindow - 1, params, history)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqcap-window-history");
+        }
+        if (history + pq_count > params.pqCapWindowMax) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pqcap-window");
+        }
+    }
+    pindex->nPqTxCount = pq_count;
+    return true;
+}
+
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& consensusparams) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     AssertLockHeld(cs_main);
 
@@ -2290,6 +2418,10 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     // verify that the view's current state corresponds to the previous block
     uint256 hashPrevBlock = pindex->pprev == nullptr ? uint256() : pindex->pprev->GetBlockHash();
     assert(hashPrevBlock == view.GetBestBlock());
+
+    if (!CheckPqCapBlock(block, pindex, view, chainparams.GetConsensus(), state)) {
+        return error("%s: PQ cap check failed: %s", __func__, state.ToString());
+    }
 
     nBlocksTotal++;
 

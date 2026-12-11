@@ -11,6 +11,19 @@
 
 namespace Consensus {
 
+enum class PqCapMode {
+    WEIGHT,
+    COUNT,
+};
+
+static constexpr uint64_t DEFAULT_PQ_CAP_WEIGHT = 400000;
+static constexpr uint32_t DEFAULT_PQ_CAP_COUNT = 4;
+static constexpr uint32_t DEFAULT_PQ_CAP_WINDOW = 24;
+static constexpr uint64_t DEFAULT_PQ_CAP_WINDOW_MAX = 48;
+static constexpr uint64_t MAX_PQ_CAP_WEIGHT = 4000000;
+static constexpr uint32_t MAX_PQ_CAP_WINDOW = 256;
+static constexpr uint64_t MAX_PQ_CAP_WINDOW_MAX = 1000000;
+
 enum DeploymentPos
 {
     DEPLOYMENT_TESTDUMMY,
@@ -87,6 +100,12 @@ struct Params {
      * script/interpreter.h). Zero enables no profile, so every PQ spend fails.
      */
     uint32_t pqEnabledProfiles{0};
+    /** PQ-classed transaction resource limits, active with DEPLOYMENT_PQ_MLDSA. */
+    PqCapMode pqCapMode{PqCapMode::WEIGHT};
+    uint64_t pqCapWeight{DEFAULT_PQ_CAP_WEIGHT};
+    uint32_t pqCapCount{DEFAULT_PQ_CAP_COUNT};
+    uint32_t pqCapWindow{DEFAULT_PQ_CAP_WINDOW};
+    uint64_t pqCapWindowMax{DEFAULT_PQ_CAP_WINDOW_MAX};
     /** Proof of work parameters */
     uint256 powLimit;
     bool fPowAllowMinDifficultyBlocks;

@@ -142,4 +142,8 @@ static const char* const DEFAULT_PQ_PROFILE = "mldsa65";
  */
 uint32_t ParsePqProfileArgs(const ArgsManager& args, const std::string& chain);
 
+/** Parse the regtest-only PQ cap options into chain consensus parameters. */
+void ParsePqCapArgs(const ArgsManager& args, const std::string& chain, Consensus::Params& params);
+const char* PqCapModeName(Consensus::PqCapMode mode);
+
 #endif // BITCOIN_CHAINPARAMS_H

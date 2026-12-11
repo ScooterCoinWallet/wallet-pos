@@ -1,0 +1,441 @@
+// Copyright (c) 2026 The ScooterCoin developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <chainparams.h>
+#include <chainparamsbase.h>
+#include <coins.h>
+#include <consensus/validation.h>
+#include <miner.h>
+#include <script/interpreter.h>
+#include <script/standard.h>
+#include <test/util/setup_common.h>
+#include <undo.h>
+#include <util/strencodings.h>
+#include <util/system.h>
+#include <validation.h>
+
+extern "C" {
+#include <oqs/sig.h>
+}
+
+#include <boost/test/unit_test.hpp>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr CAmount TEST_AMOUNT = 100000;
+
+CScript PqScript()
+{
+    return CScript() << OP_1 << std::vector<unsigned char>(32, 0x42);
+}
+
+CScript WrappedScript(const CScript& redeem)
+{
+    return CScript() << OP_HASH160 << ToByteVector(CScriptID(redeem)) << OP_EQUAL;
+}
+
+CScript WrappedScriptSig(const CScript& redeem)
+{
+    return CScript() << std::vector<unsigned char>(redeem.begin(), redeem.end());
+}
+
+CMutableTransaction Coinbase(const CScript& output = CScript() << OP_TRUE)
+{
+    CMutableTransaction tx;
+    tx.vin.resize(1);
+    tx.vout.emplace_back(TEST_AMOUNT, output);
+    return tx;
+}
+
+CMutableTransaction Spend(const COutPoint& outpoint, const CScript& script_sig = CScript())
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(outpoint, script_sig);
+    tx.vout.emplace_back(TEST_AMOUNT - 10000, CScript() << OP_TRUE);
+    return tx;
+}
+
+CBlock MakeBlock(const std::vector<CMutableTransaction>& transactions, const CScript& coinbase_output = CScript() << OP_TRUE)
+{
+    CBlock block;
+    block.vtx.push_back(MakeTransactionRef(Coinbase(coinbase_output)));
+    for (const auto& tx : transactions) block.vtx.push_back(MakeTransactionRef(tx));
+    return block;
+}
+
+CBlockIndex MakeIndex(CBlockIndex* previous)
+{
+    CBlockIndex index;
+    index.pprev = previous;
+    index.nHeight = previous ? previous->nHeight + 1 : 0;
+    index.nTime = previous ? previous->nTime + 1 : 1;
+    return index;
+}
+
+void AddTestCoin(CCoinsViewCache& view, const COutPoint& outpoint, const CScript& script, CAmount amount = TEST_AMOUNT)
+{
+    view.AddCoin(outpoint, Coin(CTxOut(amount, script), 1, false, false), false);
+}
+
+struct PqCapTestingSetup : RegTestingSetup {
+    Consensus::Params ActiveParams() const
+    {
+        Consensus::Params params = Params().GetConsensus();
+        params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+        params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        return params;
+    }
+
+    bool CheckCap(const CBlock& block, CBlockIndex& index, CCoinsViewCache& view,
+                  const Consensus::Params& params, const std::string& expected_reason = "")
+    {
+        BlockValidationState state;
+        const bool valid = CheckPqCapBlock(block, &index, view, params, state);
+        BOOST_CHECK_EQUAL(valid, expected_reason.empty());
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), expected_reason);
+        return valid;
+    }
+};
+
+struct OqsSigDeleter {
+    void operator()(OQS_SIG* sig) const { OQS_SIG_free(sig); }
+};
+
+struct TestKey {
+    const PqProfile* profile;
+    std::vector<unsigned char> pubkey;
+    std::vector<unsigned char> secret;
+    CScript script;
+};
+
+TestKey MakeTestKey()
+{
+    const PqProfile* profile = GetPqProfile(PQ_PROFILE_ID_MLDSA65);
+    BOOST_REQUIRE(profile != nullptr);
+    std::unique_ptr<OQS_SIG, OqsSigDeleter> sig(OQS_SIG_new(profile->algorithm));
+    BOOST_REQUIRE(sig != nullptr);
+    TestKey key{profile, std::vector<unsigned char>(sig->length_public_key),
+                std::vector<unsigned char>(sig->length_secret_key), CScript()};
+    BOOST_REQUIRE_EQUAL(OQS_SIG_keypair(sig.get(), key.pubkey.data(), key.secret.data()), OQS_SUCCESS);
+    key.script = CScript() << OP_1 << PqProgram(profile->id, key.pubkey);
+    return key;
+}
+
+CMutableTransaction SignedPqSpend(const COutPoint& outpoint, CAmount amount, const TestKey& key)
+{
+    CMutableTransaction tx = Spend(outpoint);
+    const uint256 bip143 = SignatureHash(key.script, tx, 0, SIGHASH_ALL, amount, SigVersion::WITNESS_V0);
+    const uint256 sighash = PqSignatureHash(key.profile->id, bip143);
+    std::unique_ptr<OQS_SIG, OqsSigDeleter> sig(OQS_SIG_new(key.profile->algorithm));
+    BOOST_REQUIRE(sig != nullptr);
+    std::vector<unsigned char> signature(sig->length_signature);
+    size_t signature_size = 0;
+    BOOST_REQUIRE_EQUAL(OQS_SIG_sign(sig.get(), signature.data(), &signature_size,
+                                     sighash.begin(), sighash.size(), key.secret.data()), OQS_SUCCESS);
+    BOOST_REQUIRE_EQUAL(signature_size, signature.size());
+    tx.vin[0].scriptWitness.stack = {{key.profile->id}, key.pubkey, signature};
+    return tx;
+}
+
+std::unique_ptr<const CChainParams> ActiveChainParams(uint64_t weight, const std::string& mode = "weight")
+{
+    gArgs.ForceSetArg("-vbparams", "pqmldsa:-1:-1");
+    gArgs.ForceSetArg("-pqcap", mode);
+    gArgs.ForceSetArg("-pqcapweight", strprintf("%d", weight));
+    gArgs.ForceSetArg("-pqcapcount", "2");
+    gArgs.ForceSetArg("-pqcapwindow", "1");
+    gArgs.ForceSetArg("-pqcapwindowmax", "2");
+    auto params = CreateChainParams(CBaseChainParams::REGTEST);
+    gArgs.ForceSetArg("-vbparams", "pqmldsa:0:9223372036854775807");
+    gArgs.ForceSetArg("-pqcap", "weight");
+    gArgs.ForceSetArg("-pqcapweight", "400000");
+    gArgs.ForceSetArg("-pqcapcount", "4");
+    gArgs.ForceSetArg("-pqcapwindow", "24");
+    gArgs.ForceSetArg("-pqcapwindowmax", "48");
+    return params;
+}
+
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(pq_cap_tests, PqCapTestingSetup)
+
+BOOST_AUTO_TEST_CASE(option_parsing)
+{
+    Consensus::Params params{};
+    ArgsManager args;
+    ParsePqCapArgs(args, CBaseChainParams::REGTEST, params);
+    BOOST_CHECK(params.pqCapMode == Consensus::PqCapMode::WEIGHT);
+    BOOST_CHECK_EQUAL(params.pqCapWeight, 400000);
+    BOOST_CHECK_EQUAL(params.pqCapCount, 4);
+    BOOST_CHECK_EQUAL(params.pqCapWindow, 24);
+    BOOST_CHECK_EQUAL(params.pqCapWindowMax, 48);
+
+    args.ForceSetArg("-pqcap", "count");
+    args.ForceSetArg("-pqcapweight", "1");
+    args.ForceSetArg("-pqcapcount", "2");
+    args.ForceSetArg("-pqcapwindow", "3");
+    args.ForceSetArg("-pqcapwindowmax", "4");
+    ParsePqCapArgs(args, CBaseChainParams::REGTEST, params);
+    BOOST_CHECK(params.pqCapMode == Consensus::PqCapMode::COUNT);
+    BOOST_CHECK_EQUAL(params.pqCapWeight, 1);
+    BOOST_CHECK_EQUAL(params.pqCapCount, 2);
+    BOOST_CHECK_EQUAL(params.pqCapWindow, 3);
+    BOOST_CHECK_EQUAL(params.pqCapWindowMax, 4);
+    BOOST_CHECK_THROW(ParsePqCapArgs(args, CBaseChainParams::MAIN, params), std::runtime_error);
+
+    const std::vector<std::pair<std::string, std::string>> invalid = {
+        {"-pqcap", "bogus"}, {"-pqcapweight", "0"}, {"-pqcapweight", "4000001"},
+        {"-pqcapweight", "abc"}, {"-pqcapcount", "1"}, {"-pqcapcount", "5"},
+        {"-pqcapwindow", "0"}, {"-pqcapwindow", "257"},
+        {"-pqcapwindowmax", "0"}, {"-pqcapwindowmax", "1000001"},
+    };
+    for (const auto& option : invalid) {
+        Consensus::Params candidate{};
+        ArgsManager bad;
+        bad.ForceSetArg(option.first, option.second);
+        BOOST_CHECK_THROW(ParsePqCapArgs(bad, CBaseChainParams::REGTEST, candidate), std::runtime_error);
+    }
+    {
+        Consensus::Params candidate{};
+        ArgsManager bad;
+        bad.ForceSetArg("-pqcapwindowmax", "3");
+        BOOST_CHECK_THROW(ParsePqCapArgs(bad, CBaseChainParams::REGTEST, candidate), std::runtime_error);
+    }
+    {
+        Consensus::Params candidate{};
+        ArgsManager repeated;
+        repeated.AddArg("-pqcap=", "", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+        const char* argv[] = {"test", "-pqcap=weight", "-pqcap=count"};
+        std::string error;
+        BOOST_REQUIRE(repeated.ParseParameters(3, argv, error));
+        BOOST_CHECK_THROW(ParsePqCapArgs(repeated, CBaseChainParams::REGTEST, candidate), std::runtime_error);
+    }
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().pqCapWeight, 400000);
+}
+
+BOOST_AUTO_TEST_CASE(weight_exact_boundary)
+{
+    Consensus::Params params = ActiveParams();
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint outpoint(uint256S("01"), 0);
+    AddTestCoin(view, outpoint, PqScript());
+    const CBlock block = MakeBlock({Spend(outpoint)});
+    params.pqCapWeight = GetTransactionWeight(*block.vtx[1]);
+    CBlockIndex index = MakeIndex(::ChainActive().Tip());
+    BOOST_CHECK(CheckCap(block, index, view, params));
+    BOOST_CHECK_EQUAL(index.nPqTxCount, 1);
+    --params.pqCapWeight;
+    BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqcap-weight"));
+}
+
+BOOST_AUTO_TEST_CASE(count_and_window_boundaries)
+{
+    Consensus::Params params = ActiveParams();
+    params.pqCapMode = Consensus::PqCapMode::COUNT;
+    params.pqCapCount = 2;
+    params.pqCapWindow = 3;
+    params.pqCapWindowMax = 4;
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    std::vector<CMutableTransaction> spends;
+    for (int i = 1; i <= 3; ++i) {
+        const COutPoint outpoint(uint256S(strprintf("%02d", i)), 0);
+        AddTestCoin(view, outpoint, PqScript());
+        spends.push_back(Spend(outpoint));
+    }
+    CBlockIndex history[2];
+    history[0] = MakeIndex(::ChainActive().Tip());
+    history[1] = MakeIndex(&history[0]);
+    history[0].nPqTxCount = 1;
+    history[1].nPqTxCount = 1;
+    CBlockIndex index = MakeIndex(&history[1]);
+    BOOST_CHECK(CheckCap(MakeBlock({spends[0], spends[1]}), index, view, params));
+    params.pqCapWindowMax = 3;
+    BOOST_CHECK(!CheckCap(MakeBlock({spends[0], spends[1]}), index, view, params, "bad-pqcap-window"));
+    params.pqCapWindowMax = 4;
+    BOOST_CHECK(!CheckCap(MakeBlock(spends), index, view, params, "bad-pqcap-count"));
+
+    history[0].nPqTxCount = 2;
+    uint64_t window = 0;
+    BOOST_CHECK(GetPqWindowCount(&history[1], 2, params, window));
+    BOOST_CHECK_EQUAL(window, 3);
+    BOOST_CHECK(GetPqWindowCount(&history[1], 1, params, window));
+    BOOST_CHECK_EQUAL(window, 1);
+}
+
+BOOST_AUTO_TEST_CASE(classification_and_same_block_inputs)
+{
+    Consensus::Params params = ActiveParams();
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint classical(uint256S("11"), 0);
+    const COutPoint native(uint256S("12"), 0);
+    const COutPoint wrapped(uint256S("13"), 0);
+    AddTestCoin(view, classical, CScript() << OP_TRUE);
+    AddTestCoin(view, native, PqScript());
+    AddTestCoin(view, wrapped, WrappedScript(PqScript()));
+
+    CMutableTransaction mixed = Spend(native);
+    mixed.vin.emplace_back(classical);
+    CBlock block = MakeBlock({mixed});
+    params.pqCapWeight = GetTransactionWeight(*block.vtx[1]);
+    CBlockIndex index = MakeIndex(::ChainActive().Tip());
+    BOOST_CHECK(CheckCap(block, index, view, params));
+    --params.pqCapWeight;
+    BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqcap-weight"));
+
+    CMutableTransaction funding = Spend(classical);
+    funding.vout[0].scriptPubKey = PqScript();
+    params.pqCapWeight = 1;
+    BOOST_CHECK(CheckCap(MakeBlock({funding}), index, view, params));
+
+    CMutableTransaction wrapped_spend = Spend(wrapped, WrappedScriptSig(PqScript()));
+    block = MakeBlock({wrapped_spend});
+    params.pqCapWeight = GetTransactionWeight(*block.vtx[1]);
+    BOOST_CHECK(CheckCap(block, index, view, params));
+    --params.pqCapWeight;
+    BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqcap-weight"));
+
+    CMutableTransaction same_block_spend = Spend(COutPoint(funding.GetHash(), 0));
+    block = MakeBlock({funding, same_block_spend});
+    params.pqCapWeight = GetTransactionWeight(*block.vtx[2]);
+    BOOST_CHECK(CheckCap(block, index, view, params));
+    --params.pqCapWeight;
+    BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqcap-weight"));
+
+    CBlockUndo undo;
+    undo.vtxundo.resize(2);
+    undo.vtxundo[0].vprevout.emplace_back(CTxOut(TEST_AMOUNT, CScript() << OP_TRUE), 1, false, false);
+    undo.vtxundo[1].vprevout.emplace_back(funding.vout[0], 1, false, false);
+    uint32_t reconstructed = 0;
+    BOOST_CHECK(RecomputePqTxCount(block, undo, reconstructed));
+    BOOST_CHECK_EQUAL(reconstructed, 1);
+}
+
+BOOST_AUTO_TEST_CASE(coinbase_and_coinstake_output_bans)
+{
+    Consensus::Params params = ActiveParams();
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    CBlockIndex index = MakeIndex(::ChainActive().Tip());
+    BOOST_CHECK(!CheckCap(MakeBlock({}, PqScript()), index, view, params, "bad-pqmldsa-coinbase-output"));
+
+    const COutPoint classical(uint256S("21"), 0);
+    AddTestCoin(view, classical, CScript() << OP_TRUE);
+    CMutableTransaction coinstake = Spend(classical);
+    coinstake.vout.clear();
+    coinstake.vout.emplace_back();
+    coinstake.vout[0].SetEmpty();
+    coinstake.vout.emplace_back(TEST_AMOUNT, PqScript());
+    CBlock block = MakeBlock({coinstake});
+    block.prevoutStake = classical;
+    BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqmldsa-coinstake-output"));
+}
+
+BOOST_AUTO_TEST_CASE(inactive_before_activation)
+{
+    Consensus::Params params = Params().GetConsensus();
+    params.pqCapWeight = 1;
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint outpoint(uint256S("31"), 0);
+    AddTestCoin(view, outpoint, PqScript());
+    CBlockIndex index = MakeIndex(::ChainActive().Tip());
+    BOOST_CHECK(CheckCap(MakeBlock({Spend(outpoint)}), index, view, params));
+    BOOST_CHECK_EQUAL(index.nPqTxCount, 0);
+}
+
+BOOST_AUTO_TEST_CASE(window_reorg_branch)
+{
+    Consensus::Params params = ActiveParams();
+    params.pqCapMode = Consensus::PqCapMode::COUNT;
+    params.pqCapCount = 2;
+    params.pqCapWindow = 3;
+    params.pqCapWindowMax = 2;
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint outpoint(uint256S("41"), 0);
+    AddTestCoin(view, outpoint, PqScript());
+
+    CBlockIndex disconnected[2];
+    disconnected[0] = MakeIndex(::ChainActive().Tip());
+    disconnected[1] = MakeIndex(&disconnected[0]);
+    disconnected[0].nPqTxCount = 2;
+    disconnected[1].nPqTxCount = 2;
+    CBlockIndex old_candidate = MakeIndex(&disconnected[1]);
+    BOOST_CHECK(!CheckCap(MakeBlock({Spend(outpoint)}), old_candidate, view, params, "bad-pqcap-window"));
+
+    CBlockIndex replacement[2];
+    replacement[0] = MakeIndex(::ChainActive().Tip());
+    replacement[1] = MakeIndex(&replacement[0]);
+    replacement[0].nPqTxCount = 0;
+    replacement[1].nPqTxCount = 0;
+    CBlockIndex new_candidate = MakeIndex(&replacement[1]);
+    BOOST_CHECK(CheckCap(MakeBlock({Spend(outpoint)}), new_candidate, view, params));
+    uint64_t window = 0;
+    BOOST_CHECK(GetPqWindowCount(&replacement[1], 2, params, window));
+    BOOST_CHECK_EQUAL(window, 0);
+}
+
+BOOST_AUTO_TEST_CASE(assembler_skips_over_cap_packages)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const TestKey key = MakeTestKey();
+    std::vector<CMutableTransaction> spends;
+    for (int i = 0; i < 2; ++i) {
+        const COutPoint outpoint(uint256S(strprintf("5%d", i)), 0);
+        AddTestCoin(::ChainstateActive().CoinsTip(), outpoint, key.script);
+        spends.push_back(SignedPqSpend(outpoint, TEST_AMOUNT, key));
+    }
+    TestMemPoolEntryHelper entry;
+    for (const auto& tx : spends) {
+        m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(tx));
+    }
+    const auto chainparams = ActiveChainParams(GetTransactionWeight(spends[0]));
+    std::unique_ptr<CBlockTemplate> block = BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK_EQUAL(block->block.vtx.size(), 2);
+
+    m_node.mempool->clear();
+    const COutPoint classical(uint256S("60"), 0);
+    AddTestCoin(::ChainstateActive().CoinsTip(), classical, CScript() << OP_TRUE);
+    CMutableTransaction parent = Spend(classical);
+    parent.vout[0].nValue = TEST_AMOUNT;
+    parent.vout[0].scriptPubKey = key.script;
+    CMutableTransaction child = SignedPqSpend(COutPoint(parent.GetHash(), 0), TEST_AMOUNT, key);
+    m_node.mempool->addUnchecked(entry.Fee(0).Time(GetTime()).FromTx(parent));
+    m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(child));
+    const auto package_params = ActiveChainParams(GetTransactionWeight(child) - 1);
+    block = BlockAssembler(*m_node.mempool, *package_params).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK_EQUAL(block->block.vtx.size(), 1);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_count_and_window_skip)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+    const TestKey key = MakeTestKey();
+    TestMemPoolEntryHelper entry;
+    for (int i = 0; i < 3; ++i) {
+        const COutPoint outpoint(uint256S(strprintf("7%d", i)), 0);
+        AddTestCoin(::ChainstateActive().CoinsTip(), outpoint, key.script);
+        CMutableTransaction tx = SignedPqSpend(outpoint, TEST_AMOUNT, key);
+        m_node.mempool->addUnchecked(entry.Fee(10000).Time(GetTime()).FromTx(tx));
+    }
+    const auto chainparams = ActiveChainParams(400000, "count");
+    std::unique_ptr<CBlockTemplate> block = BlockAssembler(*m_node.mempool, *chainparams).CreateNewBlock(CScript() << OP_TRUE);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK_EQUAL(block->block.vtx.size(), 3);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_SUITE_END()

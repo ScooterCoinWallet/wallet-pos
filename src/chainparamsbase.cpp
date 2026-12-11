@@ -22,6 +22,11 @@ void SetupChainParamsBaseOptions()
                  "This is intended for regression testing tools and app development. Equivalent to -chain=regtest.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     gArgs.AddArg("-segwitheight=<n>", "Set the activation height of segwit. -1 to disable. (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     gArgs.AddArg("-pqprofile=<profile>", "Enable only this PQ witness profile once the pqmldsa deployment is active. Allowed values: mldsa65, mldsa44 (default: mldsa65, regtest-only). The selected profile is locked to the regtest datadir after first start; use a fresh datadir or -reindex to change it", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    gArgs.AddArg("-pqcap=<mode>", "Limit PQ-classed transactions by block weight or by count plus sliding window. Allowed values: weight, count (default: weight, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    gArgs.AddArg("-pqcapweight=<wu>", "Maximum total weight of PQ-classed transactions per block in weight mode: 1..4000000 (default: 400000, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    gArgs.AddArg("-pqcapcount=<n>", "Maximum PQ-classed transactions per block in count mode: 2..4 (default: 4, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    gArgs.AddArg("-pqcapwindow=<blocks>", "Sliding window length including the candidate block in count mode: 1..256 (default: 24, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    gArgs.AddArg("-pqcapwindowmax=<n>", "Maximum PQ-classed transactions in the sliding window in count mode: 1..1000000 and at least -pqcapcount (default: 48, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     gArgs.AddArg("-testnet", "Use the test chain. Equivalent to -chain=test.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     gArgs.AddArg("-vbparams=deployment:start:end", "Use given start/end times for specified version bits deployment (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
 }

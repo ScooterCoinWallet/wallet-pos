@@ -142,8 +142,17 @@ extern RecursiveMutex cs_main;
 
 // Call under the same chain lock used to construct and submit a wallet transaction.
 bool IsPqMldsaActive() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+bool IsPqMldsaActiveAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 /** Classify native and revealed P2SH-wrapped PQ inputs, including coinstake. */
 bool IsPqMldsaSpend(const CTxOut& prevout, const CTxIn& input);
+/** Enforce PQ output bans and the selected per-block/window resource cap. */
+bool CheckPqCapBlock(const CBlock& block, CBlockIndex* pindex, CCoinsViewCache& view,
+                     const Consensus::Params& params, BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Sum at most max_blocks branch-local counts, reconstructing unknown counts from disk. */
+bool GetPqWindowCount(CBlockIndex* tip, uint32_t max_blocks, const Consensus::Params& params,
+                      uint64_t& count) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Reconstruct one block's count using undo prevouts and earlier same-block outputs. */
+bool RecomputePqTxCount(const CBlock& block, const CBlockUndo& undo, uint32_t& count);
 extern CBlockPolicyEstimator feeEstimator;
 extern CTxMemPool mempool;
 typedef std::unordered_map<uint256, CBlockIndex*, BlockHasher> BlockMap;

@@ -1282,6 +1282,13 @@ static void BIP9SoftForkDescPushBack(UniValue& softforks, const std::string &nam
             profiles.push_back(entry);
         }
         rv.pushKV("pq_profiles", profiles);
+        UniValue cap(UniValue::VOBJ);
+        cap.pushKV("mode", PqCapModeName(consensusParams.pqCapMode));
+        cap.pushKV("weight_limit", consensusParams.pqCapWeight);
+        cap.pushKV("count_limit", (uint64_t)consensusParams.pqCapCount);
+        cap.pushKV("window", (uint64_t)consensusParams.pqCapWindow);
+        cap.pushKV("window_max", consensusParams.pqCapWindowMax);
+        rv.pushKV("pq_cap", cap);
     }
 
     softforks.pushKV(name, rv);
@@ -1342,6 +1349,14 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
                                         {RPCResult::Type::NUM, "pubkey_size", "exact public key length in bytes"},
                                         {RPCResult::Type::NUM, "signature_size", "exact signature length in bytes"},
                                     }},
+                                }},
+                                {RPCResult::Type::OBJ, "pq_cap", "PQ-classed transaction cap (only for \"pqmldsa\")",
+                                {
+                                    {RPCResult::Type::STR, "mode", "cap mode: weight or count"},
+                                    {RPCResult::Type::NUM, "weight_limit", "maximum PQ transaction weight per block"},
+                                    {RPCResult::Type::NUM, "count_limit", "maximum PQ transactions per block in count mode"},
+                                    {RPCResult::Type::NUM, "window", "sliding window length including the candidate block"},
+                                    {RPCResult::Type::NUM, "window_max", "maximum PQ transactions in the sliding window"},
                                 }},
                             }},
                         }},

@@ -160,6 +160,14 @@ private:
     CAmount nFees;
     CTxMemPool::setEntries inBlock;
 
+    // PQ cap state for the candidate block. The window count includes history
+    // and selected transactions; weight/count are candidate-local totals.
+    bool pqCapActive;
+    bool pqWindowValid;
+    uint64_t nPqWeight;
+    uint32_t nPqCount;
+    uint64_t nPqWindowCount;
+
     // Chain context for the block
     int nHeight;
     int64_t nLockTimeCutoff;
@@ -205,6 +213,9 @@ private:
       * These checks should always succeed, and they're here
       * only as an extra check in case of suboptimal node configuration */
     bool TestPackageTransactions(const CTxMemPool::setEntries& package);
+    /** Check the whole package atomically against the active PQ cap. */
+    bool TestPackagePq(const CTxMemPool::setEntries& package, CCoinsViewCache& view,
+                       uint64_t& package_weight, uint32_t& package_count) const;
     /** Return true if given transaction from mapTx has already been evaluated,
       * or if the transaction's cached data in mapTx is incorrect. */
     bool SkipMapTxEntry(CTxMemPool::txiter it, indexed_modified_transaction_set& mapModifiedTx, CTxMemPool::setEntries& failedTx) EXCLUSIVE_LOCKS_REQUIRED(m_mempool.cs);

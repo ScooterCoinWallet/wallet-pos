@@ -38,6 +38,44 @@ FastRandomContext g_insecure_rand_ctx;
 /** Random context to get unique temp data dirs. Separate from g_insecure_rand_ctx, which can be seeded from a const env var */
 static FastRandomContext g_insecure_rand_ctx_temp_path;
 
+namespace {
+
+/** Test-only access to the forced-settings layer without changing ArgsManager's public API. */
+class TestArgsManagerAccess : public ArgsManager
+{
+public:
+    static std::map<std::string, util::SettingsValue> GetForcedSettings(ArgsManager& args)
+    {
+        LOCK(args.*(&TestArgsManagerAccess::cs_args));
+        return (args.*(&TestArgsManagerAccess::m_settings)).forced_settings;
+    }
+
+    static void SetForcedSettings(ArgsManager& args, const std::map<std::string, util::SettingsValue>& settings)
+    {
+        LOCK(args.*(&TestArgsManagerAccess::cs_args));
+        (args.*(&TestArgsManagerAccess::m_settings)).forced_settings = settings;
+    }
+};
+
+} // namespace
+
+GlobalForcedArgsGuard::GlobalForcedArgsGuard()
+    : m_saved_forced_settings{TestArgsManagerAccess::GetForcedSettings(gArgs)}
+{
+}
+
+GlobalForcedArgsGuard::~GlobalForcedArgsGuard()
+{
+    Restore();
+}
+
+void GlobalForcedArgsGuard::Restore()
+{
+    if (!m_active) return;
+    TestArgsManagerAccess::SetForcedSettings(gArgs, m_saved_forced_settings);
+    m_active = false;
+}
+
 /** Return the unsigned from the environment var if available, otherwise 0 */
 static uint256 GetUintFromEnv(const std::string& env_name)
 {

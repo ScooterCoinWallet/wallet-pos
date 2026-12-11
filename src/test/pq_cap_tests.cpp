@@ -150,20 +150,14 @@ CMutableTransaction SignedPqSpend(const COutPoint& outpoint, CAmount amount, con
 std::unique_ptr<const CChainParams> ActiveChainParams(uint64_t weight, const std::string& mode = "weight",
                                                        uint32_t window = 1, uint64_t window_max = 2)
 {
+    GlobalForcedArgsGuard args_guard;
     gArgs.ForceSetArg("-vbparams", "pqmldsa:-1:-1");
     gArgs.ForceSetArg("-pqcap", mode);
     gArgs.ForceSetArg("-pqcapweight", strprintf("%d", weight));
     gArgs.ForceSetArg("-pqcapcount", "2");
     gArgs.ForceSetArg("-pqcapwindow", strprintf("%d", window));
     gArgs.ForceSetArg("-pqcapwindowmax", strprintf("%d", window_max));
-    auto params = CreateChainParams(CBaseChainParams::REGTEST);
-    gArgs.ForceSetArg("-vbparams", "pqmldsa:0:9223372036854775807");
-    gArgs.ForceSetArg("-pqcap", "weight");
-    gArgs.ForceSetArg("-pqcapweight", "400000");
-    gArgs.ForceSetArg("-pqcapcount", "4");
-    gArgs.ForceSetArg("-pqcapwindow", "24");
-    gArgs.ForceSetArg("-pqcapwindowmax", "48");
-    return params;
+    return CreateChainParams(CBaseChainParams::REGTEST);
 }
 
 CBlockIndex* ProcessEmptyBlock(const CChainParams& chainparams, int tag)
@@ -211,6 +205,21 @@ BOOST_AUTO_TEST_CASE(test_mempool_entry_helper_pq_flag)
     BOOST_CHECK(!entry.FromTx(tx).IsPq());
     BOOST_CHECK(entry.Pq(true).FromTx(tx).IsPq());
     BOOST_CHECK(!entry.Pq(false).FromTx(tx).IsPq());
+}
+
+BOOST_AUTO_TEST_CASE(forced_argument_guard_restores_previous_state)
+{
+    GlobalForcedArgsGuard outer_guard;
+    gArgs.ForceSetArg("-pqcapweight", "123");
+    {
+        GlobalForcedArgsGuard inner_guard;
+        gArgs.ForceSetArg("-pqcapweight", "456");
+        gArgs.ForceSetArg("-pqcap", "count");
+        BOOST_CHECK_EQUAL(gArgs.GetArg("-pqcapweight", ""), "456");
+        BOOST_CHECK_EQUAL(gArgs.GetArg("-pqcap", ""), "count");
+    }
+    BOOST_CHECK_EQUAL(gArgs.GetArg("-pqcapweight", ""), "123");
+    BOOST_CHECK(!gArgs.IsArgSet("-pqcap"));
 }
 
 BOOST_AUTO_TEST_CASE(option_parsing)

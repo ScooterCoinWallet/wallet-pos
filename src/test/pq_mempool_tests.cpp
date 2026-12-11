@@ -105,6 +105,8 @@ CTxMemPoolEntry MakeEntry(const CMutableTransaction& tx, CAmount fee, bool is_pq
 }
 
 struct PqMempoolTestingSetup : RegTestingSetup {
+    GlobalForcedArgsGuard args_guard;
+
     PqMempoolTestingSetup()
     {
         SelectActiveParams(400000);
@@ -115,9 +117,7 @@ struct PqMempoolTestingSetup : RegTestingSetup {
     ~PqMempoolTestingSetup()
     {
         ::mempool.clear();
-        gArgs.ForceSetArg("-vbparams", "pqmldsa:0:9223372036854775807");
-        gArgs.ForceSetArg("-pqcapweight", "400000");
-        gArgs.ForceSetArg("-maxpqmempool", "8");
+        args_guard.Restore();
         SelectParams(CBaseChainParams::REGTEST);
         versionbitscache.Clear();
         SetMockTime(0);

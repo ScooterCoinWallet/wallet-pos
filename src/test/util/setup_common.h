@@ -14,7 +14,9 @@
 #include <scheduler.h>
 #include <txmempool.h>
 #include <util/string.h>
+#include <util/system.h>
 
+#include <map>
 #include <type_traits>
 
 #include <boost/thread.hpp>
@@ -42,6 +44,23 @@ extern FastRandomContext g_insecure_rand_ctx;
  * Flag to make GetRand in random.h return the same number
  */
 extern bool g_mock_deterministic_tests;
+
+/** Restore every process-wide forced argument when a test scope exits. */
+class GlobalForcedArgsGuard
+{
+public:
+    GlobalForcedArgsGuard();
+    ~GlobalForcedArgsGuard();
+
+    GlobalForcedArgsGuard(const GlobalForcedArgsGuard&) = delete;
+    GlobalForcedArgsGuard& operator=(const GlobalForcedArgsGuard&) = delete;
+
+    void Restore();
+
+private:
+    std::map<std::string, util::SettingsValue> m_saved_forced_settings;
+    bool m_active{true};
+};
 
 enum class SeedRand {
     ZEROS, //!< Seed with a compile time constant of zeros

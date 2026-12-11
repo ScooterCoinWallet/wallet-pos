@@ -17,17 +17,20 @@ values. It is not a mainnet activation recommendation by itself.
 
 ## Method and traceability
 
-- Implementation measured: commit `ba0d9cbf4701887e6676c4ec6d2e87447fe51287`.
+- Final P implementation measured: commit `288003fda37e3cc9e260c2be66f2be878c543241`.
+  Capacity rows are retained from J3: the later assembler diff only changes the
+  unreadable-count-history case from skipping PQ packages to returning no
+  template; it does not change package selection or any capacity formula.
 - `pq_cap_measure.py` fills a real mempool, takes the transaction selection from
   `getblocktemplate`, and builds a fully validated synthetic PoS block from that
   exact selection. It then independently checks every block against the active
   weight/count/window rule and against the capacity formula.
 - Capacity rows come from `CAPACITY` JSON records in `final-capacity.log`.
-- Reorg rows come from `REORG` records in `final-reorg.log`. Wall time is the
-  median and inclusive range of three invalidate/reconsider cycles. `blk/rev`
-  counts are actual `openat` calls recorded with `strace`.
+- Reorg rows come from `REORG` records in the four `candidate-reorg-*.log` chunks.
+  Wall time is the median and inclusive range of three invalidate/reconsider
+  cycles. `blk/rev` counts are actual `openat` calls recorded with `strace`.
 - Sync and restart rows come from `SYNC` and `RESTART` records in
-  `final-sync-weight.log` and `final-sync-count.log`. A fresh node syncs 300
+  `candidate-sync-weight.log` and `candidate-sync-count.log`. A fresh node syncs 300
   consecutive immediate-full-cap PQ blocks over loopback. Three fresh datadirs
   and three traced restarts are used per variant.
 - Cold block-validation rows are `- Connect block` and `- Verify ... txins`
@@ -35,12 +38,27 @@ values. It is not a mainnet activation recommendation by itself.
   syncs use the same runner with `--sync-profile mldsa44`. Mempool/reconnect
   timings are not used as cold verification numbers because the
   transaction-wide `scriptExecutionCache` can reuse earlier successful checks.
+- Worst-case rows come from `WORSTCASE-FIXTURE`, `WORSTCASE` and
+  `WORSTCASE-SUMMARY` records in `candidate-worstcase.log`. Each shape is
+  synced by three fresh processes/datadirs. The source block is already
+  confirmed and its mempool is empty before each fresh node connects, so the
+  target transactions cannot enter the fresh mempool or warm its process-local
+  script cache. `-persistmempool=0` is also set. RPC and independent raw-byte
+  serialization must agree on transaction and block weight; k+1 must be
+  rejected as `tx-size` while k remains standard.
 - Target-day and migration values are calculations from the measured capacity:
   576 target blocks/day, `day_capacity = sustained_inputs_per_block * 576`, and
   `days = ceil(outputs / sustained_inputs_per_block) * 150 / 86400`.
-- Timed runs read the one-minute load average before and after. A run above 2
-  is repeated up to three times. Rows still above 2 are explicitly marked
-  **UNDER LOAD** and must not be treated as clean microbenchmarks.
+- Before a timed attempt, the refreshed runner waits in a bounded loop for the
+  one-minute load average to reach at most 1.5. It reads load before and after;
+  a run above 2 is repeated up to three times. Rows still above 2 are
+  explicitly marked **UNDER LOAD** and are not clean microbenchmarks. All
+  refreshed tables below passed the load check without an UNDER LOAD row.
+
+This refresh replaces every J3 timing marked UNDER LOAD with a new measurement
+on the final candidate. It also replaces the maximal-count-block formula
+estimate with actual cold blocks. The capacity and migration tables are
+unchanged for the reason given above.
 
 Machine: AMD Ryzen Threadripper 1920X, x86_64, WSL2, eight logical CPUs exposed;
 daemon script threads `-par=1`. Only this one CPU architecture was available.
@@ -125,22 +143,22 @@ much larger full-cap blocks, not by window work.
 
 | Profile | Variant | D | Disconnect wall ms | Reconnect wall ms | blk/rev opens | Max load |
 |---|---|---:|---:|---:|---:|---:|
-| ML-DSA-44 | W | 1 | 136.65 [132.35, 138.24] | 30.94 [26.03, 34.35] | 2/1 | 1.83 |
-| ML-DSA-44 | W | 6 | 903.59 [709.37, 941.39] | 177.36 [140.65, 204.72] | 12/6 | 1.83 |
-| ML-DSA-44 | W | 24 | 1583.98 [1471.52, 1589.07] | 743.41 [626.64, 758.34] | 48/24 | 1.86 |
-| ML-DSA-44 | W | 25 | 1455.61 [1349.25, 1655.29] | 701.99 [657.62, 726.75] | 50/25 | 1.95 |
-| ML-DSA-44 | C N=4 | 1 | 14.30 [12.99, 17.75] | 14.65 [11.83, 15.53] | 2/1 | 2.04 UNDER LOAD |
-| ML-DSA-44 | C N=4 | 6 | 33.56 [29.19, 41.54] | 44.74 [38.87, 49.15] | 12/6 | 2.04 UNDER LOAD |
-| ML-DSA-44 | C N=4 | 24 | 127.48 [115.23, 130.19] | 173.89 [169.80, 190.79] | 48/24 | 2.11 UNDER LOAD |
-| ML-DSA-44 | C N=4 | 25 | 118.49 [114.91, 133.77] | 173.44 [169.81, 176.21] | 50/25 | 2.11 UNDER LOAD |
-| ML-DSA-65 | W | 1 | 116.60 [107.90, 137.57] | 29.76 [29.69, 86.02] | 2/1 | 2.45 UNDER LOAD |
-| ML-DSA-65 | W | 6 | 659.45 [614.93, 832.11] | 150.99 [142.79, 195.19] | 12/6 | 2.45 UNDER LOAD |
-| ML-DSA-65 | W | 24 | 1817.49 [1512.59, 1893.77] | 789.58 [626.31, 800.28] | 48/24 | 2.30 UNDER LOAD |
-| ML-DSA-65 | W | 25 | 1566.89 [1423.22, 1700.16] | 795.36 [698.23, 986.27] | 50/25 | 2.22 UNDER LOAD |
-| ML-DSA-65 | C N=4 | 1 | 18.31 [16.64, 22.37] | 16.66 [13.93, 18.37] | 2/1 | 2.28 UNDER LOAD |
-| ML-DSA-65 | C N=4 | 6 | 47.36 [32.78, 50.17] | 67.78 [40.93, 74.50] | 12/6 | 2.28 UNDER LOAD |
-| ML-DSA-65 | C N=4 | 24 | 154.53 [118.78, 162.61] | 203.45 [165.16, 209.24] | 48/24 | 2.34 UNDER LOAD |
-| ML-DSA-65 | C N=4 | 25 | 182.88 [158.02, 183.50] | 261.21 [241.74, 264.70] | 50/25 | 2.34 UNDER LOAD |
+| ML-DSA-44 | W | 1 | 116.65 [112.35, 124.56] | 27.05 [25.58, 28.07] | 2/1 | 1.42 |
+| ML-DSA-44 | W | 6 | 654.92 [606.82, 654.93] | 137.62 [135.88, 140.35] | 12/6 | 1.47 |
+| ML-DSA-44 | W | 24 | 1774.22 [1515.62, 1850.86] | 663.28 [651.09, 756.50] | 48/24 | 1.47 |
+| ML-DSA-44 | W | 25 | 1505.24 [1458.60, 1554.34] | 680.00 [662.45, 680.26] | 50/25 | 1.43 |
+| ML-DSA-44 | C N=4 | 1 | 12.86 [11.50, 12.95] | 12.56 [9.07, 12.97] | 2/1 | 1.22 |
+| ML-DSA-44 | C N=4 | 6 | 28.89 [27.19, 37.74] | 41.70 [39.92, 44.77] | 12/6 | 1.22 |
+| ML-DSA-44 | C N=4 | 24 | 128.34 [119.05, 133.21] | 185.88 [161.56, 205.33] | 48/24 | 1.22 |
+| ML-DSA-44 | C N=4 | 25 | 152.26 [103.40, 162.71] | 226.29 [166.59, 272.29] | 50/25 | 1.36 |
+| ML-DSA-65 | W | 1 | 129.00 [115.42, 290.63] | 39.74 [34.99, 65.00] | 2/1 | 1.03 |
+| ML-DSA-65 | W | 6 | 1669.82 [1499.29, 1794.64] | 470.43 [467.92, 472.80] | 12/6 | 1.11 |
+| ML-DSA-65 | W | 24 | 2742.41 [2371.48, 3678.16] | 1073.02 [896.19, 1881.77] | 48/24 | 1.16 |
+| ML-DSA-65 | W | 25 | 1595.89 [1376.44, 1982.18] | 782.27 [725.36, 1217.67] | 50/25 | 1.23 |
+| ML-DSA-65 | C N=4 | 1 | 17.39 [14.01, 17.59] | 13.65 [13.12, 14.45] | 2/1 | 1.24 |
+| ML-DSA-65 | C N=4 | 6 | 37.60 [36.18, 41.67] | 52.25 [50.36, 62.23] | 12/6 | 1.24 |
+| ML-DSA-65 | C N=4 | 24 | 154.25 [129.78, 155.97] | 208.37 [197.96, 221.05] | 48/24 | 1.24 |
+| ML-DSA-65 | C N=4 | 25 | 145.66 [140.37, 201.94] | 213.99 [209.59, 230.63] | 50/25 | 1.24 |
 
 ## Fresh sync, restart and window-state overhead
 
@@ -151,12 +169,12 @@ pattern above. RSS and datadir size are whole-process observations.
 
 | Variant | Sync wall s | Sync CPU s | RSS MiB | Datadir MiB | Restart s | First template ms | Restart blk/rev opens | Max load |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| W | 9.420 [8.706, 10.108] | 8.130 [7.370, 9.000] | 65.88 | 119.08 | 1.051 [0.946, 1.368] | 5.34 [4.16, 6.63] | 0/0 | 2.16 UNDER LOAD |
-| C N=4 | 4.047 [4.037, 4.463] | 2.740 [2.670, 2.790] | 58.86 | 19.96 | 0.943 [0.834, 0.947] | 73.08 [65.20, 73.68] | 23/23 | 2.18 UNDER LOAD |
+| W | 14.667 [10.786, 19.611] | 13.070 [9.460, 18.090] | 64.48 | 119.07 | 1.984 [1.405, 2.191] | 28.89 [5.70, 34.62] | 0/0 | 1.10 |
+| C N=4 | 8.740 [4.501, 8.857] | 6.430 [2.960, 6.480] | 58.91 | 19.98 | 1.060 [1.057, 1.264] | 106.59 [95.29, 131.41] | 23/23 | 1.04 |
 
 The direct restart difference is clear: C lazily reconstructs exactly Y-1=23
 ancestors, opening 23 block and 23 undo files, and its first cap-aware template
-takes about 68 ms longer than W. W needs no historical read. No sync or restart
+takes about 78 ms longer than W. W needs no historical read. No sync or restart
 operation read more than the Y-block window.
 
 C's logical window state is one `int32_t nPqTxCount` per `CBlockIndex`: 4 bytes
@@ -169,24 +187,37 @@ assembler. The RSS rows above are not precise measurements of this tiny field.
 
 These are first validations on fresh nodes, with no mempool-script-cache warm
 up. Count rows are the measured N=4,k=1 burst blocks (156 such blocks in the
-300-block chain). Median and inclusive observed range are milliseconds.
+300-block chain). Median and inclusive observed range are milliseconds. The
+ranges are reported unchanged; passing the load rule does not remove all
+scheduler or VM outliers.
 
 | Profile | Variant | PQ tx / total txins | Samples | ConnectBlock ms | Verify txins ms |
 |---|---|---:|---:|---:|---:|
-| ML-DSA-44 | W | 97 / 98 | 300 | 13.71 [11.80, 37.88] | 12.55 [10.91, 36.36] |
-| ML-DSA-44 | C N=4,k=1 | 4 / 5 | 156 | 0.99 [0.84, 1.79] | 0.60 [0.53, 1.14] |
-| ML-DSA-65 | W | 70 / 71 | 300 | 14.07 [12.72, 28.13] | 13.22 [11.96, 26.99] |
-| ML-DSA-65 | C N=4,k=1 | 4 / 5 | 156 | 1.32 [1.10, 3.28] | 0.89 [0.77, 2.31] |
+| ML-DSA-44 | W | 97 / 98 | 300 | 20.98 [13.28, 56.99] | 19.41 [12.19, 52.46] |
+| ML-DSA-44 | C N=4,k=1 | 4 / 5 | 156 | 1.54 [0.95, 12.25] | 0.91 [0.60, 11.51] |
+| ML-DSA-65 | W | 70 / 71 | 300 | 33.16 [16.81, 557.40] | 31.41 [15.64, 556.08] |
+| ML-DSA-65 | C N=4,k=1 | 4 / 5 | 156 | 1.53 [1.24, 2.68] | 1.00 [0.87, 2.04] |
 
-**C's k=1 row is not an absolute worst case.** Counting transactions does not
-bound their inputs or weight. The existing standardness measurements allow
-102-input ML-DSA-44 and 73-input ML-DSA-65 transactions. Four such transactions
-could contain 408 or 292 PQ inputs and about 1.59 or 1.57 million WU. Using the
-published VerifyScript medians (about 0.106 ms and 0.165 ms per PQ input) gives
-roughly **43 ms and 48 ms** of PQ verification respectively. This is a formula
-estimate, not a measured full block, but it demonstrates why C cannot provide
-the same resource bound as W. W's measured shapes stay near 97–101 ML-DSA-44
-or 72–73 ML-DSA-65 PQ inputs per 400,000-WU block across k=1/2/4/8.
+**C's k=1 row is not its worst case.** The following maximal-standard shapes
+replace J3's formula estimate with cold full-block measurements. W uses one
+largest-standard transaction because a second one cannot fit in its 400,000-WU
+PQ budget; even one additional k=1 transaction cannot fit. C N=4 admits four
+such transactions. Each timing is the median and inclusive range of three cold
+fresh-node validations, not a per-input extrapolation.
+
+| Profile | Variant | PQ shape | PQ WU / block WU | PQ tx / PQ inputs | ConnectBlock ms | Verify txins ms | Max load |
+|---|---|---|---:|---:|---:|---:|---:|
+| ML-DSA-44 | W | 1 × k=102 | 398,528 / 400,504 | 1 / 102 | 14.85 [13.46, 15.32] | 14.07 [12.78, 14.56] | 0.80 |
+| ML-DSA-44 | C N=4 | 4 × k=102 | 1,594,112 / 1,596,092 | 4 / 408 | 51.64 [50.17, 60.18] | 50.72 [49.30, 58.90] | 0.89 |
+| ML-DSA-65 | W | 1 × k=73 | 396,900 / 398,876 | 1 / 73 | 17.39 [15.05, 21.52] | 16.63 [14.38, 20.73] | 0.99 |
+| ML-DSA-65 | C N=4 | 4 × k=73 | 1,587,600 / 1,589,576 | 4 / 292 | 76.49 [63.73, 94.06] | 75.39 [62.66, 92.68] | 1.14 |
+
+For each profile, k+1 (103 or 74 inputs) was independently measured above
+400,000 WU and rejected by `testmempoolaccept` as `tx-size`; k was accepted.
+The C blocks contain about 1.59 million PQ WU, approximately four times W's PQ
+budget, and their cold ConnectBlock medians are 3.48× (ML-DSA-44) and 4.40×
+(ML-DSA-65) the corresponding W maxima. W's capacity shapes stay near 97–101
+ML-DSA-44 or 72–73 ML-DSA-65 PQ inputs per 400,000-WU block across k=1/2/4/8.
 
 ## Implementation complexity
 
@@ -215,8 +246,8 @@ removes one line. The variant-specific core is much smaller:
   but restart reconstruction is real and bounded at 23+23 file opens. The
   window also makes sustained capacity less intuitive than N suggests.
 - **B8 (recommended fixed 10% quota): supported.** W buys much higher and more
-  predictable migration capacity for about 14 ms cold full-cap validation on
-  this machine, while explicitly limiting PQ weight available to displace
+  predictable migration capacity for the cold full-cap validation costs
+  tabulated above, while explicitly limiting PQ weight available to displace
   classical traffic. The remaining choice is operational capacity policy, not
   an unmeasured implementation mystery.
 
@@ -228,7 +259,7 @@ private workspace. Every workdir must be fresh. Run phases separately when a
 280-second outer bound is required:
 
 ```bash
-for phase in capacity reorg sync-weight sync-count; do
+for phase in capacity reorg sync-weight sync-count worstcase; do
     timeout 280 unshare -Urn python3 -B -u \
         "$PQ_SOURCE/test/pq/pq_cap_measure.py" \
         --p-daemon "$PQ_WORK/bin/P-final/scootercoind" \
@@ -240,20 +271,25 @@ done
 ```
 
 Add `--sync-profile mldsa44` to the two sync commands for the supplementary
-cold ML-DSA-44 validation. Each successful phase ends in `SUMMARY n/n` and
-writes `cap-measurements.json`. Final check counts were 4613/4613 capacity,
-1263/1263 reorg, 1873/1873 weight sync and 2171/2171 count sync.
+cold ML-DSA-44 validation. For shorter bounded reorg chunks, add
+`--reorg-profile mldsa44|mldsa65 --reorg-mode weight|count`; each chunk runs
+all D=1/6/24/25 cycles three times. The worstcase phase covers both profiles
+and both variants without additional flags. Each successful phase or chunk
+ends in `SUMMARY n/n` and writes `cap-measurements.json`. Final check counts
+were 4613/4613 capacity, 998/998 reorg, 1861/1861 ML-DSA-65 weight sync,
+2161/2161 count sync and 329/329 worstcase.
 
 ## Self-check mutation proof
 
 The runner fails if any accepted/read block exceeds the active cap or if the
 assembler result differs from the formula/immediate window allowance. In a
-separate exported build only, the weight comparison in `ConnectBlock` and the
-weight assembler return were disabled. The normal runner's
-`--phase mutation-smoke` then accepted a block with 194 transactions and
-**799,862 WU**, and failed its independent weight audit against 400,000 WU with
-exit 1. The mutation was never committed. After restoring the sources, the
-nine C++ cap tests passed and mutation-smoke was green with 41/41 checks.
+separate exported build of the final candidate only, the weight comparison in
+`ConnectBlock` and the weight assembler return were disabled. The normal
+runner's `--phase mutation-smoke` then accepted a block with 194 transactions
+and **799,862 WU**, and failed its independent weight audit against 400,000 WU
+with 38/39 checks and exit 1. The mutation was never committed. After restoring
+the sources, the 15 C++ cap tests passed and mutation-smoke was green with
+43/43 checks.
 
 ## Isolation and cleanup
 

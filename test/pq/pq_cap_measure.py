@@ -11,6 +11,7 @@ correctness tests.
 import argparse
 import ctypes
 import hashlib
+import io
 import json
 import os
 import re
@@ -32,6 +33,7 @@ from pq_measure import (
 
 TARGET_DAY = 576
 WEIGHT_LIMIT = 400000
+MAX_STANDARD_TX_WEIGHT = 400000
 WINDOW = 24
 WINDOW_MAX = 48
 WEIGHT_FORMULAS = {
@@ -40,7 +42,7 @@ WEIGHT_FORMULAS = {
 }
 VALUE = 100000
 FEE = 20000
-PHASES = ("capacity", "reorg", "sync-weight", "sync-count")
+PHASES = ("capacity", "reorg", "sync-weight", "sync-count", "worstcase")
 
 
 def tx_weight(tx):
@@ -49,6 +51,17 @@ def tx_weight(tx):
 
 def load_average():
     return float(Path("/proc/loadavg").read_text().split()[0])
+
+
+def wait_for_timed_run():
+    # Leave headroom for the measurement itself. The acceptance rule remains
+    # load <= 2 both before and after, with at most three measured attempts.
+    for lap in range(1, 181):
+        load = load_average()
+        if load <= 1.5:
+            return load
+        time.sleep(1)
+    raise RuntimeError(f"load did not fall to 1.5 before timed run: {load_average():.2f}")
 
 
 def du_bytes(path):
@@ -106,7 +119,8 @@ class CapMeasurement(Measurement):
     def __init__(self, workdir, daemon, harness, verify_bench):
         super().__init__(workdir, daemon, harness, verify_bench)
         self.port_cursor = 31100
-        self.results = {"capacity": [], "reorg": [], "verify": [], "sync": [], "restart": []}
+        self.results = {"capacity": [], "reorg": [], "verify": [], "sync": [], "restart": [],
+                        "worstcase": []}
         self.current = None
         self.pq = None
         self.window_counts = []
@@ -261,8 +275,8 @@ class CapMeasurement(Measurement):
             tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
         tx.wit.vtxinwit[index].scriptWitness.stack = [p["byte"], p["public"].raw, signature.raw]
 
-    def make_spend(self, coins):
-        tx = self.transaction(coins, [(len(coins) * VALUE - FEE, self.p2pk)])
+    def make_spend(self, coins, fee=FEE):
+        tx = self.transaction(coins, [(len(coins) * VALUE - fee, self.p2pk)])
         for index, coin in enumerate(coins):
             self.sign_pq(tx, index, coin[2])
         tx.rehash()
@@ -504,12 +518,13 @@ class CapMeasurement(Measurement):
         count = 4
         name = f"reorg-{profile}-{mode}"
         trace = self.workdir / f"{name}.trace"
+        wait_for_timed_run()
         self.saved_tip = self.full_chain(profile, mode, count, 25, name, trace=trace)
         for depth in (1, 6, 24, 25):
             for repetition in range(3):
                 accepted = False
                 for attempt in range(1, 4):
-                    load_before = load_average()
+                    load_before = wait_for_timed_run()
                     row = self.reorg_cycle(depth, name)
                     load_after = load_average()
                     accepted = max(load_before, load_after) <= 2
@@ -529,16 +544,18 @@ class CapMeasurement(Measurement):
                    all(peer["addr"].startswith("127.0.0.1:") for peer in self.rpc("getpeerinfo")))
         self.stop()
 
-    def run_reorg(self):
-        for profile in PROFILES:
-            for mode in ("weight", "count"):
+    def run_reorg(self, selected_profile=None, selected_mode=None):
+        profiles = (selected_profile,) if selected_profile else PROFILES
+        modes = (selected_mode,) if selected_mode else ("weight", "count")
+        for profile in profiles:
+            for mode in modes:
                 self.reorg_case(profile, mode)
 
     def sync_once(self, mode, repetition):
         source = self.current
         attempt = 0
         for attempt in range(1, 4):
-            load_before = load_average()
+            load_before = wait_for_timed_run()
             name = f"sync-{mode}-r{repetition}-a{attempt}"
             started = time.perf_counter()
             aux = self.start_aux(source["profile"], mode, source["count"], name, source["p2p"])
@@ -574,7 +591,7 @@ class CapMeasurement(Measurement):
     def restart_once(self, mode, repetition):
         state = self.current
         for attempt in range(1, 4):
-            load_before = load_average()
+            load_before = wait_for_timed_run()
             trace = self.workdir / f"restart-{mode}-r{repetition}-a{attempt}.trace"
             started = time.perf_counter()
             restarted = self.start(state["profile"], mode, state["count"], reuse=True, trace=trace)
@@ -604,6 +621,7 @@ class CapMeasurement(Measurement):
 
     def run_sync(self, mode, profile="mldsa65"):
         name = f"sync-source-{profile}-{mode}"
+        wait_for_timed_run()
         self.saved_tip = self.full_chain(profile, mode, 4, 300, name)
         self.check("sync source starts with loopback peers only",
                    all(peer["addr"].startswith("127.0.0.1:") for peer in self.rpc("getpeerinfo")))
@@ -614,6 +632,191 @@ class CapMeasurement(Measurement):
         self.stop()
         for repetition in range(1, 4):
             self.restart_once(mode, repetition)
+
+    def independent_block_weight(self, raw):
+        """Recompute block weight from wire bytes, excluding every witness."""
+        signature_size, offset = self.compact_size(raw, 116)
+        offset += signature_size
+        tx_count, tx_start = self.compact_size(raw, offset)
+        stream = io.BytesIO(raw[tx_start:])
+        base = bytearray(raw[:tx_start])
+        transactions = []
+        for _ in range(tx_count):
+            tx = CTransaction()
+            tx.deserialize(stream)
+            tx.rehash()
+            base.extend(tx.serialize_without_witness())
+            transactions.append(tx)
+        self.check("independent block parser consumes exact wire bytes",
+                   stream.tell() == len(raw) - tx_start,
+                   f"parsed={stream.tell()} expected={len(raw) - tx_start}")
+        return 3 * len(base) + len(raw), transactions
+
+    @staticmethod
+    def cold_bench(text, txins):
+        pairs = []
+        pending = None
+        for line in text.splitlines():
+            found = re.search(r"- Verify (\d+) txins: ([0-9.]+)ms", line)
+            if found:
+                pending = (int(found.group(1)), float(found.group(2)))
+            found = re.search(r"- Connect block: ([0-9.]+)ms", line)
+            if found and pending:
+                if pending[0] == txins:
+                    pairs.append({"verify_ms": pending[1], "connect_ms": float(found.group(1))})
+                pending = None
+        return pairs
+
+    def worstcase_fixture(self, profile, mode):
+        """Build one maximal-standard-input block and audit it independently."""
+        count = 4
+        name = f"worstcase-source-{profile}-{mode}"
+        tip, coins = self.prepare_node(profile, mode, count, name)
+        base, extra = WEIGHT_FORMULAS[profile]
+        maximum = (MAX_STANDARD_TX_WEIGHT - base - 1) // extra + 1
+        expected_maximum = {"mldsa44": 102, "mldsa65": 73}[profile]
+        self.check(f"{profile} largest standard input count", maximum == expected_maximum,
+                   f"measured={maximum} expected={expected_maximum}")
+        wanted = 4 if mode == "count" else 1
+        tip, funded = self.fund(tip, coins, wanted * maximum + 1)
+
+        over = self.make_spend(funded[:maximum + 1], fee=200000)
+        over_weight = tx_weight(over)
+        self.check(f"{profile} k={maximum + 1} exceeds standard weight",
+                   over_weight > MAX_STANDARD_TX_WEIGHT, str(over_weight))
+        over_accept = self.rpc("testmempoolaccept", [ToHex(over)])[0]
+        self.check(f"{profile} k={maximum + 1} rejected as non-standard",
+                   not over_accept["allowed"] and over_accept.get("reject-reason") == "tx-size",
+                   repr(over_accept))
+
+        spends = [self.make_spend(funded[start:start + maximum], fee=200000)
+                  for start in range(0, wanted * maximum, maximum)]
+        expected_weight = base + (maximum - 1) * extra
+        for tx in spends:
+            raw_tx = ToHex(tx)
+            decoded = self.rpc("decoderawtransaction", raw_tx, True)
+            self.check(f"{profile} k={maximum} RPC weight matches independent serialization",
+                       decoded["weight"] == tx_weight(tx) == expected_weight,
+                       f"rpc={decoded['weight']} independent={tx_weight(tx)} expected={expected_weight}")
+            self.check(f"{profile} k={maximum} RPC sizes match independent serialization",
+                       decoded["size"] == len(tx.serialize_with_witness()) and
+                       decoded["vsize"] == (tx_weight(tx) + 3) // 4)
+            accepted = self.rpc("testmempoolaccept", [raw_tx])[0]
+            self.check(f"{profile} k={maximum} remains standard", accepted["allowed"], repr(accepted))
+            self.check(f"{profile} k={maximum} enters source mempool",
+                       self.rpc("sendrawtransaction", raw_tx) == tx.hash)
+
+        template = self.template()
+        order = [entry["txid"] for entry in template["transactions"]]
+        by_id = {tx.hash: tx for tx in spends}
+        selected = [by_id[txid] for txid in order if txid in by_id]
+        self.check(f"{profile} {mode} assembler selects maximal fixture",
+                   len(selected) == wanted, f"selected={len(selected)} expected={wanted}")
+        height = 120 + self.funding_blocks
+        block_hash, raw = self.make_pos_block(tip, height, selected)
+        block_weight, parsed = self.independent_block_weight(raw)
+        self.check("independent raw block preserves selected PQ ids",
+                   [tx.hash for tx in parsed[2:]] == [tx.hash for tx in selected])
+        self.deliver(raw)
+        self.check("worstcase source block active", self.rpc("getbestblockhash") == block_hash)
+        block = self.rpc("getblock", block_hash, 2)
+        self.check("RPC block weight matches independent block serialization",
+                   block["weight"] == block_weight,
+                   f"rpc={block['weight']} independent={block_weight}")
+        self.check("worstcase source preserves assembler selection",
+                   [entry["txid"] for entry in block["tx"][2:]] == [tx.hash for tx in selected])
+        pq_weight = self.audit(selected, block, mode, count)
+        pq_inputs = sum(len(tx.vin) for tx in selected)
+        self.check("worstcase independent PQ input count",
+                   pq_inputs == wanted * maximum,
+                   f"measured={pq_inputs} expected={wanted * maximum}")
+        if mode == "weight":
+            self.check("weight worstcase leaves less than one k=1 transaction",
+                       pq_weight <= WEIGHT_LIMIT and pq_weight + base > WEIGHT_LIMIT,
+                       f"pq_weight={pq_weight} next_k1={base}")
+        else:
+            self.check("count worstcase exceeds the weight budget",
+                       pq_weight > WEIGHT_LIMIT, str(pq_weight))
+        self.check("worstcase source mempool drained", self.rpc("getrawmempool") == [])
+        coinstake = block["tx"][1]
+        stake = (coinstake["txid"], 1, round(coinstake["vout"][1]["value"] * COIN))
+        self.stake_heights[stake[:2]] = (height, block_hash)
+        self.stakes.append(stake)
+        fixture = {"profile": profile, "mode": mode, "count": count,
+                   "k": maximum, "over_k": maximum + 1, "tx_weight": expected_weight,
+                   "over_tx_weight": over_weight, "pq_tx": len(selected),
+                   "pq_inputs": pq_inputs, "total_txins": pq_inputs + 1,
+                   "pq_weight": pq_weight, "block_weight": block_weight,
+                   "block_hash": block_hash, "block_height": height,
+                   "funding_blocks": self.funding_blocks}
+        self.log("WORSTCASE-FIXTURE " + json.dumps(fixture, sort_keys=True))
+        return fixture
+
+    def worstcase_sync_once(self, fixture, repetition):
+        source = self.current
+        attempt = 0
+        for attempt in range(1, 4):
+            load_before = wait_for_timed_run()
+            name = f"worstcase-cold-{fixture['profile']}-{fixture['mode']}-r{repetition}-a{attempt}"
+            self.check("cold worstcase datadir is fresh", not (self.workdir / name).exists())
+            self.check("source has no target transactions to relay",
+                       self.rpc("getrawmempool") == [])
+            started = time.perf_counter()
+            aux = self.start_aux(source["profile"], fixture["mode"], source["count"],
+                                 name, source["p2p"])
+            deadline = time.monotonic() + 300
+            while standalone_rpc(aux, "getbestblockhash", quiet=True) != fixture["block_hash"]:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("cold worstcase sync timed out")
+                if aux["proc"].poll() is not None:
+                    raise RuntimeError("cold worstcase sync node exited")
+                time.sleep(0.05)
+            wall = time.perf_counter() - started
+            load_after = load_average()
+            peers = standalone_rpc(aux, "getpeerinfo")
+            self.check("cold worstcase sync has loopback peers only",
+                       peers and all(peer["addr"].startswith("127.0.0.1:") for peer in peers), repr(peers))
+            self.check("cold worstcase validator has no mempool or relay warm-up",
+                       standalone_rpc(aux, "getrawmempool") == [])
+            self.check("cold worstcase validator reaches target height",
+                       standalone_rpc(aux, "getblockcount") == fixture["block_height"])
+            self.stop_aux()
+            debug = (aux["datadir"] / "regtest" / "debug.log").read_text(errors="replace")
+            pairs = self.cold_bench(debug, fixture["total_txins"])
+            self.check("cold worstcase has exactly one target ConnectBlock sample",
+                       len(pairs) == 1, repr(pairs))
+            accepted = max(load_before, load_after) <= 2
+            if accepted:
+                break
+        row = {"profile": fixture["profile"], "mode": fixture["mode"],
+               "run": repetition, "attempts": attempt, "sync_wall_s": wall,
+               "connect_ms": pairs[0]["connect_ms"], "verify_ms": pairs[0]["verify_ms"],
+               "fresh_datadir": True, "empty_mempool": True, "persistmempool": False,
+               "load_before": load_before, "load_after": load_after,
+               "under_load": not accepted}
+        self.log("WORSTCASE " + json.dumps(row, sort_keys=True))
+        return row
+
+    def run_worstcase(self):
+        for profile in PROFILES:
+            for mode in ("weight", "count"):
+                fixture = self.worstcase_fixture(profile, mode)
+                runs = [self.worstcase_sync_once(fixture, repetition)
+                        for repetition in range(1, 4)]
+                result = dict(fixture)
+                result.update({
+                    "runs": runs,
+                    "connect_ms": median_spread(run["connect_ms"] for run in runs),
+                    "verify_ms": median_spread(run["verify_ms"] for run in runs),
+                    "sync_wall_s": median_spread(run["sync_wall_s"] for run in runs),
+                    "under_load": any(run["under_load"] for run in runs),
+                    "max_load": max(max(run["load_before"], run["load_after"]) for run in runs),
+                })
+                self.results["worstcase"].append(result)
+                self.log("WORSTCASE-SUMMARY " + json.dumps(result, sort_keys=True))
+                self.check("worstcase source ends with loopback peers only",
+                           all(peer["addr"].startswith("127.0.0.1:") for peer in self.rpc("getpeerinfo")))
+                self.stop()
 
     def finish(self):
         path = self.workdir / "cap-measurements.json"
@@ -630,6 +833,8 @@ def main():
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--phase", choices=("all", "mutation-smoke") + PHASES, default="all")
     parser.add_argument("--sync-profile", choices=tuple(PROFILES), default="mldsa65")
+    parser.add_argument("--reorg-profile", choices=tuple(PROFILES))
+    parser.add_argument("--reorg-mode", choices=("weight", "count"))
     args = parser.parse_args()
     if not args.p_daemon or not args.oqs_harness or not args.verify_bench:
         parser.error("--p-daemon, --oqs-harness and --verify-bench are required (or PQ_* environment variables)")
@@ -648,6 +853,7 @@ def main():
         left = subprocess.run(["pgrep", "-xc", "scootercoind"], capture_output=True, text=True).stdout.strip() or "0"
         measurement.check("initial daemon count is measurable", left.isdigit(), left)
         baseline_daemons = int(left)
+        measurement.check("no scootercoind exists at measurement start", baseline_daemons == 0, left)
         measurement.log(f"ISOLATION initial_pgrep={baseline_daemons}; only processes owned by this run are managed")
         for variable in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             os.environ.pop(variable, None)
@@ -659,15 +865,18 @@ def main():
             elif phase == "mutation-smoke":
                 measurement.mutation_smoke()
             elif phase == "reorg":
-                measurement.run_reorg()
+                measurement.run_reorg(args.reorg_profile, args.reorg_mode)
             elif phase == "sync-weight":
                 measurement.run_sync("weight", args.sync_profile)
-            else:
+            elif phase == "sync-count":
                 measurement.run_sync("count", args.sync_profile)
+            else:
+                measurement.run_worstcase()
         measurement.check("network namespace still contains loopback only", interfaces() == ["lo"])
         left = subprocess.run(["pgrep", "-xc", "scootercoind"], capture_output=True, text=True).stdout.strip() or "0"
         owned_left = [proc.pid for proc in measurement.owned_processes if proc.poll() is None]
         measurement.check("every daemon owned by this measurement stopped", owned_left == [], repr(owned_left))
+        measurement.check("no scootercoind remains at measurement end", left == "0", left)
         measurement.log(f"ISOLATION final_pgrep={left}; owned_processes={len(measurement.owned_processes)}; owned_running=0")
         measurement.finish()
         status = 0

@@ -4,6 +4,11 @@ This branch contains an **isolated regtest prototype**. It does not activate a
 deployment on mainnet and is not production wallet or consensus code. Use only
 synthetic keys and values on nodes running in a private network namespace.
 
+For the separate PQ mempool and relay lane, per-peer budgets, class-aware block
+assembly, independent fee estimators, RPC fields and policy reject strings, see
+[PQ mempool, relay and fee-market lanes](pq-lanes.md). That document also links
+to the `--suite lanes` regression matrix for both profiles and cap modes.
+
 ## Pinned inputs
 
 The build never downloads liboqs. Supply an already downloaded copy of

@@ -43,7 +43,11 @@ def start_receiver(ordinal, burst, rate):
     conf = datadir / "scootercoin.conf"
     conf.write_text(f"regtest=1\n[regtest]\nrpcuser=poc\nrpcpassword={cfg['password']}\n")
     conf.chmod(0o600)
-    selected = lane.DEFAULT_CAP
+    selected = dict(lane.DEFAULT_CAP)
+    if selected["mode"] == "weight":
+        # Keep ordinary one-input spends admissible while allowing a small
+        # multi-input invalid-signature transaction to exercise the package cap.
+        selected["weight_limit"] = 5_900 if pq.PROFILE_NAME == "mldsa65" else 4_200
     args = [
         str(cfg["bin"]), f"-datadir={datadir}", "-regtest", "-server=1", "-listen=1",
         "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4", "-keypool=6",
@@ -72,6 +76,7 @@ def start_receiver(ordinal, burst, rate):
             return False
 
     require("Q RPC ready", base.wait_for("Q RPC", ready, laps=120, pause=0.25))
+    return selected
 
 
 def ping(peer):
@@ -233,6 +238,85 @@ def announcement_setup():
         observer.close()
 
 
+def require_rejection_before_scripts(debug, reason, label):
+    require(f"{label} reports {reason}", reason in debug, debug)
+    require(f"{label} never reaches the ML-DSA policy-script boundary",
+            "PQ relay policy passed:" not in debug, debug)
+    require(f"{label} is rejected before a peer relay charge",
+            "PQ relay bytes charged:" not in debug, debug)
+
+
+def precheck_ordering_case(sender, receiver_cap):
+    """Raw-peer proof for fee and package ordering in both cap modes."""
+    # Refill enough for two count-mode parents and the final valid probe. The
+    # rejected transactions themselves must not consume any of those tokens.
+    time.sleep(3.2)
+
+    low_fee = lane.lane_tx([cap.NATIVE.pop(0)], fee=0, valid=False, output=pq.P2PK)
+    debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
+    sender.send("tx", low_fee.serialize_with_witness())
+    ping(sender)
+    debug = base.debug_tail("Q", debug_start)[1]
+    require_rejection_before_scripts(debug, "pq-mempool-min-fee-not-met",
+                                     "invalid-signature zero-fee PQ spend")
+
+    accepted = 0
+    if receiver_cap["mode"] == "weight":
+        over_cap = lane.lane_tx([cap.NATIVE.pop(0), cap.NATIVE.pop(0)],
+                                fee=20_000, valid=False, output=pq.P2PK)
+        require("two-input invalid PQ spend exceeds the receiver's small weight cap",
+                cap.weight(over_cap) > receiver_cap["weight_limit"],
+                f"weight={cap.weight(over_cap)} cap={receiver_cap['weight_limit']}")
+        debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
+        sender.send("tx", over_cap.serialize_with_witness())
+        ping(sender)
+        debug = base.debug_tail("Q", debug_start)[1]
+        require_rejection_before_scripts(debug, "pq-lane-package-too-large",
+                                         "over-cap invalid-signature PQ spend")
+    else:
+        parent = lane.lane_tx([cap.NATIVE.pop(0)], fee=20_000)
+        sender.send("tx", parent.serialize_with_witness())
+        ping(sender)
+        require("count-ordering parent enters Q", parent.hash in base.rpc("Q", "getrawmempool"))
+        child = lane.lane_tx([pq.outpoint(parent, 0)], fee=20_000)
+        sender.send("tx", child.serialize_with_witness())
+        ping(sender)
+        require("count-ordering second package member enters Q", child.hash in base.rpc("Q", "getrawmempool"))
+        accepted += 2
+
+        over_cap = lane.lane_tx([pq.outpoint(child, 0)], fee=20_000, valid=False)
+        debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
+        sender.send("tx", over_cap.serialize_with_witness())
+        ping(sender)
+        debug = base.debug_tail("Q", debug_start)[1]
+        require_rejection_before_scripts(debug, "pq-lane-package-too-large",
+                                         "third invalid-signature PQ package member")
+
+    # This accepted transaction closes the counter interval across both rejected
+    # cases: any hidden verification by either rejection would make a delta > 2.
+    final = lane.lane_tx([cap.NATIVE.pop(0)], fee=20_000, output=pq.P2PK)
+    sender.send("tx", final.serialize_with_witness())
+    ping(sender)
+    require("valid PQ probe after cheap-check rejections enters Q",
+            final.hash in base.rpc("Q", "getrawmempool"))
+    accepted += 1
+    return accepted
+
+
+def require_accepted_verification_counts(debug, expected):
+    counters = [int(match.group(1)) for match in
+                re.finditer(r"PQ relay policy passed:.*mldsa-verifications-before=(\d+)", debug)]
+    require("every accepted raw PQ spend has a pre-script counter sample",
+            len(counters) == expected, f"samples={counters} expected={expected}")
+    # ATMP performs one ML-DSA library call in PolicyScriptChecks and one in
+    # ConsensusScriptChecks. Rejections interleaved between these accepted
+    # one-input spends contribute zero, so every adjacent delta must be exactly 2.
+    deltas = [later - earlier for earlier, later in zip(counters, counters[1:])]
+    require("accepted one-input PQ spends verify exactly twice and rejections verify zero times",
+            len(deltas) >= 2 and all(delta == 2 for delta in deltas),
+            f"counters={counters} deltas={deltas}")
+
+
 def main():
     interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
     require("relay suite namespace has loopback only",
@@ -256,7 +340,7 @@ def main():
     accepted_in_burst = 4
     burst = accepted_in_burst * serialized_size
     rate = serialized_size
-    start_receiver(3, burst, rate)
+    receiver_cap = start_receiver(3, burst, rate)
     pq.add_peer("Q", "P")
     pq.agree(tip, ("P", "Q"))
     pq.peers("start", ("U", "P", "Q"))
@@ -309,6 +393,11 @@ def main():
         wait_relayed(overflow, "refilled PQ transactions relay to P")
 
         orphan_reprocess_case(sender, serialized_size)
+        ordering_accepted = precheck_ordering_case(sender, receiver_cap)
+        debug = base.debug_tail("Q", debug_start)[1]
+        # Eight burst/refill accepts, two orphan accepts, and this case's valid
+        # probes all have exactly one PQ input.
+        require_accepted_verification_counts(debug, 10 + ordering_accepted)
         announcement_setup()
         pq.peers("end", ("U", "P", "Q"))
     finally:

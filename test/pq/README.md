@@ -141,6 +141,28 @@ checks, RPC shutdown and daemon cleanup to pass. Test, isolation or cleanup
 failures return nonzero; usage errors return 2. An external `timeout` returns
 124, in which case rerun with another fresh workdir.
 
+## PQ lane coverage
+
+See [PQ mempool, relay and fee-market lanes](../../doc/pq-lanes.md) for the
+operator interface, defaults, bounds, RPC fields and reject strings. Run the
+complete lane matrix with a fresh workdir:
+
+```bash
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite lanes --profile mldsa65 --cap weight --build-dir "$PQ_WORK/harness" \
+    --workdir "$PQ_WORK/lanes-65-weight"
+```
+
+Select `--profile mldsa44` for the other profile or `--cap count` for
+count-plus-window mode. `--suite all` includes these lane tests in weight mode.
+The lane files cover, respectively: `pq_lane_mempool_test.py` for classification,
+RPC accounting, packages, RBF, eviction and reorgs; `pq_lane_relay_test.py` for
+pre-signature ordering, peer byte/in-flight limits, orphan charging and
+class-aware announcements; `pq_lane_miner_test.py` for PoW/PoS fee-market
+selection and atomic CPFP; and `pq_lane_fees_test.py` for independent estimates,
+queue statistics, insufficient history and fee-file compatibility.
+
 ## Node-level cap coverage
 
 Run the cap suite with either variant and either profile (use a fresh workdir for

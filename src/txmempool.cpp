@@ -21,9 +21,9 @@
 
 CTxMemPoolEntry::CTxMemPoolEntry(const CTransactionRef& _tx, const CAmount& _nFee,
                                  int64_t _nTime, unsigned int _entryHeight,
-                                 bool _spendsCoinbase, int64_t _sigOpsCost, LockPoints lp)
+                                 bool _spendsCoinbase, int64_t _sigOpsCost, LockPoints lp, bool _isPq)
     : tx(_tx), nFee(_nFee), nTxWeight(GetTransactionWeight(*tx)), nUsageSize(RecursiveDynamicUsage(tx)), nTime(_nTime), entryHeight(_entryHeight),
-    spendsCoinbase(_spendsCoinbase), sigOpCost(_sigOpsCost), lockPoints(lp), m_epoch(0)
+    spendsCoinbase(_spendsCoinbase), pqClass(_isPq), sigOpCost(_sigOpsCost), lockPoints(lp), m_epoch(0)
 {
     nCountWithDescendants = 1;
     nSizeWithDescendants = GetTxSize();
@@ -374,6 +374,11 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     // (When we update the entry for in-mempool parents, memory usage will be
     // further updated.)
     cachedInnerUsage += entry.DynamicMemoryUsage();
+    if (entry.IsPq()) {
+        ++pqTxCount;
+        pqTotalTxSize += entry.GetTxSize();
+        cachedPqInnerUsage += entry.DynamicMemoryUsage();
+    }
 
     const CTransaction& tx = newit->GetTx();
     std::set<uint256> setParentTransactions;
@@ -428,6 +433,12 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
 
     totalTxSize -= it->GetTxSize();
     cachedInnerUsage -= it->DynamicMemoryUsage();
+    if (it->IsPq()) {
+        assert(pqTxCount > 0 && pqTotalTxSize >= it->GetTxSize() && cachedPqInnerUsage >= it->DynamicMemoryUsage());
+        --pqTxCount;
+        pqTotalTxSize -= it->GetTxSize();
+        cachedPqInnerUsage -= it->DynamicMemoryUsage();
+    }
     cachedInnerUsage -= memusage::DynamicUsage(mapLinks[it].parents) + memusage::DynamicUsage(mapLinks[it].children);
     mapLinks.erase(it);
     mapTx.erase(it);
@@ -578,6 +589,8 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
     }
     lastRollingFeeUpdate = GetTime();
     blockSinceLastRollingFeeBump = true;
+    lastPqRollingFeeUpdate = GetTime();
+    blockSinceLastPqRollingFeeBump = true;
 }
 
 void CTxMemPool::_clear()
@@ -587,9 +600,15 @@ void CTxMemPool::_clear()
     mapNextTx.clear();
     totalTxSize = 0;
     cachedInnerUsage = 0;
+    pqTxCount = 0;
+    pqTotalTxSize = 0;
+    cachedPqInnerUsage = 0;
     lastRollingFeeUpdate = GetTime();
     blockSinceLastRollingFeeBump = false;
     rollingMinimumFeeRate = 0;
+    lastPqRollingFeeUpdate = GetTime();
+    blockSinceLastPqRollingFeeBump = false;
+    rollingPqMinimumFeeRate = 0;
     ++nTransactionsUpdated;
 }
 
@@ -621,6 +640,9 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
 
     uint64_t checkTotal = 0;
     uint64_t innerUsage = 0;
+    uint64_t pqCountCheck = 0;
+    uint64_t pqTotalCheck = 0;
+    uint64_t pqInnerUsage = 0;
 
     CCoinsViewCache mempoolDuplicate(const_cast<CCoinsViewCache*>(pcoins));
     const int64_t spendheight = GetSpendHeight(mempoolDuplicate);
@@ -630,6 +652,11 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
         unsigned int i = 0;
         checkTotal += it->GetTxSize();
         innerUsage += it->DynamicMemoryUsage();
+        if (it->IsPq()) {
+            ++pqCountCheck;
+            pqTotalCheck += it->GetTxSize();
+            pqInnerUsage += it->DynamicMemoryUsage();
+        }
         const CTransaction& tx = it->GetTx();
         txlinksMap::const_iterator linksiter = mapLinks.find(it);
         assert(linksiter != mapLinks.end());
@@ -722,6 +749,9 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
 
     assert(totalTxSize == checkTotal);
     assert(innerUsage == cachedInnerUsage);
+    assert(pqTxCount == pqCountCheck);
+    assert(pqTotalTxSize == pqTotalCheck);
+    assert(cachedPqInnerUsage == pqInnerUsage);
 }
 
 bool CTxMemPool::CompareDepthAndScore(const uint256& hasha, const uint256& hashb)
@@ -1017,11 +1047,43 @@ CFeeRate CTxMemPool::GetMinFee(size_t sizelimit) const {
     return std::max(CFeeRate(llround(rollingMinimumFeeRate)), incrementalRelayFee);
 }
 
+CFeeRate CTxMemPool::GetPqMinFee(size_t sizelimit) const {
+    LOCK(cs);
+    if (!blockSinceLastPqRollingFeeBump || rollingPqMinimumFeeRate == 0)
+        return CFeeRate(llround(rollingPqMinimumFeeRate));
+
+    int64_t time = GetTime();
+    if (time > lastPqRollingFeeUpdate + 10) {
+        double halflife = ROLLING_FEE_HALFLIFE;
+        if (PqDynamicMemoryUsage() < sizelimit / 4)
+            halflife /= 4;
+        else if (PqDynamicMemoryUsage() < sizelimit / 2)
+            halflife /= 2;
+
+        rollingPqMinimumFeeRate = rollingPqMinimumFeeRate / pow(2.0, (time - lastPqRollingFeeUpdate) / halflife);
+        lastPqRollingFeeUpdate = time;
+
+        if (rollingPqMinimumFeeRate < (double)incrementalRelayFee.GetFeePerK() / 2) {
+            rollingPqMinimumFeeRate = 0;
+            return CFeeRate(0);
+        }
+    }
+    return std::max(CFeeRate(llround(rollingPqMinimumFeeRate)), incrementalRelayFee);
+}
+
 void CTxMemPool::trackPackageRemoved(const CFeeRate& rate) {
     AssertLockHeld(cs);
     if (rate.GetFeePerK() > rollingMinimumFeeRate) {
         rollingMinimumFeeRate = rate.GetFeePerK();
         blockSinceLastRollingFeeBump = false;
+    }
+}
+
+void CTxMemPool::trackPqPackageRemoved(const CFeeRate& rate) {
+    AssertLockHeld(cs);
+    if (rate.GetFeePerK() > rollingPqMinimumFeeRate) {
+        rollingPqMinimumFeeRate = rate.GetFeePerK();
+        blockSinceLastPqRollingFeeBump = false;
     }
 }
 
@@ -1065,6 +1127,48 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
 
     if (maxFeeRateRemoved > CFeeRate(0)) {
         LogPrint(BCLog::MEMPOOL, "Removed %u txn, rolling minimum fee bumped to %s\n", nTxnRemoved, maxFeeRateRemoved.ToString());
+    }
+}
+
+void CTxMemPool::TrimPqToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining) {
+    AssertLockHeld(cs);
+
+    unsigned nTxnRemoved = 0;
+    CFeeRate maxFeeRateRemoved(0);
+    while (cachedPqInnerUsage > sizelimit) {
+        auto it = mapTx.get<descendant_score>().begin();
+        const auto end = mapTx.get<descendant_score>().end();
+        while (it != end && !it->IsPq()) ++it;
+        assert(it != end);
+
+        CFeeRate removed(it->GetModFeesWithDescendants(), it->GetSizeWithDescendants());
+        removed += incrementalRelayFee;
+        trackPqPackageRemoved(removed);
+        maxFeeRateRemoved = std::max(maxFeeRateRemoved, removed);
+
+        setEntries stage;
+        CalculateDescendants(mapTx.project<0>(it), stage);
+        nTxnRemoved += stage.size();
+
+        std::vector<CTransaction> txn;
+        if (pvNoSpendsRemaining) {
+            txn.reserve(stage.size());
+            for (txiter iter : stage)
+                txn.push_back(iter->GetTx());
+        }
+        RemoveStaged(stage, false, MemPoolRemovalReason::SIZELIMIT);
+        if (pvNoSpendsRemaining) {
+            for (const CTransaction& tx : txn) {
+                for (const CTxIn& txin : tx.vin) {
+                    if (exists(txin.prevout.hash)) continue;
+                    pvNoSpendsRemaining->push_back(txin.prevout);
+                }
+            }
+        }
+    }
+
+    if (maxFeeRateRemoved > CFeeRate(0)) {
+        LogPrint(BCLog::MEMPOOL, "Removed %u PQ-lane txn, PQ rolling minimum fee bumped to %s\n", nTxnRemoved, maxFeeRateRemoved.ToString());
     }
 }
 

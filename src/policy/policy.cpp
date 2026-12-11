@@ -9,7 +9,24 @@
 
 #include <consensus/validation.h>
 #include <coins.h>
+#include <util/system.h>
 
+
+size_t GetPqMempoolSizeLimit(const ArgsManager& args)
+{
+    return args.GetArg("-maxpqmempool", DEFAULT_MAX_PQ_MEMPOOL_SIZE) * 1000000;
+}
+
+bool CheckPqMempoolSizeLimit(const ArgsManager& args, int64_t max_mempool_bytes, std::string& error)
+{
+    const int64_t pq_mib = args.GetArg("-maxpqmempool", DEFAULT_MAX_PQ_MEMPOOL_SIZE);
+    const int64_t global_mib = max_mempool_bytes / 1000000;
+    if (pq_mib < 1 || pq_mib > global_mib) {
+        error = strprintf("-maxpqmempool must be at least 1 MiB and no greater than -maxmempool (%d MiB).", global_mib);
+        return false;
+    }
+    return true;
+}
 
 CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFeeIn)
 {

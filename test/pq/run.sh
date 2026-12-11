@@ -25,7 +25,7 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|cap|wallet|fas0|all] [--profile mldsa65|mldsa44]
+              [--suite consensus|cap|lanes|wallet|fas0|all] [--profile mldsa65|mldsa44]
               [--cap weight|count] [--cap-weight WU] [--cap-count N]
               [--cap-window Y] [--cap-window-max X]
               [--build-dir HARNESS_BUILD]
@@ -58,7 +58,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
-[[ $suite == consensus || $suite == cap || $suite == wallet || $suite == fas0 || $suite == all ]] || usage
+[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == all ]] || usage
 [[ $profile == mldsa65 || $profile == mldsa44 ]] || usage
 [[ $cap == weight || $cap == count ]] || usage
 [[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
@@ -111,11 +111,11 @@ check_interfaces() {
 
 save_excerpts() {
     local suite_name=$1 run_dir=$2 node log
-    if [[ $suite_name == consensus || $suite_name == cap ]]; then
+    if [[ $suite_name == consensus || $suite_name == cap || $suite_name == lanes_* ]]; then
         for node in U P fresh-U fresh-P window-P A B; do
             log=$run_dir/$node/regtest/debug.log
             [[ -f $log ]] || continue
-            grep -E 'pqmldsa|pqcap|ML-DSA-44|ML-DSA-65|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
+            grep -E 'pqmldsa|pqcap|pq-lane|PQ-lane|PQ rolling|ML-DSA-44|ML-DSA-65|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
                 "$log" >"$run_dir/node-$node-excerpt.log" || true
         done
     else
@@ -146,6 +146,13 @@ if [[ $suite == consensus || $suite == all ]]; then
 fi
 if [[ $suite == cap || $suite == all ]]; then
     run_suite cap pq_cap_test.py || status=$?
+fi
+if [[ $suite == lanes || $suite == all ]]; then
+    for lane_test in "$here"/pq_lane_*_test.py; do
+        [[ -f $lane_test ]] || continue
+        lane_name=${lane_test##*/}
+        run_suite "lanes_${lane_name%_test.py}" "$lane_name" || status=$?
+    done
 fi
 if [[ $suite == wallet || $suite == all ]]; then
     run_suite wallet pq_wallet_test.py || status=$?

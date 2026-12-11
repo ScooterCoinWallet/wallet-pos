@@ -13,6 +13,7 @@
 
 #include <string>
 
+class ArgsManager;
 class CCoinsViewCache;
 class CTxOut;
 
@@ -30,6 +31,10 @@ static const unsigned int MAX_P2SH_SIGOPS = 15;
 static const unsigned int MAX_STANDARD_TX_SIGOPS_COST = MAX_BLOCK_SIGOPS_COST/5;
 /** Default for -maxmempool, maximum megabytes of mempool memory usage */
 static const unsigned int DEFAULT_MAX_MEMPOOL_SIZE = 300;
+/** Default for -maxpqmempool, maximum megabytes of PQ entry allocations. */
+static const unsigned int DEFAULT_MAX_PQ_MEMPOOL_SIZE = 8;
+/** Static minimum relay fee for the PQ lane, in satoshis per kilovbyte. */
+static const unsigned int PQ_MIN_RELAY_TX_FEE = 1000;
 /** Default for -incrementalrelayfee, which sets the minimum feerate increase for mempool limiting or BIP 125 replacement **/
 static const unsigned int DEFAULT_INCREMENTAL_RELAY_FEE = 1000;
 /** Default for -bytespersigop */
@@ -76,6 +81,11 @@ static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS = STANDARD_SCR
 /** Used as the flags parameter to sequence and nLocktime checks in non-consensus code. */
 static constexpr unsigned int STANDARD_LOCKTIME_VERIFY_FLAGS = LOCKTIME_VERIFY_SEQUENCE |
                                                                LOCKTIME_MEDIAN_TIME_PAST;
+
+/** Return the configured PQ lane allocation limit in bytes. */
+size_t GetPqMempoolSizeLimit(const ArgsManager& args);
+/** Validate -maxpqmempool against the already validated global byte limit. */
+bool CheckPqMempoolSizeLimit(const ArgsManager& args, int64_t max_mempool_bytes, std::string& error);
 
 CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFee);
 

@@ -506,6 +506,7 @@ static std::vector<RPCResult> MempoolEntryDescription() { return {
     RPCResult{RPCResult::Type::ARR, "spentby", "unconfirmed transactions spending outputs from this transaction",
         {RPCResult{RPCResult::Type::STR_HEX, "transactionid", "child transaction id"}}},
     RPCResult{RPCResult::Type::BOOL, "bip125-replaceable", "Whether this transaction could be replaced due to BIP125 (replace-by-fee)"},
+    RPCResult{RPCResult::Type::BOOL, "pqclass", "Whether this transaction spends at least one native or wrapped PQ input"},
 };}
 
 static void entryToJSON(const CTxMemPool& pool, UniValue& info, const CTxMemPoolEntry& e) EXCLUSIVE_LOCKS_REQUIRED(pool.cs)
@@ -568,6 +569,7 @@ static void entryToJSON(const CTxMemPool& pool, UniValue& info, const CTxMemPool
     }
 
     info.pushKV("bip125-replaceable", rbfStatus);
+    info.pushKV("pqclass", e.IsPq());
 }
 
 UniValue MempoolToJSON(const CTxMemPool& pool, bool verbose)
@@ -1542,6 +1544,16 @@ UniValue MempoolInfoToJSON(const CTxMemPool& pool)
     ret.pushKV("mempoolminfee", ValueFromAmount(std::max(pool.GetMinFee(maxmempool), ::minRelayTxFee).GetFeePerK()));
     ret.pushKV("minrelaytxfee", ValueFromAmount(::minRelayTxFee.GetFeePerK()));
 
+    const size_t maxpqmempool = GetPqMempoolSizeLimit(gArgs);
+    UniValue pq(UniValue::VOBJ);
+    pq.pushKV("size", (int64_t)pool.GetPqTransactionCount());
+    pq.pushKV("bytes", (int64_t)pool.GetPqTotalTxSize());
+    pq.pushKV("usage", (int64_t)pool.PqDynamicMemoryUsage());
+    pq.pushKV("maxpqmempool", (int64_t)maxpqmempool);
+    pq.pushKV("pqmempoolminfee", ValueFromAmount(std::max(pool.GetPqMinFee(maxpqmempool), CFeeRate(PQ_MIN_RELAY_TX_FEE)).GetFeePerK()));
+    pq.pushKV("pqminrelaytxfee", ValueFromAmount(CFeeRate(PQ_MIN_RELAY_TX_FEE).GetFeePerK()));
+    ret.pushKV("pq", pq);
+
     return ret;
 }
 
@@ -1560,6 +1572,15 @@ static UniValue getmempoolinfo(const JSONRPCRequest& request)
                         {RPCResult::Type::NUM, "maxmempool", "Maximum memory usage for the mempool"},
                         {RPCResult::Type::STR_AMOUNT, "mempoolminfee", "Minimum fee rate in " + CURRENCY_UNIT + "/kB for tx to be accepted. Is the maximum of minrelaytxfee and minimum mempool fee"},
                         {RPCResult::Type::STR_AMOUNT, "minrelaytxfee", "Current minimum relay fee for transactions"},
+                        {RPCResult::Type::OBJ, "pq", "PQ-classed mempool lane",
+                            {
+                                {RPCResult::Type::NUM, "size", "Current PQ-classed tx count"},
+                                {RPCResult::Type::NUM, "bytes", "Sum of PQ-classed virtual transaction sizes"},
+                                {RPCResult::Type::NUM, "usage", "PQ-classed transaction allocation usage"},
+                                {RPCResult::Type::NUM, "maxpqmempool", "Maximum PQ-classed allocation usage"},
+                                {RPCResult::Type::STR_AMOUNT, "pqmempoolminfee", "PQ rolling minimum and static relay fee in " + CURRENCY_UNIT + "/kB"},
+                                {RPCResult::Type::STR_AMOUNT, "pqminrelaytxfee", "Static PQ minimum relay fee"},
+                            }},
                     }},
                 RPCExamples{
                     HelpExampleCli("getmempoolinfo", "")

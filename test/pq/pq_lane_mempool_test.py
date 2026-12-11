@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+# Run the PQ mempool-lane matrix, normally via: ./run.sh --suite lanes --profile mldsa65 --u U --p P --workdir WORK
+"""Exercise PQ mempool ordering, accounting, replacement, eviction and reorgs on isolated regtest."""
+
+import argparse
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import pq_cap_test as cap
+import pq_softfork_test as pq
+import pos_softfork_test as base
+from test_framework.messages import CTxInWitness, ToHex
+from test_framework.script import CScript
+
+HERE = Path(__file__).resolve().parent
+NODES = base.NODES
+rpc = base.rpc
+log = base.log
+COIN = base.COIN
+PQ_VALUE = 1_000_000
+DEFAULT_CAP = {"mode": "weight", "weight_limit": 400_000, "count_limit": 2,
+               "window": 3, "window_max": 4}
+
+
+def require(label, ok, detail=""):
+    base.check(label, ok, detail)
+    if not ok:
+        raise RuntimeError(label)
+
+
+def start(node, kind, ordinal, settings=None, restart=False):
+    port = 29300 + ordinal
+    datadir = base.RUN / node
+    datadir.mkdir(mode=0o700, exist_ok=restart)
+    cfg = {"bin": pq.daemon_for(kind), "cli": pq.cli_for(kind), "p2p": port,
+           "rpc": port + 20, "password": secrets.token_hex(24),
+           "now": base.last_time, "label": kind}
+    NODES[node] = cfg
+    conf = datadir / "scootercoin.conf"
+    conf.write_text(f"regtest=1\n[regtest]\nrpcuser=poc\nrpcpassword={cfg['password']}\n")
+    conf.chmod(0o600)
+    args = [
+        str(cfg["bin"]), f"-datadir={datadir}", "-regtest", "-server=1", "-listen=1",
+        "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4", "-keypool=6",
+        f"-bind=127.0.0.1:{port}", f"-port={port}", "-rpcbind=127.0.0.1",
+        "-rpcallowip=127.0.0.1", f"-rpcport={cfg['rpc']}", "-par=1", "-persistmempool=0",
+        "-printtoconsole=0", f"-mocktime={base.last_time}", "-staking=0", "-maxmempool=5",
+        "-wallet=", "-fallbackfee=0.0001", "-debug=net", "-debug=validation",
+        "-debug=mempool", "-debug=mempoolrej",
+    ]
+    selected = settings or cap.CAP
+    if kind == "P":
+        args.append("-walletbroadcast=0")
+        args.extend([f"-vbparams=pqmldsa:1:{pq.MAX_TIME}", f"-pqprofile={pq.PROFILE_NAME}",
+                     f"-pqcap={selected['mode']}", f"-pqcapweight={selected['weight_limit']}",
+                     f"-pqcapcount={selected['count_limit']}", f"-pqcapwindow={selected['window']}",
+                     f"-pqcapwindowmax={selected['window_max']}", "-maxpqmempool=1"])
+    log(f"START {node} kind={kind} loopback p2p={port} rpc={cfg['rpc']} cap={selected if kind == 'P' else 'unsupported'}")
+    with (datadir / "console.log").open("ab") as output:
+        base.procs[node] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+
+    def ready():
+        if base.procs[node].poll() is not None:
+            raise RuntimeError(f"{node} exited before RPC readiness with {base.procs[node].returncode}")
+        try:
+            rpc(node, "getblockcount", quiet=True)
+            return True
+        except (OSError, base.RPCError):
+            return False
+
+    require(f"{node} RPC ready", base.wait_for(f"{node} RPC", ready, laps=120, pause=0.25))
+
+
+def stop(node):
+    process = base.procs[node]
+    if process.poll() is None:
+        rpc(node, "stop")
+    code = process.wait(timeout=60)
+    del base.procs[node]
+    require(f"{node} stopped over RPC with exit 0", code == 0, f"exit={code}")
+
+
+def restart_p(settings=None):
+    stop("P")
+    ordinal = NODES["P"]["p2p"] - 29300
+    start("P", "P", ordinal, settings or DEFAULT_CAP, restart=True)
+    pq.add_peer("P", "U")
+    require("P restart has no persisted PQ entries",
+            all(not entry["pqclass"] for entry in rpc("P", "getrawmempool", True).values()))
+
+
+def lane_tx(pq_coins=(), classical_coins=(), fee=10_000, form="native", output=None, valid=True):
+    pq_coins = list(pq_coins)
+    classical_coins = list(classical_coins)
+    output = cap.PQ_SCRIPT if output is None else output
+    inputs = [(coin[0], coin[1], None) for coin in pq_coins]
+    inputs += [(coin[0], coin[1], pq.P2PK) for coin in classical_coins]
+    total = sum(coin[2] for coin in pq_coins + classical_coins)
+    tx = base.make_tx(inputs, [(total - fee, output)])
+    for vin in tx.vin:
+        vin.nSequence = 0xFFFFFFFD
+    for index in range(len(pq_coins)):
+        if form == "wrapped":
+            tx.vin[index].scriptSig = CScript([bytes(cap.PQ_SCRIPT)])
+    tx.rehash()
+    for index in range(len(pq_coins), len(tx.vin)):
+        base.sign_p2pk_input(tx, index, pq.P2PK)
+    tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+    for index, coin in enumerate(pq_coins):
+        if valid:
+            stack = cap.KEY.witness(tx, index, cap.PQ_SCRIPT, coin[2])
+        else:
+            stack = [bytes([pq.PROFILE]), cap.KEY.public.raw, bytes(pq.ACTIVE_PROFILE["signature"])]
+        tx.wit.vtxinwit[index].scriptWitness.stack = stack
+    tx.rehash()
+    return tx
+
+
+def classical_tx(coin, fee=500):
+    return lane_tx([], [coin], fee=fee, output=pq.P2PK)
+
+
+def accept_tx(tx, label):
+    data = rpc("P", "testmempoolaccept", [ToHex(tx)])[0]
+    require(f"{label} passes testmempoolaccept", data["allowed"], repr(data))
+    require(f"{label} enters P mempool", rpc("P", "sendrawtransaction", ToHex(tx)) == tx.hash)
+
+
+def reject_tx(tx, label, reason):
+    data = rpc("P", "testmempoolaccept", [ToHex(tx)])[0]
+    require(f"{label} rejected for {reason}", not data["allowed"] and data.get("reject-reason") == reason, repr(data))
+    ok, message = base.rpc_try("P", "sendrawtransaction", ToHex(tx))
+    require(f"{label} is not sourced for relay", not ok and reason in str(message) and tx.hash not in rpc("P", "getrawmempool"))
+
+
+def pq_info():
+    return rpc("P", "getmempoolinfo")["pq"]
+
+
+def assert_classical_present(transactions, label):
+    pool = rpc("P", "getrawmempool")
+    require(label, all(tx.hash in pool for tx in transactions),
+            f"missing={[tx.hash for tx in transactions if tx.hash not in pool]}")
+
+
+def fund_more_pq(fund, tip, count=600, classical_count=200):
+    coin = pq.outpoint(fund, 9100)
+    outputs = [(PQ_VALUE, cap.PQ_SCRIPT) for _ in range(count)]
+    outputs += [(PQ_VALUE, pq.P2PK) for _ in range(classical_count)]
+    outputs.append((coin[2] - (count + classical_count) * PQ_VALUE - 100_000, pq.P2PK))
+    funding = base.make_tx([(coin[0], coin[1], pq.P2PK)], outputs)
+    block = cap.accept(tip, "lane-additional-pq-funding", (funding,))
+    cap.NATIVE.extend(pq.outpoint(funding, index) for index in range(count))
+    cap.CLASSICAL = [pq.outpoint(funding, count + index) for index in range(classical_count)]
+    require("additional synthetic PQ outputs are confirmed on P and U",
+            all(base.gettxout(node, funding.hash, 0) is not None for node in ("P", "U")))
+    return block.hash
+
+
+def rpc_and_ordering_case():
+    info = rpc("P", "getmempoolinfo")
+    require("getmempoolinfo exposes exact PQ fields",
+            set(info["pq"]) == {"size", "bytes", "usage", "maxpqmempool", "pqmempoolminfee", "pqminrelaytxfee"}, repr(info))
+    require("PQ lane starts empty with one MiB limit and static fee",
+            info["pq"]["size"] == 0 and info["pq"]["bytes"] == 0 and info["pq"]["usage"] == 0
+            and info["pq"]["maxpqmempool"] == 1_000_000 and info["pq"]["pqminrelaytxfee"] == 0.00001)
+
+    invalid_low = lane_tx([cap.NATIVE.pop(0)], fee=0, valid=False)
+    reject_tx(invalid_low, "invalid-signature low-fee PQ spend", "pq-mempool-min-fee-not-met")
+
+    native = lane_tx([cap.NATIVE.pop(0)])
+    accept_tx(native, "valid native PQ spend")
+    require("getmempoolentry marks native PQ spend", rpc("P", "getmempoolentry", native.hash)["pqclass"] is True)
+    require("getrawmempool verbose marks native PQ spend", rpc("P", "getrawmempool", True)[native.hash]["pqclass"] is True)
+    require("PQ RPC totals include accepted native spend",
+            pq_info()["size"] == 1 and pq_info()["bytes"] == rpc("P", "getmempoolentry", native.hash)["vsize"])
+
+    wrapped = lane_tx([cap.WRAPPED.pop(0)], form="wrapped")
+    accept_tx(wrapped, "valid wrapped PQ spend")
+    require("wrapped spend is PQ-classed", rpc("P", "getmempoolentry", wrapped.hash)["pqclass"] is True)
+    mixed = lane_tx([cap.NATIVE.pop(0)], [cap.CLASSICAL.pop(0)])
+    accept_tx(mixed, "mixed classical and PQ spend")
+    require("mixed spend is PQ-classed with whole vsize", rpc("P", "getmempoolentry", mixed.hash)["pqclass"] is True)
+
+    classical = classical_tx(cap.CLASSICAL.pop(0))
+    accept_tx(classical, "ordinary classical spend")
+    require("ordinary classical spend is not PQ-classed", rpc("P", "getmempoolentry", classical.hash)["pqclass"] is False)
+    require("getrawmempool verbose also marks classical false", rpc("P", "getrawmempool", True)[classical.hash]["pqclass"] is False)
+
+
+def rbf_case():
+    original_classical = [cap.CLASSICAL.pop(0) for _ in range(4)]
+    original = lane_tx([cap.NATIVE.pop(0)], original_classical, fee=5_000)
+    accept_tx(original, "RBF mixed original")
+    before = pq_info()["size"]
+    replacement = lane_tx([], original_classical, fee=30_000, output=pq.P2PK)
+    accept_tx(replacement, "classical replacement of mixed PQ transaction")
+    require("PQ-to-classical RBF removes original and clears its lane accounting",
+            original.hash not in rpc("P", "getrawmempool") and pq_info()["size"] == before - 1
+            and rpc("P", "getmempoolentry", replacement.hash)["pqclass"] is False)
+
+    classical_coin = cap.CLASSICAL.pop(0)
+    classical = classical_tx(classical_coin, fee=1_000)
+    accept_tx(classical, "RBF classical original")
+    replacement = lane_tx([cap.NATIVE.pop(0)], [classical_coin], fee=200_000)
+    accept_tx(replacement, "mixed PQ replacement of classical transaction")
+    require("classical-to-PQ RBF removes original and tags replacement",
+            classical.hash not in rpc("P", "getrawmempool")
+            and rpc("P", "getmempoolentry", replacement.hash)["pqclass"] is True)
+
+
+def package_case():
+    small = dict(DEFAULT_CAP)
+    if cap.MODE == "weight":
+        small["weight_limit"] = 5_900 if pq.PROFILE_NAME == "mldsa65" else 4_200
+    restart_p(small)
+    if cap.MODE == "weight":
+        parent = lane_tx([cap.NATIVE.pop(0)], output=pq.P2PK)
+        accept_tx(parent, "package PQ parent with classical output")
+        require("package parent is PQ-tagged", rpc("P", "getmempoolentry", parent.hash)["pqclass"] is True)
+        child = classical_tx(pq.outpoint(parent, 0), fee=100_000)
+        log(f"PACKAGE weight parent={cap.weight(parent)} child={cap.weight(child)} total={cap.weight(parent) + cap.weight(child)} cap={small['weight_limit']}")
+        reject_tx(child, "high-fee classical child above PQ package weight cap", "pq-lane-package-too-large")
+    else:
+        parent = lane_tx([cap.NATIVE.pop(0)], output=cap.PQ_SCRIPT)
+        accept_tx(parent, "package PQ parent")
+        child = lane_tx([pq.outpoint(parent, 0)], output=cap.PQ_SCRIPT)
+        accept_tx(child, "package second PQ descendant")
+        grandchild = lane_tx([pq.outpoint(child, 0)], output=cap.PQ_SCRIPT)
+        reject_tx(grandchild, "PQ three-entry package above count cap", "pq-lane-package-too-large")
+    restart_p(DEFAULT_CAP)
+
+
+def spam_case():
+    restart_p(DEFAULT_CAP)
+    classical = [classical_tx(cap.CLASSICAL.pop(0)) for _ in range(6)]
+    for index, tx in enumerate(classical):
+        accept_tx(tx, f"classical survivor {index}")
+    global_before = rpc("P", "getmempoolinfo")["mempoolminfee"]
+    accepted = 0
+    for index in range(240):
+        tx = lane_tx([cap.NATIVE.pop(0)], fee=5_000 + index * 2_500)
+        accept_tx(tx, f"PQ spam {index}")
+        accepted += 1
+    info = rpc("P", "getmempoolinfo")
+    require("PQ spam was bounded by its own one MiB lane",
+            accepted == 240 and info["pq"]["usage"] <= 1_000_000 and info["pq"]["size"] < 240, repr(info["pq"]))
+    assert_classical_present(classical, "every classical transaction survives PQ spam")
+    require("PQ rolling fee rises independently of global rolling fee",
+            info["pq"]["pqmempoolminfee"] > info["pq"]["pqminrelaytxfee"]
+            and info["mempoolminfee"] == global_before == 0.00001, repr(info))
+    verbose = rpc("P", "getrawmempool", True)
+    require("PQ RPC count and bytes exactly match tagged entries",
+            info["pq"]["size"] == sum(entry["pqclass"] for entry in verbose.values())
+            and info["pq"]["bytes"] == sum(entry["vsize"] for entry in verbose.values() if entry["pqclass"]))
+    require("unpatched U has no PQ RPC extension", "pq" not in rpc("U", "getmempoolinfo"))
+
+
+def reorg_restore_case():
+    restart_p(DEFAULT_CAP)
+    classical = [classical_tx(cap.CLASSICAL.pop(0)) for _ in range(4)]
+    for index, tx in enumerate(classical):
+        accept_tx(tx, f"reorg classical survivor {index}")
+    tip = rpc("P", "getbestblockhash")
+    first = None
+    total = 0
+    for group in range(4):
+        transactions = [lane_tx([cap.NATIVE.pop(0)], fee=10_000 + (group * 60 + index) * 2_500)
+                        for index in range(60)]
+        total += len(transactions)
+        block = cap.accept(tip, f"lane-reorg-pq-block-{group}", transactions)
+        first = first or block.hash
+        tip = block.hash
+    require("directly mined PQ blocks do not require mempool admission", total == 240 and pq_info()["size"] == 0)
+    pq.drop_peer("P", "U")
+    rpc("P", "invalidateblock", first)
+    info = rpc("P", "getmempoolinfo")
+    require("disconnecting full PQ blocks restores only within the lane limit",
+            info["pq"]["size"] > 0 and info["pq"]["size"] < total and info["pq"]["usage"] <= 1_000_000, repr(info["pq"]))
+    assert_classical_present(classical, "classical transactions survive reorg restoration trim")
+    require("reorg trim raises only the PQ rolling fee",
+            info["pq"]["pqmempoolminfee"] > info["pq"]["pqminrelaytxfee"] and info["mempoolminfee"] == 0.00001)
+    require("all restored entries have exact per-entry class tags",
+            all(entry["pqclass"] for txid, entry in rpc("P", "getrawmempool", True).items() if txid not in {tx.hash for tx in classical}))
+    rpc("P", "reconsiderblock", tip)
+    pq.add_peer("P", "U")
+    pq.agree(tip, ("P", "U"))
+    require("U follows the restored PQ chain", rpc("U", "getbestblockhash") == tip)
+    return tip
+
+
+def below_activation_case(blocks):
+    tip = rpc("P", "getbestblockhash")
+    pq.drop_peer("P", "U")
+    rpc("P", "invalidateblock", blocks[112].hash)
+    info = rpc("P", "getmempoolinfo")
+    require("reorg below activation removes every PQ-classed entry",
+            info["pq"]["size"] == 0 and info["pq"]["bytes"] == 0 and info["pq"]["usage"] == 0, repr(info["pq"]))
+    require("no entry is mis-tagged after activation rollback",
+            all(not entry["pqclass"] for entry in rpc("P", "getrawmempool", True).values()))
+    require("P tip is back before activation", rpc("P", "getbestblockhash") == blocks[111].hash)
+    rpc("P", "reconsiderblock", tip)
+    pq.add_peer("P", "U")
+    pq.agree(tip, ("P", "U"))
+    pq.deployment("active")
+
+
+def main():
+    global DEFAULT_CAP
+    interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
+    require("lane suite namespace has loopback only", [line.split(": ")[1] for line in interfaces.splitlines()] == ["lo"])
+    NODES.clear()
+    base.last_time = int(time.time()) // 16 * 16
+    cap.KEY = pq.MlDsaKey()
+    cap.PQ_SCRIPT = cap.KEY.script()
+    cap.WRAPPED_SCRIPT = pq.p2sh_script(cap.PQ_SCRIPT)
+    if cap.MODE == "count":
+        DEFAULT_CAP = dict(DEFAULT_CAP, mode="count")
+    cap.CAP = DEFAULT_CAP
+    start("U", "U", 1)
+    start("P", "P", 2)
+    pq.add_peer("P", "U")
+    pq.peers("start", ("U", "P"))
+    rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-lane-staker", False)
+    fund, blocks = cap.fund_and_activate()
+    tip = fund_more_pq(fund, blocks[120].hash)
+    selected = set(filter(None, os.environ.get("PQ_LANE_CASES", "ordering,rbf,package,spam,reorg").split(",")))
+    require("lane case selection is valid", selected <= {"ordering", "rbf", "package", "spam", "reorg"}, repr(selected))
+    if "ordering" in selected:
+        rpc_and_ordering_case()
+    if "rbf" in selected:
+        rbf_case()
+    if "package" in selected:
+        package_case()
+    if "spam" in selected:
+        spam_case()
+    if "reorg" in selected:
+        tip = reorg_restore_case()
+        below_activation_case(blocks)
+    require("P and U finish on the same chain tip", rpc("P", "getbestblockhash") == rpc("U", "getbestblockhash"))
+    pq.peers("end", ("U", "P"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_id")
+    parser.add_argument("--profile", choices=sorted(pq.PROFILES), default=os.environ.get("PQ_PROFILE", "mldsa65"))
+    args = parser.parse_args()
+    pq.set_profile(args.profile)
+    if cap.MODE not in ("weight", "count"):
+        sys.exit("PQ_CAP must be weight or count")
+    if not re.fullmatch(r"run-[0-9]+", args.run_id):
+        sys.exit("expected a fresh run-NN identifier")
+    base.RUN = Path(os.environ.get("PQ_WORKDIR", HERE)).resolve() / "run" / args.run_id
+    base.RUN.mkdir(mode=0o700, parents=True)
+    status = 1
+    with (base.RUN / "harness.log").open("x") as base._log:
+        try:
+            main()
+            status = 0 if all(ok for _, ok in base.results) else 1
+        except Exception:
+            log(traceback.format_exc())
+        finally:
+            base.stop_nodes()
+            leftovers = [name for name, process in base.procs.items() if process.poll() is None]
+            status |= bool(leftovers)
+            log(f"leftover daemons tracked by harness: {leftovers}")
+            passed = sum(ok for _, ok in base.results)
+            log(f"SUMMARY {passed}/{len(base.results)} checks passed; exit={status}")
+    sys.exit(status)

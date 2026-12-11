@@ -12,12 +12,16 @@
 #include <script/script.h>
 #include <uint256.h>
 
+#include <atomic>
+
 extern "C" {
 #include <oqs/sig.h>
 #include <oqs/sig_ml_dsa.h>
 }
 
 namespace {
+
+std::atomic<uint64_t> g_pq_mldsa_verifications{0};
 
 constexpr size_t PQ_PROGRAM_BYTES = 32;
 constexpr size_t PQ_WITNESS_ITEMS = 3;
@@ -26,6 +30,7 @@ constexpr unsigned char PQ_SIGHASH_DOMAIN[] = "ScooterCoin/PQWitness/v1";
 template <OQS_STATUS (*Verify)(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*)>
 bool OqsVerify(const unsigned char* message, size_t message_len, const unsigned char* signature, size_t signature_len, const unsigned char* pubkey)
 {
+    g_pq_mldsa_verifications.fetch_add(1, std::memory_order_relaxed);
     return Verify(message, message_len, signature, signature_len, pubkey) == OQS_SUCCESS;
 }
 
@@ -45,6 +50,16 @@ inline bool set_error(ScriptError* ret, const ScriptError serror)
 }
 
 } // namespace
+
+uint64_t GetPqMldsaVerificationCount()
+{
+    return g_pq_mldsa_verifications.load(std::memory_order_relaxed);
+}
+
+void ResetPqMldsaVerificationCount()
+{
+    g_pq_mldsa_verifications.store(0, std::memory_order_relaxed);
+}
 
 bool CastToBool(const valtype& vch)
 {

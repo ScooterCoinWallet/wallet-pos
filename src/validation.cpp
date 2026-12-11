@@ -333,6 +333,8 @@ static void LimitMempoolSize(CTxMemPool& pool, size_t limit, std::chrono::second
     }
 
     std::vector<COutPoint> vNoSpendsRemaining;
+    // Bound the PQ lane first so its growth cannot consume the shared pool.
+    pool.TrimPqToSize(GetPqMempoolSizeLimit(gArgs), &vNoSpendsRemaining);
     pool.TrimToSize(limit, &vNoSpendsRemaining);
     for (const COutPoint& removed : vNoSpendsRemaining)
         ::ChainstateActive().CoinsTip().Uncache(removed);
@@ -501,6 +503,7 @@ private:
         CTxMemPool::setEntries m_all_conflicting;
         CTxMemPool::setEntries m_ancestors;
         std::unique_ptr<CTxMemPoolEntry> m_entry;
+        bool m_is_pq{false};
 
         bool m_replacement_transaction;
         CAmount m_modified_fees;
@@ -516,6 +519,9 @@ private:
     // package limits, etc. As this function can be invoked for "free" by a peer,
     // only tests that are fast should be done here (to avoid CPU DoS).
     bool PreChecks(ATMPArgs& args, Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
+
+    // Cheap PQ classification, capacity and fee checks run before signature work.
+    bool CheckPqLanePolicy(ATMPArgs& args, Workspace& ws, bool include_package) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Run the script checks using our policy flags. As this can be slow, we should
     // only invoke this on transactions that have otherwise passed policy checks.
@@ -560,6 +566,51 @@ private:
     size_t m_limit_descendants;
     size_t m_limit_descendant_size;
 };
+
+bool MemPoolAccept::CheckPqLanePolicy(ATMPArgs& args, Workspace& ws, bool include_package)
+{
+    if (!ws.m_entry) return true;
+    const CTxMemPoolEntry& entry = *ws.m_entry;
+    const size_t pq_limit = GetPqMempoolSizeLimit(gArgs);
+
+    if (ws.m_is_pq && entry.DynamicMemoryUsage() > pq_limit) {
+        return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-lane-package-too-large",
+                                    strprintf("PQ entry usage %d exceeds lane limit %d", entry.DynamicMemoryUsage(), pq_limit));
+    }
+
+    if (include_package) {
+        // Packages are atomic: once any entry is PQ-classed, every entry's
+        // weight participates, including a classical child paying for the package.
+        uint64_t package_weight = entry.GetTxWeight();
+        uint64_t package_count = ws.m_is_pq ? 1 : 0;
+        for (const auto& ancestor : ws.m_ancestors) {
+            if (ws.m_all_conflicting.count(ancestor)) continue;
+            package_weight += ancestor->GetTxWeight();
+            if (ancestor->IsPq()) ++package_count;
+        }
+        if (package_count != 0) {
+            const auto& params = args.m_chainparams.GetConsensus();
+            const bool too_large = params.pqCapMode == Consensus::PqCapMode::WEIGHT
+                ? package_weight > params.pqCapWeight
+                : package_count > params.pqCapCount;
+            if (too_large) {
+                return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-lane-package-too-large",
+                                            strprintf("PQ package weight %d, count %d", package_weight, package_count));
+            }
+        }
+    }
+
+    if (!ws.m_is_pq) return true;
+    const size_t global_limit = gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000;
+    const CFeeRate required_rate = std::max({m_pool.GetMinFee(global_limit), m_pool.GetPqMinFee(pq_limit),
+                                             CFeeRate(PQ_MIN_RELAY_TX_FEE), ::minRelayTxFee});
+    const CAmount required_fee = required_rate.GetFee(entry.GetTxSize());
+    if (required_fee > 0 && ws.m_modified_fees < required_fee) {
+        return args.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "pq-mempool-min-fee-not-met",
+                                    strprintf("%d < %d", ws.m_modified_fees, required_fee));
+    }
+    return true;
+}
 
 bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 {
@@ -721,14 +772,13 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), state.ToString());
     }
 
-    // Once a redeem script is revealed, wrapped PQ spends need the same
-    // pre-ACTIVE policy guard as native spends. A bare P2SH hash cannot be
-    // classified before that revelation.
+    // Classify once against the already fetched prevouts. This also reveals
+    // wrapped PQ programs before any signature verification.
+    ws.m_is_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
+        return IsPqMldsaSpend(m_view.AccessCoin(input.prevout).out, input);
+    });
     if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
-        !PqActiveAfter(::ChainActive().Tip(), params) &&
-        std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
-            return IsPqMldsaSpend(m_view.AccessCoin(input.prevout).out, input);
-        })) {
+        !PqActiveAfter(::ChainActive().Tip(), params) && ws.m_is_pq) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "pqmldsa-not-active");
     }
 
@@ -758,8 +808,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     }
 
     entry.reset(new CTxMemPoolEntry(ptx, nFees, nAcceptTime, ::ChainActive().Height(),
-            fSpendsCoinbase, nSigOpsCost, lp));
+            fSpendsCoinbase, nSigOpsCost, lp, ws.m_is_pq));
     unsigned int nSize = entry->GetTxSize();
+
+    // This inexpensive check deliberately precedes the legacy fee block and
+    // every script check. Package totals are checked again after RBF below.
+    if (!CheckPqLanePolicy(args, ws, false)) return false;
 
     if (nSigOpsCost > MAX_STANDARD_TX_SIGOPS_COST)
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "bad-txns-too-many-sigops",
@@ -962,6 +1016,10 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                         FormatMoney(::incrementalRelayFee.GetFee(nSize))));
         }
     }
+
+    // RBF conflicts and all of their descendants are now known. Recompute the
+    // package without those entries and re-check the PQ fee before scripts.
+    if (!CheckPqLanePolicy(args, ws, true)) return false;
     return true;
 }
 

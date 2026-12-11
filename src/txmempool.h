@@ -71,6 +71,7 @@ private:
     const int64_t nTime;            //!< Local time when entering the mempool
     const unsigned int entryHeight; //!< Chain height when entering the mempool
     const bool spendsCoinbase;      //!< keep track of transactions that spend a coinbase
+    const bool pqClass;             //!< spends at least one native or wrapped PQ input
     const int64_t sigOpCost;        //!< Total sigop cost
     int64_t feeDelta;          //!< Used for determining the priority of the transaction for mining in a block
     LockPoints lockPoints;     //!< Track the height and time at which tx was final
@@ -92,7 +93,7 @@ public:
     CTxMemPoolEntry(const CTransactionRef& _tx, const CAmount& _nFee,
                     int64_t _nTime, unsigned int _entryHeight,
                     bool spendsCoinbase,
-                    int64_t nSigOpsCost, LockPoints lp);
+                    int64_t nSigOpsCost, LockPoints lp, bool isPq = false);
 
     const CTransaction& GetTx() const { return *this->tx; }
     CTransactionRef GetSharedTx() const { return this->tx; }
@@ -104,6 +105,7 @@ public:
     int64_t GetSigOpCost() const { return sigOpCost; }
     int64_t GetModifiedFee() const { return nFee + feeDelta; }
     size_t DynamicMemoryUsage() const { return nUsageSize; }
+    bool IsPq() const { return pqClass; }
     const LockPoints& GetLockPoints() const { return lockPoints; }
 
     // Adjusts the descendant state.
@@ -449,14 +451,21 @@ private:
 
     uint64_t totalTxSize;      //!< sum of all mempool tx's virtual sizes. Differs from serialized tx size since witness data is discounted. Defined in BIP 141.
     uint64_t cachedInnerUsage; //!< sum of dynamic memory usage of all the map elements (NOT the maps themselves)
+    uint64_t pqTxCount;        //!< number of PQ-classed entries
+    uint64_t pqTotalTxSize;    //!< sum of PQ-classed entries' virtual sizes
+    uint64_t cachedPqInnerUsage; //!< sum of PQ-classed entries' transaction allocations
 
     mutable int64_t lastRollingFeeUpdate;
     mutable bool blockSinceLastRollingFeeBump;
     mutable double rollingMinimumFeeRate; //!< minimum fee to get into the pool, decreases exponentially
+    mutable int64_t lastPqRollingFeeUpdate;
+    mutable bool blockSinceLastPqRollingFeeBump;
+    mutable double rollingPqMinimumFeeRate; //!< separate PQ-lane rolling minimum
     mutable uint64_t m_epoch;
     mutable bool m_has_epoch_guard;
 
     void trackPackageRemoved(const CFeeRate& rate) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    void trackPqPackageRemoved(const CFeeRate& rate) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     bool m_is_loaded GUARDED_BY(cs){false};
 
@@ -653,11 +662,17 @@ public:
       */
     CFeeRate GetMinFee(size_t sizelimit) const;
 
+    /** Separate rolling minimum for PQ-classed transactions. */
+    CFeeRate GetPqMinFee(size_t sizelimit) const;
+
     /** Remove transactions from the mempool until its dynamic size is <= sizelimit.
       *  pvNoSpendsRemaining, if set, will be populated with the list of outpoints
       *  which are not in mempool which no longer have any spends in this mempool.
       */
     void TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** Evict PQ-rooted packages until PQ entry allocations fit the lane limit. */
+    void TrimPqToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpendsRemaining = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /** Expire all transaction (and their dependencies) in the mempool older than time. Return the number of removed transactions. */
     int Expire(std::chrono::seconds time) EXCLUSIVE_LOCKS_REQUIRED(cs);
@@ -704,6 +719,24 @@ public:
     std::vector<TxMempoolInfo> infoAll() const;
 
     size_t DynamicMemoryUsage() const;
+
+    uint64_t GetPqTransactionCount() const
+    {
+        LOCK(cs);
+        return pqTxCount;
+    }
+
+    uint64_t GetPqTotalTxSize() const
+    {
+        LOCK(cs);
+        return pqTotalTxSize;
+    }
+
+    size_t PqDynamicMemoryUsage() const
+    {
+        LOCK(cs);
+        return cachedPqInnerUsage;
+    }
 
 private:
     /** UpdateForDescendants is used by UpdateTransactionsFromBlock to update

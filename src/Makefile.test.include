@@ -217,6 +217,7 @@ BITCOIN_TESTS =\
   test/policyestimator_tests.cpp \
   test/pow_tests.cpp \
   test/pq_cap_tests.cpp \
+  test/pq_mempool_tests.cpp \
   test/pq_mldsa_tests.cpp \
   test/prevector_tests.cpp \
   test/raii_event_tests.cpp \

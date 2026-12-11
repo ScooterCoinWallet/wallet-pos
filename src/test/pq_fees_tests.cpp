@@ -172,6 +172,10 @@ BOOST_AUTO_TEST_CASE(new_file_round_trips_both_and_legacy_reader_ignores_it)
     BOOST_REQUIRE(!file.IsNull());
     BOOST_REQUIRE(original.Write(file));
     Rewind(file);
+    int outer_version = 0;
+    file >> outer_version;
+    BOOST_CHECK_EQUAL(outer_version, 0x50514631); // "PQF1"
+    Rewind(file);
 
     // This is the legacy CBlockPolicyEstimator::Read implementation: the new
     // outer version is newer than the client, so it ignores the file safely.
@@ -185,6 +189,35 @@ BOOST_AUTO_TEST_CASE(new_file_round_trips_both_and_legacy_reader_ignores_it)
                       original.estimateFee(2, FeeEstimateLane::CLASSICAL).GetFeePerK());
     BOOST_CHECK_EQUAL(restored.estimateFee(2, FeeEstimateLane::PQ).GetFeePerK(),
                       original.estimateFee(2, FeeEstimateLane::PQ).GetFeePerK());
+}
+
+BOOST_AUTO_TEST_CASE(truncated_lane_file_is_rejected_without_changing_live_estimates)
+{
+    CBlockPolicyEstimator original;
+    for (unsigned int height = 0; height < 30; ++height) {
+        ProcessFacadeBlock(original, height, 500, 50000);
+    }
+    CAutoFile file(std::tmpfile(), SER_DISK, CLIENT_VERSION);
+    BOOST_REQUIRE(!file.IsNull());
+    BOOST_REQUIRE(original.Write(file));
+    const long file_size = std::ftell(file.Get());
+    BOOST_REQUIRE_GT(file_size, 2);
+    Rewind(file);
+    std::vector<unsigned char> bytes(static_cast<size_t>(file_size));
+    BOOST_REQUIRE_EQUAL(std::fread(bytes.data(), 1, bytes.size(), file.Get()), bytes.size());
+
+    CAutoFile truncated(std::tmpfile(), SER_DISK, CLIENT_VERSION);
+    BOOST_REQUIRE(!truncated.IsNull());
+    const size_t truncated_size = bytes.size() / 2;
+    BOOST_REQUIRE_EQUAL(std::fwrite(bytes.data(), 1, truncated_size, truncated.Get()), truncated_size);
+    Rewind(truncated);
+
+    const CAmount classical_before = original.estimateFee(2, FeeEstimateLane::CLASSICAL).GetFeePerK();
+    const CAmount pq_before = original.estimateFee(2, FeeEstimateLane::PQ).GetFeePerK();
+    BOOST_REQUIRE(classical_before > 0 && pq_before > 0);
+    BOOST_CHECK(!original.Read(truncated));
+    BOOST_CHECK_EQUAL(original.estimateFee(2, FeeEstimateLane::CLASSICAL).GetFeePerK(), classical_before);
+    BOOST_CHECK_EQUAL(original.estimateFee(2, FeeEstimateLane::PQ).GetFeePerK(), pq_before);
 }
 
 BOOST_AUTO_TEST_CASE(empty_pq_lane_reports_insufficient_history)

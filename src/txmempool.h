@@ -346,6 +346,9 @@ struct TxMempoolInfo
 
     /** The fee delta. */
     int64_t nFeeDelta;
+
+    /** Whether this entry belongs to the PQ fee and relay lane. */
+    bool isPq;
 };
 
 /** Reason why a transaction was removed from the mempool,
@@ -458,6 +461,8 @@ private:
     uint64_t pqTxCount;        //!< number of PQ-classed entries
     uint64_t pqTotalTxSize;    //!< sum of PQ-classed entries' virtual sizes
     uint64_t cachedPqInnerUsage; //!< sum of PQ-classed entries' transaction allocations
+    uint64_t pqTotalWeight;    //!< sum of PQ-classed entries' transaction weights
+    int64_t pqOldestEntryTime; //!< oldest PQ entry time, or zero when the lane is empty
 
     mutable int64_t lastRollingFeeUpdate;
     mutable bool blockSinceLastRollingFeeBump;

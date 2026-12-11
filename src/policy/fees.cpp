@@ -972,8 +972,8 @@ void CBlockPolicyEstimatorLane::FlushUnconfirmed() {
 }
 
 namespace {
-/** New outer format: an unpatched node rejects this before reading lane state. */
-constexpr int FEE_ESTIMATES_LANES_VERSION = 200101;
+/** Distinctive "PQF1" marker, far above plausible client-version values. */
+constexpr int FEE_ESTIMATES_LANES_VERSION = 0x50514631;
 static_assert(FEE_ESTIMATES_LANES_VERSION > CLIENT_VERSION, "lane file must be up-version to legacy readers");
 }
 

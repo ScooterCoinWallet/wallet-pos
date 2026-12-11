@@ -159,15 +159,58 @@ def assert_classical_present(transactions, label):
             f"missing={[tx.hash for tx in transactions if tx.hash not in pool]}")
 
 
+def accept_pq_blocks(tip, label, transactions):
+    """Mine every PQ spend in blocks sized from the active consensus cap."""
+    active = rpc("P", "getblockchaininfo")["softforks"]["pqmldsa"]["pq_cap"]
+    require(f"{label} uses the selected cap mode", active["mode"] == cap.MODE, repr(active))
+    blocks = []
+    mined = 0
+    remaining = list(transactions)
+    while remaining:
+        if active["mode"] == "count":
+            require(f"{label} count fixture is valid across the rolling window",
+                    active["window_max"] >= active["window"] * active["count_limit"], repr(active))
+            batch_size = active["count_limit"]
+            batch = remaining[:batch_size]
+        else:
+            batch = []
+            batch_weight = 0
+            for tx in remaining:
+                tx_weight = cap.weight(tx)
+                require(f"{label} transaction fits the weight cap", tx_weight <= active["weight_limit"])
+                if batch and batch_weight + tx_weight > active["weight_limit"]:
+                    break
+                batch.append(tx)
+                batch_weight += tx_weight
+        block = cap.accept(tip, f"{label}-{len(blocks)}", batch)
+        blocks.append(block)
+        tip = block.hash
+        mined += len(batch)
+        remaining = remaining[len(batch):]
+    require(f"{label} mined every PQ transaction", mined == len(transactions))
+    return blocks
+
+
 def fund_more_pq(fund, tip, count=1200, classical_count=200):
     coin = pq.outpoint(fund, 9100)
+    # Cap-valid count-mode reorg fixtures need more PoS blocks than the PoW
+    # chain has kernels. Supply separate synthetic P2PK kernels without taking
+    # any of the classical or PQ transaction fixtures below.
+    stake_count = 200 if cap.MODE == "count" else 0
     outputs = [(PQ_VALUE, cap.PQ_SCRIPT) for _ in range(count)]
-    outputs += [(PQ_VALUE, pq.P2PK) for _ in range(classical_count)]
-    outputs.append((coin[2] - (count + classical_count) * PQ_VALUE - 100_000, pq.P2PK))
+    outputs += [(PQ_VALUE, pq.P2PK) for _ in range(classical_count + stake_count)]
+    outputs.append((coin[2] - (count + classical_count + stake_count) * PQ_VALUE - 100_000, pq.P2PK))
     funding = base.make_tx([(coin[0], coin[1], pq.P2PK)], outputs)
     block = cap.accept(tip, "lane-additional-pq-funding", (funding,))
     cap.NATIVE.extend(pq.outpoint(funding, index) for index in range(count))
     cap.CLASSICAL = [pq.outpoint(funding, count + index) for index in range(classical_count)]
+    funding_height = rpc("P", "getblockheader", block.hash)["height"]
+    for index in range(stake_count):
+        kernel = pq.outpoint(funding, count + classical_count + index)
+        base.stake_heights[kernel[:2]] = (funding_height, block.hash)
+        base.stake_pool.append(kernel)
+    require("count fixture has enough independent synthetic PoS kernels",
+            stake_count == 0 or len(base.stake_pool) >= stake_count)
     require("additional synthetic PQ outputs are confirmed on P and U",
             all(base.gettxout(node, funding.hash, 0) is not None for node in ("P", "U")))
     return block.hash
@@ -304,9 +347,9 @@ def reorg_bypass_fee_case():
     # disconnect a later block containing transactions below that fee floor.
     tip = rpc("P", "getbestblockhash")
     for group in range(4):
-        block = cap.accept(tip, f"lane-rolling-fee-pressure-block-{group}",
-                           pressure[group * 60:(group + 1) * 60])
-        tip = block.hash
+        blocks = accept_pq_blocks(tip, f"lane-rolling-fee-pressure-block-{group}",
+                                  pressure[group * 60:(group + 1) * 60])
+        tip = blocks[-1].hash
     low_pq = lane_tx([cap.NATIVE.pop(0)], fee=10_000)
     low_classical = classical_tx(cap.CLASSICAL.pop(0), fee=500)
     block = cap.accept(tip, "lane-reorg-below-rolling-pq-fee", (low_pq, low_classical))
@@ -341,10 +384,22 @@ def reorg_restore_case():
         transactions = [lane_tx([cap.NATIVE.pop(0)], fee=10_000 + (group * 60 + index) * 2_500)
                         for index in range(60)]
         total += len(transactions)
-        block = cap.accept(tip, f"lane-reorg-pq-block-{group}", transactions)
-        first = first or block.hash
-        tip = block.hash
+        blocks = accept_pq_blocks(tip, f"lane-reorg-pq-block-{group}", transactions)
+        first = first or blocks[0].hash
+        tip = blocks[-1].hash
     require("directly mined PQ blocks do not require mempool admission", total == 240 and pq_info()["size"] == 0)
+    if cap.MODE == "count":
+        # Count mode needs many small blocks, and the bounded disconnect queue
+        # may restore fewer entries than in weight mode. Pre-fill just below
+        # the lane limit so those restored entries still exercise PQ trimming.
+        for index in range(240):
+            accept_tx(lane_tx([cap.NATIVE.pop(0)], fee=200_000 + index * 2_500),
+                      f"reorg restoration pressure {index}")
+            if pq_info()["usage"] >= 950_000:
+                break
+        require("count reorg pressure stays just below the lane limit without raising its fee",
+                950_000 <= pq_info()["usage"] <= 1_000_000
+                and pq_info()["pqmempoolminfee"] == pq_info()["pqminrelaytxfee"], repr(pq_info()))
     pq.drop_peer("P", "U")
     rpc("P", "invalidateblock", first)
     info = rpc("P", "getmempoolinfo")
@@ -388,7 +443,8 @@ def main():
     cap.PQ_SCRIPT = cap.KEY.script()
     cap.WRAPPED_SCRIPT = pq.p2sh_script(cap.PQ_SCRIPT)
     if cap.MODE == "count":
-        DEFAULT_CAP = dict(DEFAULT_CAP, mode="count")
+        # Full blocks at the per-block limit also fit every rolling window.
+        DEFAULT_CAP = dict(DEFAULT_CAP, mode="count", window=24, window_max=48)
     cap.CAP = DEFAULT_CAP
     start("U", "U", 1)
     start("P", "P", 2)
@@ -396,6 +452,16 @@ def main():
     pq.peers("start", ("U", "P"))
     rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-lane-staker", False)
     fund, blocks = cap.fund_and_activate()
+    if cap.MODE == "count":
+        # The early synthetic coinstake outputs bridge the maturity gap between
+        # the original PoW kernels and the additional kernels funded at 121.
+        for height in range(111, 121):
+            coinstake = blocks[height].vtx[1]
+            require(f"early coinstake {height} has the expected synthetic kernel output",
+                    coinstake.vout[1].scriptPubKey == pq.P2PK)
+            kernel = (coinstake.hash, 1, coinstake.vout[1].nValue)
+            base.stake_heights[kernel[:2]] = (height, blocks[height].hash)
+            base.stake_pool.append(kernel)
     tip = fund_more_pq(fund, blocks[120].hash)
     selected = set(filter(None, os.environ.get("PQ_LANE_CASES", "ordering,rbf,package,spam,reorgfee,reorg").split(",")))
     require("lane case selection is valid", selected <= {"ordering", "rbf", "package", "spam", "reorgfee", "reorg"}, repr(selected))

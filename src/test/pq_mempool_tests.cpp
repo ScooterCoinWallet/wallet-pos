@@ -392,24 +392,42 @@ BOOST_AUTO_TEST_CASE(accounting_remove_block_reorg_and_check)
     CMutableTransaction pq = Spend(COutPoint(uint256S("40"), 0), CScript() << OP_TRUE, TEST_AMOUNT, 1000);
     pq.vin[0].scriptWitness.stack = {std::vector<unsigned char>(1952, 1), std::vector<unsigned char>(3309, 2)};
     CMutableTransaction classical = Spend(COutPoint(uint256S("41"), 0), CScript() << OP_TRUE, TEST_AMOUNT, 1000);
+    CMutableTransaction pq_later = Spend(COutPoint(uint256S("42"), 0), CScript() << OP_TRUE, TEST_AMOUNT, 1000);
+    pq_later.vin[0].scriptWitness.stack = {std::vector<unsigned char>(1952, 3), std::vector<unsigned char>(3309, 4)};
     view.AddCoin(pq.vin[0].prevout, Coin(CTxOut(TEST_AMOUNT, CScript() << OP_TRUE), 1, false, false), false);
     view.AddCoin(classical.vin[0].prevout, Coin(CTxOut(TEST_AMOUNT, CScript() << OP_TRUE), 1, false, false), false);
+    view.AddCoin(pq_later.vin[0].prevout, Coin(CTxOut(TEST_AMOUNT, CScript() << OP_TRUE), 1, false, false), false);
 
-    const CTxMemPoolEntry pq_entry = MakeEntry(pq, 1000, true);
+    const CTxMemPoolEntry pq_entry = MakeEntry(pq, 1000, true, 100);
+    const CTxMemPoolEntry pq_later_entry = MakeEntry(pq_later, 1000, true, 200);
     pool.addUnchecked(pq_entry);
+    pool.addUnchecked(pq_later_entry);
     pool.addUnchecked(MakeEntry(classical, 1000, false));
-    BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 1U);
-    BOOST_CHECK_EQUAL(pool.GetPqTotalTxSize(), pq_entry.GetTxSize());
-    BOOST_CHECK_EQUAL(pool.PqDynamicMemoryUsage(), pq_entry.DynamicMemoryUsage());
+    BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 2U);
+    BOOST_CHECK_EQUAL(pool.GetPqTotalTxSize(), pq_entry.GetTxSize() + pq_later_entry.GetTxSize());
+    BOOST_CHECK_EQUAL(pool.PqDynamicMemoryUsage(), pq_entry.DynamicMemoryUsage() + pq_later_entry.DynamicMemoryUsage());
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().first, pq_entry.GetTxWeight() + pq_later_entry.GetTxWeight());
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 100);
+    BOOST_CHECK(pool.info(pq.GetHash()).isPq);
+    BOOST_CHECK(!pool.info(classical.GetHash()).isPq);
     pool.check(&view);
 
     pool.removeForReorg(&view, 2, STANDARD_LOCKTIME_VERIFY_FLAGS);
-    BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 1U);
+    BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 2U);
     pool.check(&view);
     pool.removeForBlock({MakeTransactionRef(pq)}, 2);
+    BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 1U);
+    BOOST_CHECK_EQUAL(pool.GetPqTotalTxSize(), pq_later_entry.GetTxSize());
+    BOOST_CHECK_EQUAL(pool.PqDynamicMemoryUsage(), pq_later_entry.DynamicMemoryUsage());
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().first, pq_later_entry.GetTxWeight());
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 200);
+    pool.check(&view);
+    pool.removeRecursive(CTransaction(pq_later), MemPoolRemovalReason::REORG);
     BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 0U);
     BOOST_CHECK_EQUAL(pool.GetPqTotalTxSize(), 0U);
     BOOST_CHECK_EQUAL(pool.PqDynamicMemoryUsage(), 0U);
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().first, 0U);
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 0);
     pool.check(&view);
     pool.removeRecursive(CTransaction(classical), MemPoolRemovalReason::REORG);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
@@ -528,9 +546,12 @@ BOOST_AUTO_TEST_CASE(pq_relay_token_bucket_refill_burst_and_overflow)
     BOOST_CHECK(bucket.TrySpend(2000, std::chrono::microseconds(3000000)));
     BOOST_CHECK_EQUAL(bucket.GetTokens(), 0U);
 
-    // Burst is a hard ceiling and backwards clocks never mint tokens.
+    // Burst is a hard ceiling and backwards clocks never mint tokens, including
+    // when the clock subsequently returns to the already-credited timestamp.
     BOOST_CHECK(bucket.TrySpend(2000, std::chrono::microseconds(5000000)));
     BOOST_CHECK(!bucket.TrySpend(1, std::chrono::microseconds(4000000)));
+    BOOST_CHECK(!bucket.TrySpend(1, std::chrono::microseconds(5000000)));
+    BOOST_CHECK_EQUAL(bucket.GetTokens(), 0U);
 
     const uint64_t maximum = std::numeric_limits<uint64_t>::max();
     PqTokenBucket saturated(maximum, maximum);
@@ -594,6 +615,17 @@ BOOST_AUTO_TEST_CASE(pq_relay_budget_precedes_mldsa_and_charges_once)
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "pq-relay-byte-budget");
     BOOST_CHECK_EQUAL(GetPqMldsaVerificationCount(), 0U);
     BOOST_CHECK_EQUAL(calls, 1);
+
+    int slot_calls = 0;
+    PqRelayCheck no_slot = [&slot_calls](size_t) {
+        ++slot_calls;
+        return PqRelayCheckResult::IN_FLIGHT_LIMIT;
+    };
+    state = TxValidationState();
+    BOOST_CHECK(!Accept(tx, state, false, &no_slot));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "pq-relay-in-flight-limit");
+    BOOST_CHECK_EQUAL(GetPqMldsaVerificationCount(), 0U);
+    BOOST_CHECK_EQUAL(slot_calls, 1);
 
     PqRelayCheck allow = [&calls](size_t) {
         ++calls;

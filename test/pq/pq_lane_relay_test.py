@@ -113,38 +113,75 @@ def inv_hashes(payload):
     return result
 
 
-def announcement_case(low_pq, classical):
-    observer = base.Peer("Q")
+def collect_announcements(observer, classical_hash):
+    announced = set()
+    classical_seen_laps = 0
+    observer.sock.settimeout(0.2)
+    for _ in range(100):
+        try:
+            command, payload = observer.recv()
+            if command == "inv":
+                announced.update(inv_hashes(payload))
+            elif command == "ping":
+                observer.send("pong", payload)
+        except (TimeoutError, OSError):
+            pass
+        if classical_hash in announced:
+            classical_seen_laps += 1
+        if classical_seen_laps >= 12:
+            break
+        base.last_time += 1
+        base.set_time(base.last_time)
+        time.sleep(0.1)
+    return announced
+
+
+def announcement_case(observer, low_pq, classical):
     try:
-        observer.send("filterclear", b"")
-        observer.send("feefilter", struct.pack("<Q", 0))
-        ping(observer)
+        # No mempool request: this inventory must come from trickle relay.
+        trickled = collect_announcements(observer, classical.hash)
+        require("trickle announces the classical transaction at the same feerate", classical.hash in trickled,
+                f"classical={classical.hash} announced={len(trickled)}")
+        require("trickle filters the PQ transaction below the rolling PQ lane fee", low_pq not in trickled,
+                f"low_pq={low_pq} announced={len(trickled)}")
+
         observer.send("mempool", b"")
-        announced = set()
-        classical_seen_laps = 0
-        observer.sock.settimeout(0.2)
-        for _ in range(100):
-            try:
-                command, payload = observer.recv()
-                if command == "inv":
-                    announced.update(inv_hashes(payload))
-                elif command == "ping":
-                    observer.send("pong", payload)
-            except (TimeoutError, OSError):
-                pass
-            if classical.hash in announced:
-                classical_seen_laps += 1
-            if classical_seen_laps >= 12:
-                break
-            base.last_time += 1
-            base.set_time(base.last_time)
-            time.sleep(0.1)
-        require("classical transaction at the same feerate is announced", classical.hash in announced,
-                f"classical={classical.hash} announced={len(announced)}")
-        require("PQ transaction below the rolling PQ lane fee is not announced", low_pq not in announced,
-                f"low_pq={low_pq} announced={len(announced)}")
+        bip35 = collect_announcements(observer, classical.hash)
+        require("BIP35 announces the classical transaction at the same feerate", classical.hash in bip35,
+                f"classical={classical.hash} announced={len(bip35)}")
+        require("BIP35 filters the PQ transaction below the rolling PQ lane fee", low_pq not in bip35,
+                f"low_pq={low_pq} announced={len(bip35)}")
     finally:
         observer.close()
+
+
+def orphan_reprocess_case(sender, serialized_size):
+    # Refill exactly enough budget for one parent and one PQ orphan.
+    time.sleep(2.2)
+    parent = lane.lane_tx([cap.NATIVE.pop(0)], fee=30000)
+    child = lane.lane_tx([pq.outpoint(parent, 0)], fee=30000)
+    require("orphan parent and child use the budgeted transaction size",
+            len(parent.serialize_with_witness()) == serialized_size
+            and len(child.serialize_with_witness()) == serialized_size)
+    debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
+
+    sender.send("tx", child.serialize_with_witness())
+    ping(sender)
+    debug = base.debug_tail("Q", debug_start)[1]
+    require("missing-input PQ child is stored as an orphan without a relay charge",
+            child.hash not in base.rpc("Q", "getrawmempool")
+            and debug.count("PQ relay bytes charged:") == 0
+            and debug.count("PQ relay policy passed:") == 0, debug)
+
+    sender.send("tx", parent.serialize_with_witness())
+    ping(sender)
+    debug = base.debug_tail("Q", debug_start)[1]
+    require("parent acceptance reprocesses the PQ orphan into the mempool",
+            all(tx.hash in base.rpc("Q", "getrawmempool") for tx in (parent, child)))
+    require("orphan reprocessing charges the parent and child exactly once each",
+            debug.count("PQ relay bytes charged:") == 2
+            and debug.count("PQ relay policy passed:") == 2, debug)
+    wait_relayed([parent, child], "reprocessed PQ orphan and its parent relay to P")
 
 
 def fee_rate_sat_kvb(entry):
@@ -153,33 +190,47 @@ def fee_rate_sat_kvb(entry):
 
 
 def announcement_setup():
-    for index in range(240):
-        tx = lane.lane_tx([cap.NATIVE.pop(0)], fee=5000 + index * 10)
-        require(f"local RPC PQ lane filler {index}", base.rpc("Q", "sendrawtransaction", ToHex(tx)) == tx.hash)
-    info = base.rpc("Q", "getmempoolinfo")["pq"]
-    rolling = Decimal(str(info["pqmempoolminfee"])) * COIN
-    require("PQ filler raises the independent rolling fee above its static floor",
-            rolling > Decimal(str(info["pqminrelaytxfee"])) * COIN, repr(info))
-    verbose = base.rpc("Q", "getrawmempool", True)
-    candidates = [(txid, entry) for txid, entry in verbose.items()
-                  if entry["pqclass"] and fee_rate_sat_kvb(entry) < rolling]
-    require("a retained PQ entry lies below the new rolling fee", bool(candidates))
-    low_txid, low_entry = min(candidates, key=lambda item: fee_rate_sat_kvb(item[1]))
+    observer = base.Peer("Q")
+    try:
+        observer.send("filterclear", b"")
+        observer.send("feefilter", struct.pack("<Q", 0))
+        ping(observer)
+        # Connect before filling the lane so every survivor is also a candidate
+        # in this observer's trickle inventory, not only in a BIP35 response.
+        # Freeze mocktime so no early trickle announces a candidate before the
+        # rolling PQ floor has risen above it.
+        for node in ("U", "P", "Q"):
+            base.rpc(node, "setmocktime", 1)
+        for index in range(240):
+            tx = lane.lane_tx([cap.NATIVE.pop(0)], fee=5000 + index * 10)
+            require(f"local RPC PQ lane filler {index}", base.rpc("Q", "sendrawtransaction", ToHex(tx)) == tx.hash)
+        info = base.rpc("Q", "getmempoolinfo")["pq"]
+        rolling = Decimal(str(info["pqmempoolminfee"])) * COIN
+        require("PQ filler raises the independent rolling fee above its static floor",
+                rolling > Decimal(str(info["pqminrelaytxfee"])) * COIN, repr(info))
+        verbose = base.rpc("Q", "getrawmempool", True)
+        candidates = [(txid, entry) for txid, entry in verbose.items()
+                      if entry["pqclass"] and fee_rate_sat_kvb(entry) < rolling]
+        require("a retained PQ entry lies below the new rolling fee", bool(candidates))
+        low_txid, low_entry = min(candidates, key=lambda item: fee_rate_sat_kvb(item[1]))
 
-    low_fee = int(Decimal(str(low_entry["fees"]["base"])) * COIN)
-    coin = cap.CLASSICAL.pop(0)
-    probe = lane.classical_tx(coin, fee=500)
-    classical_vsize = (cap.weight(probe) + 3) // 4
-    classical_fee = max(1, low_fee * classical_vsize // low_entry["vsize"])
-    classical = lane.classical_tx(coin, fee=classical_fee)
-    require("matched-fee classical transaction enters Q", base.rpc("Q", "sendrawtransaction", ToHex(classical)) == classical.hash)
-    classical_entry = base.rpc("Q", "getrawmempool", True)[classical.hash]
-    require("classical and low PQ survivor have equal feerates within one sat/vB rounding",
-            abs(fee_rate_sat_kvb(classical_entry) - fee_rate_sat_kvb(low_entry)) < 1000,
-            f"classical={fee_rate_sat_kvb(classical_entry)} pq={fee_rate_sat_kvb(low_entry)}")
-    require("both announcement probes are above the peer zero filter and classical remains below PQ rolling",
-            fee_rate_sat_kvb(low_entry) > 0 and fee_rate_sat_kvb(classical_entry) < rolling)
-    announcement_case(low_txid, classical)
+        low_fee = int(Decimal(str(low_entry["fees"]["base"])) * COIN)
+        coin = cap.CLASSICAL.pop(0)
+        probe = lane.classical_tx(coin, fee=500)
+        classical_vsize = (cap.weight(probe) + 3) // 4
+        classical_fee = max(1, low_fee * classical_vsize // low_entry["vsize"])
+        classical = lane.classical_tx(coin, fee=classical_fee)
+        require("matched-fee classical transaction enters Q", base.rpc("Q", "sendrawtransaction", ToHex(classical)) == classical.hash)
+        classical_entry = base.rpc("Q", "getrawmempool", True)[classical.hash]
+        require("classical and low PQ survivor have equal feerates within one sat/vB rounding",
+                abs(fee_rate_sat_kvb(classical_entry) - fee_rate_sat_kvb(low_entry)) < 1000,
+                f"classical={fee_rate_sat_kvb(classical_entry)} pq={fee_rate_sat_kvb(low_entry)}")
+        require("both announcement probes are above the peer zero filter and classical remains below PQ rolling",
+                fee_rate_sat_kvb(low_entry) > 0 and fee_rate_sat_kvb(classical_entry) < rolling)
+        base.set_time(base.last_time)
+        announcement_case(observer, low_txid, classical)
+    finally:
+        observer.close()
 
 
 def main():
@@ -257,6 +308,7 @@ def main():
                 f"policy-lines={debug.count('PQ relay policy passed:')}")
         wait_relayed(overflow, "refilled PQ transactions relay to P")
 
+        orphan_reprocess_case(sender, serialized_size)
         announcement_setup()
         pq.peers("end", ("U", "P", "Q"))
     finally:

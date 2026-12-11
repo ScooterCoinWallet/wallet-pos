@@ -157,7 +157,9 @@ bool PqTokenBucket::TrySpend(uint64_t bytes, std::chrono::microseconds now)
             m_tokens += refill;
         }
     }
-    if (now != m_last_refill) m_last_refill = now;
+    // Never move the refill epoch backwards: a later return to the current
+    // timestamp must not credit the same interval twice.
+    if (now > m_last_refill) m_last_refill = now;
     if (bytes > m_tokens) return false;
     m_tokens -= bytes;
     return true;
@@ -1605,13 +1607,9 @@ bool static AlreadyHave(const CInv& inv, const CTxMemPool& mempool) EXCLUSIVE_LO
     return true;
 }
 
-static CFeeRate AnnouncementMinFee(CTxMemPool& mempool, const uint256& txid, const CFeeRate& peer_filter)
+static CFeeRate AnnouncementMinFee(CTxMemPool& mempool, bool is_pq, const CFeeRate& peer_filter)
 {
-    {
-        LOCK(mempool.cs);
-        const auto it = mempool.mapTx.find(txid);
-        if (it == mempool.mapTx.end() || !it->IsPq()) return peer_filter;
-    }
+    if (!is_pq) return peer_filter;
     // A single peer feefilter cannot describe both markets. Keep classical
     // announcements unchanged and apply the local PQ floor only to PQ entries.
     return PqAnnouncementMinFee(peer_filter, mempool.GetPqMinFee(GetPqMempoolSizeLimit(gArgs)));
@@ -4159,7 +4157,7 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                         CInv inv(MSG_TX, hash);
                         pto->m_tx_relay->setInventoryTxToSend.erase(hash);
                         // Don't send transactions that peers will not put into their mempool
-                        const CFeeRate min_announcement_fee = AnnouncementMinFee(m_mempool, hash, filterrate);
+                        const CFeeRate min_announcement_fee = AnnouncementMinFee(m_mempool, txinfo.isPq, filterrate);
                         if (txinfo.fee < min_announcement_fee.GetFee(txinfo.vsize)) {
                             continue;
                         }
@@ -4215,7 +4213,7 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
                             continue;
                         }
                         // Peer told you to not send transactions at that feerate? Don't bother sending it.
-                        const CFeeRate min_announcement_fee = AnnouncementMinFee(m_mempool, hash, filterrate);
+                        const CFeeRate min_announcement_fee = AnnouncementMinFee(m_mempool, txinfo.isPq, filterrate);
                         if (txinfo.fee < min_announcement_fee.GetFee(txinfo.vsize)) {
                             continue;
                         }

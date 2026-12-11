@@ -6,6 +6,7 @@ import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -149,10 +150,13 @@ def legacy_reader_case():
     target_dir = base.RUN / "legacy-reader" / "regtest"
     target_dir.mkdir(mode=0o700, parents=True)
     shutil.copy2(source, target_dir / "fee_estimates.dat")
+    outer_version = struct.unpack("<i", source.read_bytes()[:4])[0]
+    require("lane fee file uses the distinctive PQF1 sentinel", outer_version == 0x50514631,
+            f"outer_version={outer_version}")
     cap.start("legacy-reader", "U", 7, CAP, restart=True)
     debug = (target_dir / "debug.log").read_text(errors="replace")
     require("unpatched U ignores the new up-version fee file with a log line",
-            "up-version (200101) fee estimate file" in debug)
+            f"up-version ({outer_version}) fee estimate file" in debug)
     estimate = cap.rpc("legacy-reader", "estimatesmartfee", 2)
     require("unpatched U does not misread PQ bytes as a classical forecast",
             "feerate" not in estimate and "errors" in estimate, repr(estimate))

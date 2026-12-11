@@ -375,9 +375,13 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     // further updated.)
     cachedInnerUsage += entry.DynamicMemoryUsage();
     if (entry.IsPq()) {
+        if (pqTxCount == 0 || entry.GetTime().count() < pqOldestEntryTime) {
+            pqOldestEntryTime = entry.GetTime().count();
+        }
         ++pqTxCount;
         pqTotalTxSize += entry.GetTxSize();
         cachedPqInnerUsage += entry.DynamicMemoryUsage();
+        pqTotalWeight += entry.GetTxWeight();
     }
 
     const CTransaction& tx = newit->GetTx();
@@ -434,10 +438,26 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
     totalTxSize -= it->GetTxSize();
     cachedInnerUsage -= it->DynamicMemoryUsage();
     if (it->IsPq()) {
-        assert(pqTxCount > 0 && pqTotalTxSize >= it->GetTxSize() && cachedPqInnerUsage >= it->DynamicMemoryUsage());
+        assert(pqTxCount > 0 && pqTotalTxSize >= it->GetTxSize() &&
+               cachedPqInnerUsage >= it->DynamicMemoryUsage() && pqTotalWeight >= it->GetTxWeight());
+        const bool removed_oldest = it->GetTime().count() == pqOldestEntryTime;
         --pqTxCount;
         pqTotalTxSize -= it->GetTxSize();
         cachedPqInnerUsage -= it->DynamicMemoryUsage();
+        pqTotalWeight -= it->GetTxWeight();
+        if (pqTxCount == 0) {
+            pqOldestEntryTime = 0;
+        } else if (removed_oldest) {
+            bool have_oldest = false;
+            for (const CTxMemPoolEntry& other : mapTx) {
+                if (!other.IsPq() || other.GetTx().GetHash() == hash) continue;
+                if (!have_oldest || other.GetTime().count() < pqOldestEntryTime) {
+                    pqOldestEntryTime = other.GetTime().count();
+                    have_oldest = true;
+                }
+            }
+            assert(have_oldest);
+        }
     }
     cachedInnerUsage -= memusage::DynamicUsage(mapLinks[it].parents) + memusage::DynamicUsage(mapLinks[it].children);
     mapLinks.erase(it);
@@ -603,6 +623,8 @@ void CTxMemPool::_clear()
     pqTxCount = 0;
     pqTotalTxSize = 0;
     cachedPqInnerUsage = 0;
+    pqTotalWeight = 0;
+    pqOldestEntryTime = 0;
     lastRollingFeeUpdate = GetTime();
     blockSinceLastRollingFeeBump = false;
     rollingMinimumFeeRate = 0;
@@ -643,6 +665,8 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
     uint64_t pqCountCheck = 0;
     uint64_t pqTotalCheck = 0;
     uint64_t pqInnerUsage = 0;
+    uint64_t pqWeightCheck = 0;
+    int64_t pqOldestCheck = 0;
 
     CCoinsViewCache mempoolDuplicate(const_cast<CCoinsViewCache*>(pcoins));
     const int64_t spendheight = GetSpendHeight(mempoolDuplicate);
@@ -656,6 +680,10 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
             ++pqCountCheck;
             pqTotalCheck += it->GetTxSize();
             pqInnerUsage += it->DynamicMemoryUsage();
+            pqWeightCheck += it->GetTxWeight();
+            if (pqCountCheck == 1 || it->GetTime().count() < pqOldestCheck) {
+                pqOldestCheck = it->GetTime().count();
+            }
         }
         const CTransaction& tx = it->GetTx();
         txlinksMap::const_iterator linksiter = mapLinks.find(it);
@@ -752,6 +780,8 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
     assert(pqTxCount == pqCountCheck);
     assert(pqTotalTxSize == pqTotalCheck);
     assert(cachedPqInnerUsage == pqInnerUsage);
+    assert(pqTotalWeight == pqWeightCheck);
+    assert(pqOldestEntryTime == pqOldestCheck);
 }
 
 bool CTxMemPool::CompareDepthAndScore(const uint256& hasha, const uint256& hashb)
@@ -813,7 +843,7 @@ void CTxMemPool::queryHashes(std::vector<uint256>& vtxid) const
 }
 
 static TxMempoolInfo GetInfo(CTxMemPool::indexed_transaction_set::const_iterator it) {
-    return TxMempoolInfo{it->GetSharedTx(), it->GetTime(), it->GetFee(), it->GetTxSize(), it->GetModifiedFee() - it->GetFee()};
+    return TxMempoolInfo{it->GetSharedTx(), it->GetTime(), it->GetFee(), it->GetTxSize(), it->GetModifiedFee() - it->GetFee(), it->IsPq()};
 }
 
 std::vector<TxMempoolInfo> CTxMemPool::infoAll() const
@@ -956,14 +986,7 @@ size_t CTxMemPool::DynamicMemoryUsage() const {
 std::pair<uint64_t, int64_t> CTxMemPool::GetPqQueueStats() const
 {
     LOCK(cs);
-    uint64_t weight = 0;
-    int64_t oldest = 0;
-    for (const CTxMemPoolEntry& entry : mapTx) {
-        if (!entry.IsPq()) continue;
-        weight += entry.GetTxWeight();
-        if (oldest == 0 || entry.GetTime().count() < oldest) oldest = entry.GetTime().count();
-    }
-    return {weight, oldest};
+    return {pqTotalWeight, pqOldestEntryTime};
 }
 
 void CTxMemPool::RemoveStaged(setEntries &stage, bool updateDescendants, MemPoolRemovalReason reason) {

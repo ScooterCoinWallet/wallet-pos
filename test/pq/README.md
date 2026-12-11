@@ -118,7 +118,7 @@ suite, and zero leftover daemons after each suite and at exit:
 ```text
 SUMMARY 821/821 checks passed; exit=0
 pgrep: 0 daemons after consensus
-SUMMARY 250/250 checks passed; exit=0
+SUMMARY 252/252 checks passed; exit=0
 pgrep: 0 daemons after cap
 pgrep: 0 daemons after wallet
 SUMMARY 47/47 checks passed; exit=0
@@ -188,8 +188,8 @@ Expected cap summaries are:
 
 | Mode | ML-DSA-65 | ML-DSA-44 |
 |---|---:|---:|
-| `weight` | 250/250 | 243/243 |
-| `count` | 298/298 | 298/298 |
+| `weight` | 252/252 | 245/245 |
+| `count` | 300/300 | 300/300 |
 
 The ML-DSA-44 weight run has fewer later confirmation checks because its native
 assembler block holds two smaller spends; ML-DSA-65 holds one under the test cap.

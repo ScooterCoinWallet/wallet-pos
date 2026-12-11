@@ -356,8 +356,8 @@ def make_pow_block(node, prev_hash, coinbase_script):
 
 def early_pow_coinbase_case():
     """Reach the PQ coinbase ban before the legacy PoS empty-coinbase guard."""
-    start("pow-U", "U", 8)
-    start("pow-P", "P", 9, CAP, vbparams="pqmldsa:-1:-1")
+    start("pow-U", "U", 9)
+    start("pow-P", "P", 10, CAP, vbparams="pqmldsa:-1:-1")
     pq.add_peer("pow-P", "pow-U")
     pq.peers("start", ("pow-P", "pow-U"))
     genesis = rpc("pow-P", "getbestblockhash")

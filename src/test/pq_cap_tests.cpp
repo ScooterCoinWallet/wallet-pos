@@ -455,6 +455,7 @@ BOOST_AUTO_TEST_CASE(window_activation_straddle)
     std::vector<CBlockIndex> history(9);
     for (size_t i = 0; i < history.size(); ++i) {
         history[i] = MakeIndex(i == 0 ? ::ChainActive().Tip() : &history[i - 1]);
+        history[i].nFlags = BLOCK_PROOF_OF_STAKE;
         history[i].nVersion = VERSIONBITS_TOP_BITS;
         if (i < 3) history[i].nVersion |= 1 << Consensus::DEPLOYMENT_PQ_MLDSA;
     }

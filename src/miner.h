@@ -158,8 +158,6 @@ bool CheckPqCoinstakeOutput(const CBlock& block, BlockValidationState& state);
 /** Optional block-assembly instrumentation for unit tests. */
 struct BlockAssemblerTestStats {
     int64_t packages_tested{0};
-    // Selection must use cached entry flags, never AccessCoin/IsPqMldsaSpend.
-    int64_t pq_view_classifications{0};
 };
 
 /** Generate a new block, without valid proof-of-work */

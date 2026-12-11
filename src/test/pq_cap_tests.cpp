@@ -728,7 +728,6 @@ BOOST_AUTO_TEST_CASE(assembler_low_classical_fee_does_not_stop_pq)
     BOOST_REQUIRE(block != nullptr);
     BOOST_CHECK(BlockHasTransaction(*block, pq));
     BOOST_CHECK(!BlockHasTransaction(*block, classical));
-    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
     m_node.mempool->clear();
 }
 
@@ -890,7 +889,6 @@ BOOST_AUTO_TEST_CASE(assembler_classical_only_failure_cutoff_is_bounded)
     // The common streak stops after 1001 expensive failures; the old AND
     // condition instead evaluated all 1002 entries because the PQ streak was 0.
     BOOST_CHECK_EQUAL(stats.packages_tested, 1001);
-    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
     m_node.mempool->clear();
 }
 
@@ -955,7 +953,6 @@ BOOST_AUTO_TEST_CASE(assembler_below_min_fee_cutoff_is_bounded)
     BOOST_REQUIRE(block != nullptr);
     BOOST_CHECK_EQUAL(block->block.vtx.size(), 1);
     BOOST_CHECK_EQUAL(stats.packages_tested, 1);
-    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
     m_node.mempool->clear();
 }
 
@@ -975,7 +972,30 @@ BOOST_AUTO_TEST_CASE(assembler_inactive_cap_uses_no_view_classification)
     BOOST_REQUIRE(block != nullptr);
     BOOST_CHECK(BlockHasTransaction(*block, pq));
     BOOST_CHECK_EQUAL(stats.packages_tested, 1);
-    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
+    m_node.mempool->clear();
+}
+
+BOOST_AUTO_TEST_CASE(assembler_cap_uses_cached_class_without_view_coins)
+{
+    LOCK2(cs_main, m_node.mempool->cs);
+    m_node.mempool->clear();
+
+    // Selection must trust the class stored by ATMP. Deliberately omit the
+    // prevout so any reintroduced per-input view classification sees a
+    // classical spend and wrongly includes this over-cap cached PQ entry.
+    const CMutableTransaction pq = Spend(COutPoint(uint256S("f102"), 0));
+    const uint64_t pq_weight = GetTransactionWeight(CTransaction(pq));
+    AddAssemblerTransaction(*m_node.mempool, pq, 3000, true);
+    BlockAssembler::Options options;
+    BlockAssemblerTestStats stats;
+    options.testStats = &stats;
+    const auto chainparams = ActiveChainParams(pq_weight - 1);
+    std::unique_ptr<CBlockTemplate> block =
+        BlockAssembler(*m_node.mempool, *chainparams, options).CreateNewBlock(
+            CScript() << OP_TRUE, true);
+    BOOST_REQUIRE(block != nullptr);
+    BOOST_CHECK(!BlockHasTransaction(*block, pq));
+    BOOST_CHECK_EQUAL(stats.packages_tested, 1);
     m_node.mempool->clear();
 }
 
@@ -1004,7 +1024,6 @@ BOOST_AUTO_TEST_CASE(assembler_entry_flag_mismatch_cannot_publish_invalid_block)
     BOOST_CHECK(block == nullptr);
     BOOST_CHECK(error == BlockTemplateError::PQ_CAP_INVALID);
     BOOST_CHECK_EQUAL(stats.packages_tested, 1);
-    BOOST_CHECK_EQUAL(stats.pq_view_classifications, 0);
     m_node.mempool->clear();
 }
 

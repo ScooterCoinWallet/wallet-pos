@@ -1127,9 +1127,7 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
     AssertLockHeld(cs);
 
     unsigned nTxnRemoved = 0;
-    unsigned nPqTxnRemoved = 0;
     CFeeRate maxFeeRateRemoved(0);
-    CFeeRate maxPqFeeRateRemoved(0);
     while (!mapTx.empty() && DynamicMemoryUsage() > sizelimit) {
         // PQ also counts toward the shared limit, but its growth must not evict
         // standalone classical transactions or raise their rolling fee. Evict
@@ -1149,21 +1147,19 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
             it = mapTx.project<0>(mapTx.get<descendant_score>().begin());
         }
 
-        // A size-limit eviction raises only its own lane's rolling minimum.
+        // Only lane-local PQ pressure may raise the PQ rolling minimum. Global
+        // pressure can be caused by classical traffic and must not let evicted,
+        // unpaid PQ packages price later PQ spends out of the lane.
         CFeeRate removed(it->GetModFeesWithDescendants(), it->GetSizeWithDescendants());
         removed += incrementalRelayFee;
-        if (remove_pq) {
-            trackPqPackageRemoved(removed);
-            maxPqFeeRateRemoved = std::max(maxPqFeeRateRemoved, removed);
-        } else {
+        if (!remove_pq) {
             trackPackageRemoved(removed);
             maxFeeRateRemoved = std::max(maxFeeRateRemoved, removed);
         }
 
         setEntries stage;
         CalculateDescendants(it, stage);
-        if (remove_pq) nPqTxnRemoved += stage.size();
-        else nTxnRemoved += stage.size();
+        if (!remove_pq) nTxnRemoved += stage.size();
 
         std::vector<CTransaction> txn;
         if (pvNoSpendsRemaining) {
@@ -1184,9 +1180,6 @@ void CTxMemPool::TrimToSize(size_t sizelimit, std::vector<COutPoint>* pvNoSpends
 
     if (maxFeeRateRemoved > CFeeRate(0)) {
         LogPrint(BCLog::MEMPOOL, "Removed %u txn, rolling minimum fee bumped to %s\n", nTxnRemoved, maxFeeRateRemoved.ToString());
-    }
-    if (maxPqFeeRateRemoved > CFeeRate(0)) {
-        LogPrint(BCLog::MEMPOOL, "Removed %u PQ-lane txn from global trim, PQ rolling minimum fee bumped to %s\n", nPqTxnRemoved, maxPqFeeRateRemoved.ToString());
     }
 }
 

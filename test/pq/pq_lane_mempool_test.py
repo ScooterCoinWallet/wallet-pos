@@ -324,8 +324,8 @@ def spam_case():
     require("PQ spam was bounded by its own one MiB lane",
             accepted == 240 and info["pq"]["usage"] <= 1_000_000 and info["pq"]["size"] < 240, repr(info["pq"]))
     assert_classical_present(classical, "every classical transaction survives PQ spam")
-    require("PQ rolling fee rises independently of global rolling fee",
-            info["pq"]["pqmempoolminfee"] > info["pq"]["pqminrelaytxfee"]
+    require("global pressure leaves both rolling fee floors unchanged",
+            info["pq"]["pqmempoolminfee"] == info["pq"]["pqminrelaytxfee"]
             and info["mempoolminfee"] == global_before == 0.00001, repr(info))
     verbose = rpc("P", "getrawmempool", True)
     require("PQ RPC count and bytes exactly match tagged entries",

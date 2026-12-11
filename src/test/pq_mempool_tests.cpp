@@ -500,13 +500,45 @@ BOOST_AUTO_TEST_CASE(global_trim_preserves_classical_and_uses_pq_index)
     BOOST_CHECK_EQUAL(range.first->GetTx().GetHash(), pq.front().GetHash());
 
     const CFeeRate global_before = pool.GetMinFee(1000000);
+    const CFeeRate pq_before = pool.GetPqMinFee(1000000);
     const size_t trim_target = pool.DynamicMemoryUsage() - pq_usage;
     pool.TrimToSize(trim_target);
     BOOST_CHECK(pool.DynamicMemoryUsage() <= trim_target);
     for (const auto& tx : classical) BOOST_CHECK(pool.exists(tx.GetHash()));
     for (const auto& tx : pq) BOOST_CHECK(!pool.exists(tx.GetHash()));
     BOOST_CHECK_EQUAL(pool.GetMinFee(1000000).GetFeePerK(), global_before.GetFeePerK());
-    BOOST_CHECK(pool.GetPqMinFee(1000000).GetFeePerK() > PQ_MIN_RELAY_TX_FEE);
+    BOOST_CHECK_EQUAL(pool.GetPqMinFee(1000000).GetFeePerK(), pq_before.GetFeePerK());
+}
+
+BOOST_AUTO_TEST_CASE(global_trim_ignores_high_pq_package_fee)
+{
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    std::vector<CMutableTransaction> classical;
+    for (int i = 0; i < 2; ++i) {
+        classical.push_back(Spend(COutPoint(uint256S(strprintf("%02x", 0x90 + i)), 0),
+                                  CScript() << OP_TRUE, TEST_AMOUNT, 100 + i));
+        pool.addUnchecked(MakeEntry(classical.back(), 100 + i, false));
+    }
+
+    // A high-fee PQ root and its classical descendant are evicted together under
+    // shared-pool pressure. Neither fee was paid, so neither may set the PQ floor.
+    CMutableTransaction pq = Spend(COutPoint(uint256S("93"), 0),
+                                   CScript() << OP_TRUE, TEST_AMOUNT, 90000);
+    pool.addUnchecked(MakeEntry(pq, 90000, true));
+    CMutableTransaction child = Spend(COutPoint(pq.GetHash(), 0),
+                                      CScript() << OP_TRUE, TEST_AMOUNT - 90000, 5000);
+    pool.addUnchecked(MakeEntry(child, 5000, false));
+    BOOST_REQUIRE(!pool.mapTx.find(child.GetHash())->IsPq());
+
+    const CFeeRate global_before = pool.GetMinFee(1000000);
+    const CFeeRate pq_before = pool.GetPqMinFee(1000000);
+    pool.TrimToSize(pool.DynamicMemoryUsage() - 1);
+    BOOST_CHECK(!pool.exists(pq.GetHash()));
+    BOOST_CHECK(!pool.exists(child.GetHash()));
+    for (const auto& tx : classical) BOOST_CHECK(pool.exists(tx.GetHash()));
+    BOOST_CHECK_EQUAL(pool.GetMinFee(1000000).GetFeePerK(), global_before.GetFeePerK());
+    BOOST_CHECK_EQUAL(pool.GetPqMinFee(1000000).GetFeePerK(), pq_before.GetFeePerK());
 }
 
 BOOST_AUTO_TEST_CASE(maxpqmempool_option_bounds)

@@ -134,7 +134,6 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     if (error) *error = BlockTemplateError::NONE;
     if (testStats) {
         testStats->packages_tested = 0;
-        testStats->pq_view_classifications = 0;
     }
     resetBlock();
 

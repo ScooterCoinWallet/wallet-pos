@@ -368,7 +368,7 @@ BOOST_AUTO_TEST_CASE(window_reorg_branch)
     disconnected[0] = MakeIndex(::ChainActive().Tip());
     disconnected[1] = MakeIndex(&disconnected[0]);
     disconnected[0].nPqTxCount = 2;
-    disconnected[1].nPqTxCount = 2;
+    disconnected[1].nPqTxCount = 0;
     CBlockIndex old_candidate = MakeIndex(&disconnected[1]);
     BOOST_CHECK(!CheckCap(MakeBlock({Spend(outpoint)}), old_candidate, view, params, "bad-pqcap-window"));
 

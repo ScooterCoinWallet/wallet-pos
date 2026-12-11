@@ -447,6 +447,9 @@ BOOST_AUTO_TEST_CASE(window_reorg_branch)
 
 BOOST_AUTO_TEST_CASE(window_activation_straddle)
 {
+    // Stack-allocated indexes must not reuse threshold-cache entries from an
+    // earlier fixture whose stack happened to occupy the same addresses.
+    versionbitscache.Clear();
     Consensus::Params params = Params().GetConsensus();
     params.pqCapMode = Consensus::PqCapMode::COUNT;
     params.pqCapCount = 2;
@@ -473,6 +476,7 @@ BOOST_AUTO_TEST_CASE(window_activation_straddle)
     AddTestCoin(view, outpoint, PqScript());
     CBlockIndex candidate = MakeIndex(&history[8]);
     BOOST_CHECK(CheckCap(MakeBlock({Spend(outpoint)}), candidate, view, params));
+    versionbitscache.Clear();
 }
 
 BOOST_AUTO_TEST_CASE(window_disk_rebuild_and_fail_closed)

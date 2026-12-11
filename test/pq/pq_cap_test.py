@@ -96,8 +96,14 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False,
 
     require(f"{node} RPC ready", base.wait_for(f"{node} RPC", ready, laps=120, pause=0.25))
     if kind == "P":
-        info = rpc(node, "getblockchaininfo")["softforks"]["pqmldsa"]
-        require(f"{node} reports selected cap options", info["pq_cap"] == (settings or CAP), repr(info["pq_cap"]))
+        info = rpc(node, "getblockchaininfo")["softforks"].get("pqmldsa")
+        if info is None:
+            # RPC hides deployments with an always-active negative timeout.
+            require(f"{node} uses the intended always-active PoW deployment",
+                    vbparams == "pqmldsa:-1:-1", vbparams)
+        else:
+            require(f"{node} reports selected cap options",
+                    info["pq_cap"] == (settings or CAP), repr(info["pq_cap"]))
 
 
 def stop(node):

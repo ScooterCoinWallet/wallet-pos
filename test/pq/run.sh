@@ -8,6 +8,11 @@ self=$here/run.sh
 original_args=("$@")
 suite=all
 profile=mldsa65
+cap=${PQ_CAP:-weight}
+cap_weight=${PQ_CAP_WEIGHT:-}
+cap_count=${PQ_CAP_COUNT:-}
+cap_window=${PQ_CAP_WINDOW:-}
+cap_window_max=${PQ_CAP_WINDOW_MAX:-}
 u_daemon=${PQ_U_DAEMON:-}
 p_daemon=${PQ_P_DAEMON:-}
 u_cli=${PQ_U_CLI:-}
@@ -20,7 +25,9 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|wallet|fas0|all] [--profile mldsa65|mldsa44]
+              [--suite consensus|cap|wallet|fas0|all] [--profile mldsa65|mldsa44]
+              [--cap weight|count] [--cap-weight WU] [--cap-count N]
+              [--cap-window Y] [--cap-window-max X]
               [--build-dir HARNESS_BUILD]
               [--u-cli U_CLI] [--p-cli P_CLI]
               [--oqs-harness OQS_HARNESS_SO] [--verify-bench PQ_VERIFY_BENCH]
@@ -36,6 +43,11 @@ while [[ $# -gt 0 ]]; do
         --p-cli) p_cli=${2:?missing value for --p-cli}; shift 2 ;;
         --suite) suite=${2:?missing value for --suite}; shift 2 ;;
         --profile) profile=${2:?missing value for --profile}; shift 2 ;;
+        --cap) cap=${2:?missing value for --cap}; shift 2 ;;
+        --cap-weight) cap_weight=${2:?missing value for --cap-weight}; shift 2 ;;
+        --cap-count) cap_count=${2:?missing value for --cap-count}; shift 2 ;;
+        --cap-window) cap_window=${2:?missing value for --cap-window}; shift 2 ;;
+        --cap-window-max) cap_window_max=${2:?missing value for --cap-window-max}; shift 2 ;;
         --workdir) workdir=${2:?missing value for --workdir}; shift 2 ;;
         --build-dir) build_dir=${2:?missing value for --build-dir}; shift 2 ;;
         --oqs-harness) oqs_harness=${2:?missing value for --oqs-harness}; shift 2 ;;
@@ -46,8 +58,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
-[[ $suite == consensus || $suite == wallet || $suite == fas0 || $suite == all ]] || usage
+[[ $suite == consensus || $suite == cap || $suite == wallet || $suite == fas0 || $suite == all ]] || usage
 [[ $profile == mldsa65 || $profile == mldsa44 ]] || usage
+[[ $cap == weight || $cap == count ]] || usage
 [[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
 
 u_daemon=$(readlink -f -- "$u_daemon")
@@ -77,7 +90,9 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export PQ_U_DAEMON=$u_daemon PQ_P_DAEMON=$p_daemon
 export PQ_U_CLI=$u_cli PQ_P_CLI=$p_cli
 export PQ_OQS_HARNESS=$oqs_harness PQ_VERIFY_BENCH=$verify_bench
-export PQ_PROFILE=$profile
+export PQ_PROFILE=$profile PQ_CAP=$cap
+export PQ_CAP_WEIGHT=$cap_weight PQ_CAP_COUNT=$cap_count
+export PQ_CAP_WINDOW=$cap_window PQ_CAP_WINDOW_MAX=$cap_window_max
 mkdir -p -m 700 -- "$workdir"
 
 check_daemons() {
@@ -96,11 +111,11 @@ check_interfaces() {
 
 save_excerpts() {
     local suite_name=$1 run_dir=$2 node log
-    if [[ $suite_name == consensus ]]; then
-        for node in U P fresh-U fresh-P A B; do
+    if [[ $suite_name == consensus || $suite_name == cap ]]; then
+        for node in U P fresh-U fresh-P window-P A B; do
             log=$run_dir/$node/regtest/debug.log
             [[ -f $log ]] || continue
-            grep -E 'pqmldsa|ML-DSA-44|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
+            grep -E 'pqmldsa|pqcap|ML-DSA-44|ML-DSA-65|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
                 "$log" >"$run_dir/node-$node-excerpt.log" || true
         done
     else
@@ -117,7 +132,7 @@ run_suite() {
     local suite_name=$1 script=$2 suite_status=0
     local suite_dir=$workdir/$suite_name
     mkdir -m 700 -- "$suite_dir"
-    echo "== PQ suite: $suite_name profile=$profile =="
+    echo "== PQ suite: $suite_name profile=$profile cap=$cap =="
     PQ_WORKDIR=$suite_dir python3 -B -u "$here/$script" run-01 --profile "$profile" || suite_status=$?
     save_excerpts "$suite_name" "$suite_dir/run/run-01"
     check_interfaces "after $suite_name" || suite_status=1
@@ -128,6 +143,9 @@ run_suite() {
 status=0
 if [[ $suite == consensus || $suite == all ]]; then
     run_suite consensus pq_softfork_test.py || status=$?
+fi
+if [[ $suite == cap || $suite == all ]]; then
+    run_suite cap pq_cap_test.py || status=$?
 fi
 if [[ $suite == wallet || $suite == all ]]; then
     run_suite wallet pq_wallet_test.py || status=$?
@@ -141,5 +159,5 @@ if [[ $suite == fas0 || $suite == all ]]; then
 fi
 check_interfaces "at run.sh exit" || status=1
 check_daemons "at run.sh exit" || status=1
-echo "run.sh suite=$suite profile=$profile exit=$status"
+echo "run.sh suite=$suite profile=$profile cap=$cap exit=$status"
 exit "$status"

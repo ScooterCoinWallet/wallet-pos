@@ -101,9 +101,9 @@ every Python suite. The consensus suite starts every P node with the matching
 each regtest datadir, so keep the fresh, separate workdirs shown above when
 changing profiles. Reusing an existing datadir with another profile requires
 `-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
-`--suite all` runs consensus, wallet
+`--suite all` runs consensus, the cap suite in the default `weight` mode, wallet
 and all five phase-0 suites sequentially for the selected profile. Use
-`--suite consensus`, `--suite wallet` or `--suite fas0` for one group.
+`--suite consensus`, `--suite cap`, `--suite wallet` or `--suite fas0` for one group.
 `--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
@@ -118,6 +118,8 @@ suite, and zero leftover daemons after each suite and at exit:
 ```text
 SUMMARY 821/821 checks passed; exit=0
 pgrep: 0 daemons after consensus
+SUMMARY 235/235 checks passed; exit=0
+pgrep: 0 daemons after cap
 pgrep: 0 daemons after wallet
 SUMMARY 47/47 checks passed; exit=0
 SUMMARY 124/124 checks passed; exit=0
@@ -138,6 +140,61 @@ Logs and node excerpts are below `WORKDIR/SUITE/run/run-01`. Exit 0 requires all
 checks, RPC shutdown and daemon cleanup to pass. Test, isolation or cleanup
 failures return nonzero; usage errors return 2. An external `timeout` returns
 124, in which case rerun with another fresh workdir.
+
+## Node-level cap coverage
+
+Run the cap suite with either variant and either profile (use a fresh workdir for
+every run):
+
+```bash
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite cap --cap weight --profile mldsa65 --build-dir "$PQ_WORK/harness" \
+    --workdir "$PQ_WORK/cap-weight-65"
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite cap --cap count --profile mldsa44 --build-dir "$PQ_WORK/harness" \
+    --workdir "$PQ_WORK/cap-count-44"
+```
+
+`--cap` defaults to `weight`. The optional `--cap-weight`, `--cap-count`,
+`--cap-window` and `--cap-window-max` arguments correspond to J1's daemon options
+and select the initial P configuration. The suite restarts P with small limits
+for fast cases, the default 400,000 WU for the default-boundary cases, N=2 and
+N=4 for count cases, and Y=3/X=4 for the window cases. `--suite all` omits a cap
+override and therefore runs this suite in weight mode.
+
+Both modes construct and sign native and P2SH-wrapped PQ transactions, submit
+hand-built PoS blocks over loopback, and check the exact J1 reject reason. They
+cover exact and one-over weight limits (including 400,000/400,001 WU), N+1 count
+rejections, mixed transactions with their whole weight/one count, funding-only
+exclusion, coinstake output and native/wrapped input bans, activation-boundary
+reorgs, U acceptance and later convergence to P's valid repair branch, and fresh
+P/U sync from genesis. Count mode also covers exact/window-overflow decisions,
+sliding, a P restart with lazy block+undo reconstruction, and a reorg that
+disconnects PQ-heavy blocks. A fresh node and the original P reject the same
+new invalid block extending their common tip.
+
+The assembler cases fill the real P wallet staker's mempool beyond the cap. Its
+accepted block must be at/under the limit and all remaining transactions must
+confirm later. Synthetic mock-time advancement handles an initial empty native
+block without changing node rules.
+
+Expected cap summaries are:
+
+| Mode | ML-DSA-65 | ML-DSA-44 |
+|---|---:|---:|
+| `weight` | 235/235 | 228/228 |
+| `count` | 282/282 | 282/282 |
+
+The ML-DSA-44 weight run has fewer later confirmation checks because its native
+assembler block holds two smaller spends; ML-DSA-65 holds one under the test cap.
+
+Known J1 ordering limitation: a native PQ output in a PoS coinbase is rejected by
+the older `CheckFirstCoinstakeOutput` rule as `bad-cb-missing` on both P and U
+before the new cap helper runs. The node suite records that existing rejection;
+it cannot produce `bad-pqmldsa-coinbase-output` or U acceptance for this fixture.
+J1's direct `CheckPqCapBlock` unit test covers the new reason separately.
 
 ## Consensus coverage
 

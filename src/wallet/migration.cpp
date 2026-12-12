@@ -42,7 +42,6 @@ void AccumulateEstimate(PqMigrationGroup& group)
     group.estimated_weight = 0;
     group.estimated_vsize = 0;
     group.oldest_confirmations = 0;
-    group.historical_priority = false;
     for (const ExposureOutput& output : group.outputs) {
         group.value += output.txout.nValue;
         group.oldest_confirmations = std::max(group.oldest_confirmations, output.confirmations);

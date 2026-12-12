@@ -130,6 +130,12 @@ def group_outpoints(group):
     return {(item["txid"], item["vout"]) for batch in group["batches"] for item in batch["outputs"]}
 
 
+def next_change_index(node):
+    address = rpc(node, "getrawchangeaddress", "legacy")
+    path = rpc(node, "getaddressinfo", address)["hdkeypath"]
+    return int(path.rsplit("/", 1)[1].rstrip("'"))
+
+
 def migrated_pq_coins(node):
     return [item for item in rpc(node, "listunspent", 1)
             if item.get("pq_protection") == "active" and item.get("spendable")]
@@ -215,10 +221,16 @@ def main():
     require("synthetic coinstake outputs are mature and wallet-owned",
             stake_outpoints and all(rpc("P", "gettxout", txid, vout, False)["confirmations"] >= 100
                                     for txid, vout in stake_outpoints))
+    ordinary_p2pk = [coin for coin in (owned[0], owned[4])
+                     if rpc("P", "gettxout", coin[0], coin[1], False)]
+    require("native staker leaves exactly one ordinary P2PK coinbase fixture",
+            len(ordinary_p2pk) == 1, repr(ordinary_p2pk))
+    ordinary_p2pk = ordinary_p2pk[0]
 
     before_info = rpc("P", "getwalletinfo")
     before_inventory = rpc("P", "listexposure")
     before_mempool = rpc("P", "getrawmempool")
+    before_change_index = next_change_index("P")
     preactive = rpc("P", "planpqmigration")
     require("planning works before ACTIVE", preactive["pq_active"] is False and preactive["side_effect_free"] is True)
     expected_order = ["p2pk", "bare_multisig", "revealed_key", "message_signed",
@@ -226,6 +238,10 @@ def main():
     require("pre-ACTIVE priority includes the gated stake class in its exact position",
             [group["class"] for group in preactive["groups"]] == expected_order,
             repr([(group["class"], group["reason"]) for group in preactive["groups"]]))
+    after_change_index = next_change_index("P")
+    require("planning consumes no internal keypool index",
+            after_change_index == before_change_index + 1,
+            f"before={before_change_index} after={after_change_index}")
     require("planning repeats without keypool, inventory or mempool changes",
             rpc("P", "planpqmigration") == preactive and
             rpc("P", "getwalletinfo")["keypoolsize"] == before_info["keypoolsize"] and
@@ -260,7 +276,9 @@ def main():
             repr([(group["class"], group["selected"]) for group in plan["groups"]]))
     require("old P2PK coinbase precedes ordinary bare multisig",
             plan["groups"][0]["historical_priority"] is True and
-            group_outpoints(plan["groups"][0]) == {owned[0][:2]})
+            group_outpoints(plan["groups"][0]) == {ordinary_p2pk[:2]},
+            f"expected={ordinary_p2pk[:2]} actual={group_outpoints(plan['groups'][0])} "
+            f"historical={plan['groups'][0]['historical_priority']}")
     stake_group = group_by_class(plan, "stake_key")
     require("stake class is listed but not selected by default",
             stake_group["selected"] is False and stake_group["requires_stake_opt_in"] is True and

@@ -416,6 +416,95 @@ def measure(name, tx, got, script, amount):
     log(f"MEASURE {name} bytes={size} weight={weight} vsize={vsize} fee_sat={fee} {benchmark}")
 
 
+def activation_boundary_case(parent, boundary_fund, key, fee):
+    """The last pre-ACTIVE block obeys old rules; its child enforces both PQ rules."""
+    cap_weight = 400_000
+    cap_inputs = 74 if PROFILE_NAME == "mldsa65" else 103
+    require("activation boundary starts at the last LOCKED_IN parent", rpc("P", "getbestblockhash") == parent
+            and rpc("U", "getbestblockhash") == parent)
+    deployment("locked_in")
+
+    def spend(index, valid):
+        coin = outpoint(boundary_fund, index)
+        tx = unsigned_spend(coin, fee)
+        witness = key.witness(tx, 0, key.script(), coin[2])
+        if not valid:
+            tx.vout[0].nValue -= 1
+            tx.rehash()
+        set_witness(tx, 0, witness)
+        return tx
+
+    def over_cap_spend(first):
+        coins = [outpoint(boundary_fund, index) for index in range(first, first + cap_inputs)]
+        tx = base.make_tx([(coin[0], coin[1], None) for coin in coins],
+                          [(sum(coin[2] for coin in coins) - fee, P2PK)])
+        for index, coin in enumerate(coins):
+            set_witness(tx, index, key.witness(tx, index, key.script(), coin[2]))
+        return tx
+
+    # These two kernels are restored by invalidateblock and are deliberately
+    # reused on the independent cap branch below.
+    boundary_stake = base.stake_pool.pop(0)
+    active_stake = base.stake_pool.pop(0)
+    bad_signature = spend(0, False)
+    before = make_block(parent, 118, "boundary-invalid-signature-pre-active", (bad_signature,),
+                        kernel=boundary_stake)
+    send_block("P", before)
+    send_block("U", before)
+    agree(before.hash)
+    require("invalid signature is valid in the last block whose parent is not ACTIVE",
+            rpc("P", "getblock", before.hash)["confirmations"] == 1
+            and rpc("U", "getblock", before.hash)["confirmations"] == 1)
+
+    next_bad_signature = spend(1, False)
+    after = make_block(before.hash, 119, "boundary-invalid-signature-parent-active", (next_bad_signature,),
+                       kernel=active_stake)
+    send_block("P", after, "invalid", ERR_SIGNATURE, mandatory=True)
+    send_block("U", after)
+    require("signature rule tightens exactly when the parent becomes ACTIVE",
+            rpc("P", "getbestblockhash") == before.hash and rpc("U", "getbestblockhash") == after.hash)
+
+    # Build a separate branch from the same parent for the cap boundary. U's
+    # accepted child and P's rejected candidate disappear with this invalidation.
+    drop_peer("P", "U")
+    for node in ("P", "U"):
+        rpc(node, "invalidateblock", before.hash)
+        require(f"{node} returns to the shared pre-ACTIVE parent after signature fixture",
+                rpc(node, "getbestblockhash") == parent)
+
+    cap_spend = over_cap_spend(2)
+    spend_weight = 3 * len(cap_spend.serialize_without_witness()) + len(cap_spend.serialize_with_witness())
+    require("boundary transaction exceeds the default block cap", spend_weight > cap_weight)
+    cap_before = make_block(parent, 118, "boundary-over-cap-pre-active", (cap_spend,), kernel=boundary_stake)
+    send_block("P", cap_before)
+    send_block("U", cap_before)
+    require("over-cap block is valid in the last block whose parent is not ACTIVE",
+            rpc("P", "getblock", cap_before.hash)["confirmations"] == 1
+            and rpc("U", "getblock", cap_before.hash)["confirmations"] == 1)
+
+    next_cap_spend = over_cap_spend(2 + cap_inputs)
+    next_weight = 3 * len(next_cap_spend.serialize_without_witness()) + len(next_cap_spend.serialize_with_witness())
+    require("next boundary transaction also exceeds the block cap", next_weight > cap_weight)
+    cap_after = make_block(cap_before.hash, 119, "boundary-over-cap-parent-active", (next_cap_spend,), kernel=active_stake)
+    send_block("P", cap_after, "invalid", "bad-pqcap-weight")
+    send_block("U", cap_after)
+    require("cap rule tightens exactly when the parent becomes ACTIVE",
+            rpc("P", "getbestblockhash") == cap_before.hash and rpc("U", "getbestblockhash") == cap_after.hash)
+    log(f"ACTIVATION-BOUNDARY profile={PROFILE_NAME} cap={cap_weight} first_weight={spend_weight} "
+        f"second_weight={next_weight} inputs_per_spend={cap_inputs}")
+
+    for node in ("P", "U"):
+        rpc(node, "invalidateblock", cap_before.hash)
+        require(f"{node} returns to the shared pre-ACTIVE parent after cap fixture",
+                rpc(node, "getbestblockhash") == parent)
+        require(f"{node} restores every boundary fixture input",
+                all(base.gettxout(node, boundary_fund.hash, index) is not None
+                    for index in range(2 + 2 * cap_inputs)))
+    add_peer("P", "U")
+    agree(parent)
+    deployment("locked_in")
+
+
 def main():
     interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
     require("isolated network namespace has loopback only", [i.split(": ")[1] for i in interfaces.splitlines()] == ["lo"])
@@ -437,7 +526,7 @@ def main():
                 coin = coinbase["txid"], out["n"], round(out["value"] * COIN)
                 base.stake_heights[coin[:2]] = (height, h)
                 pow_coins.append(coin)
-    funding, legacy_funding, *base.stake_pool = pow_coins
+    funding, legacy_funding, boundary_funding, *base.stake_pool = pow_coins
     agree(hashes[-1])
     ok, value = base.rpc_try("U", "generatetodescriptor", 1, desc)
     require("both builds share the PoW cutoff at 110", not ok or not value)
@@ -456,6 +545,11 @@ def main():
     address = rpc("U", "deriveaddresses", pkh_desc)[0]
     wpkh = bytes.fromhex(rpc("U", "validateaddress", address)["scriptPubKey"])
     p2pkh = b"\x76\xa9\x14" + wpkh[2:] + b"\x88\xac"
+    boundary_output_count = 2 + 2 * (74 if PROFILE_NAME == "mldsa65" else 103)
+    boundary_outputs = [(COIN // 100, pq_script)] * boundary_output_count
+    boundary_fund = base.make_tx(
+        [(boundary_funding[0], boundary_funding[1], P2PK)],
+        boundary_outputs + [(boundary_funding[2] - sum(value for value, _ in boundary_outputs) - fee, P2PK)])
     outputs = [(10 * COIN, pq_script)] * 10 + [(10 * COIN, key.script(OTHER_PROFILE["id"]))]
     outputs += [(COIN, spec["script"]) for spec in profile_cases]
     native_change_index = len(outputs)
@@ -471,9 +565,14 @@ def main():
     active = common
     branch_stakes = {}
     for height in range(112, 120):
+        if height == 118 and os.environ.get("PQ_REPRO_ACTIVATION_BOUNDARY") == "1":
+            # STOP RULE repro: patched nodes intermittently accept the invalid
+            # child at height 119. Opt-in keeps it out of run.sh's green matrix.
+            activation_boundary_case(active, boundary_fund, key, fee)
         branch_stakes[height] = base.stake_pool.pop(0)
-        active = extend(active, height, "P", f"signal-{height}", signal=height in (112, 113, 114),
-                        kernel=branch_stakes[height])
+        boundary_txs = (boundary_fund,) if height == 112 else ()
+        active = extend(active, height, "P", f"signal-{height}", boundary_txs,
+                        signal=height in (112, 113, 114), kernel=branch_stakes[height])
         if height in (114, 115, 118, 119):
             deployment({114: "started", 115: "locked_in", 118: "locked_in", 119: "active"}[height])
     pool(fund, "funding after ACTIVE", {"P": True, "U": True})

@@ -34,7 +34,7 @@ def require(label, ok, detail=""):
         raise RuntimeError(label)
 
 
-def start(node, kind, ordinal, settings=None, restart=False):
+def start(node, kind, ordinal, settings=None, restart=False, reindex=False):
     port = 29300 + ordinal
     datadir = base.RUN / node
     datadir.mkdir(mode=0o700, exist_ok=restart)
@@ -55,6 +55,9 @@ def start(node, kind, ordinal, settings=None, restart=False):
         "-debug=mempool", "-debug=mempoolrej",
     ]
     selected = settings or cap.CAP
+    NODES[node]["pq_settings"] = selected
+    if reindex:
+        args.append("-reindex")
     if kind == "P":
         args.append("-walletbroadcast=0")
         args.extend([f"-vbparams=pqmldsa:1:{pq.MAX_TIME}", f"-pqprofile={pq.PROFILE_NAME}",
@@ -87,10 +90,20 @@ def stop(node):
 
 
 def restart_p(settings=None):
+    selected = settings or DEFAULT_CAP
+    cap_changed = NODES["P"].get("pq_settings") != selected
     stop("P")
     ordinal = NODES["P"]["p2p"] - 29300
-    start("P", "P", ordinal, settings or DEFAULT_CAP, restart=True)
+    if cap_changed:
+        # Cap parameters are locked to the datadir. Preserve the old fixture and
+        # sync a fresh one instead of weakening that marker with an override.
+        suffix = len(list(base.RUN.glob("P-cap-*")))
+        (base.RUN / "P").rename(base.RUN / f"P-cap-{suffix}")
+    start("P", "P", ordinal, selected, restart=not cap_changed)
     pq.add_peer("P", "U")
+    tip = rpc("U", "getbestblockhash")
+    require("P restart synchronizes the shared chain", base.wait_for(
+        "P restart sync", lambda: rpc("P", "getbestblockhash", quiet=True) == tip, laps=120, pause=0.25))
     require("P restart has no persisted PQ entries",
             all(not entry["pqclass"] for entry in rpc("P", "getrawmempool", True).values()))
 
@@ -191,7 +204,7 @@ def accept_pq_blocks(tip, label, transactions):
     return blocks
 
 
-def fund_more_pq(fund, tip, count=1200, classical_count=200):
+def fund_more_pq(fund, tip, count=1400, classical_count=200):
     coin = pq.outpoint(fund, 9100)
     # Cap-valid count-mode reorg fixtures need more PoS blocks than the PoW
     # chain has kernels. Supply separate synthetic P2PK kernels without taking
@@ -269,29 +282,40 @@ def rbf_case():
 
 
 def package_case():
-    small = dict(DEFAULT_CAP)
+    restart_p(DEFAULT_CAP)
     if cap.MODE == "weight":
-        small["weight_limit"] = 5_900 if pq.PROFILE_NAME == "mldsa65" else 4_200
-    restart_p(small)
-    if cap.MODE == "weight":
-        parent = lane_tx([cap.NATIVE.pop(0)], output=pq.P2PK)
-        accept_tx(parent, "package PQ parent with classical output")
-        require("package parent is PQ-tagged", rpc("P", "getmempoolentry", parent.hash)["pqclass"] is True)
-        child = classical_tx(pq.outpoint(parent, 0), fee=100_000)
-        total_weight = cap.weight(parent) + cap.weight(child)
-        log(f"PACKAGE weight parent={cap.weight(parent)} child={cap.weight(child)} total={total_weight} cap={small['weight_limit']}")
-        require("classical child makes the old all-member package rule exceed the cap",
-                cap.weight(parent) <= small["weight_limit"] < total_weight)
-        accept_tx(child, "high-fee classical child with only PQ member weight below cap")
-        require("classical child stays classical despite its PQ parent",
-                rpc("P", "getmempoolentry", child.hash)["pqclass"] is False)
+        def multi(count, coins=None, outputs=1, output=cap.PQ_SCRIPT):
+            coins = coins or [cap.NATIVE.pop(0) for _ in range(count)]
+            value = (sum(c[2] for c in coins) - 100_000) // outputs
+            tx = base.make_tx([(c[0], c[1], None) for c in coins],
+                              [(value, output) for _ in range(outputs)])
+            for index, coin in enumerate(coins):
+                tx.wit.vtxinwit = tx.wit.vtxinwit or [CTxInWitness() for _ in tx.vin]
+                tx.wit.vtxinwit[index].scriptWitness.stack = cap.KEY.witness(tx, index, cap.PQ_SCRIPT, coin[2])
+            tx.rehash()
+            return tx
 
-        # A single PQ transaction above the cap is still rejected. This also
-        # proves that classical members were not merely dropped from all checks.
-        tiny = dict(small, weight_limit=cap.weight(parent) - 1)
-        restart_p(tiny)
-        reject_tx(lane_tx([cap.NATIVE.pop(0)], output=pq.P2PK),
-                  "single PQ transaction above weight cap", "pq-lane-package-too-large")
+        limit = DEFAULT_CAP["weight_limit"]
+        parent = multi(73 if pq.PROFILE_NAME == "mldsa65" else 102,
+                       outputs=15 if pq.PROFILE_NAME == "mldsa65" else 6, output=pq.P2PK)
+        log(f"PACKAGE classical parent={cap.weight(parent)} child-pending cap={limit}")
+        accept_tx(parent, "package PQ parent with classical output")
+        child = classical_tx(pq.outpoint(parent, 0), fee=100_000)
+        log(f"PACKAGE classical parent={cap.weight(parent)} child={cap.weight(child)} cap={limit}")
+        require("classical child makes the old all-member package rule exceed the cap",
+                cap.weight(parent) <= limit < cap.weight(parent) + cap.weight(child))
+        accept_tx(child, "high-fee classical child with only PQ member weight below cap")
+
+        pq_parent = multi(73 if pq.PROFILE_NAME == "mldsa65" else 102)
+        accept_tx(pq_parent, "weight package PQ parent")
+        pq_child = lane_tx([pq.outpoint(pq_parent, 0)], fee=100_000)
+        require("PQ parent and child fit separately but their package exceeds the cap",
+                max(cap.weight(pq_parent), cap.weight(pq_child)) <= limit
+                < cap.weight(pq_parent) + cap.weight(pq_child))
+        log(f"PACKAGE PQ-CPFP parent={cap.weight(pq_parent)} child={cap.weight(pq_child)} cap={limit}")
+        reject_tx(pq_child, "PQ child cannot push its package over the weight cap", "pq-lane-package-too-large")
+        # Single-transaction cap enforcement remains covered by the C++ suite;
+        # an over-400k transaction is non-standard before mempool PQ policy.
     else:
         parent = lane_tx([cap.NATIVE.pop(0)], output=cap.PQ_SCRIPT)
         accept_tx(parent, "package PQ parent")
@@ -299,7 +323,6 @@ def package_case():
         accept_tx(child, "package second PQ descendant")
         grandchild = lane_tx([pq.outpoint(child, 0)], output=cap.PQ_SCRIPT)
         reject_tx(grandchild, "PQ three-entry package above count cap", "pq-lane-package-too-large")
-    restart_p(DEFAULT_CAP)
 
 
 def spam_case():
@@ -332,6 +355,31 @@ def spam_case():
             info["pq"]["size"] == sum(entry["pqclass"] for entry in verbose.values())
             and info["pq"]["bytes"] == sum(entry["vsize"] for entry in verbose.values() if entry["pqclass"]))
     require("unpatched U has no PQ RPC extension", "pq" not in rpc("U", "getmempoolinfo"))
+
+
+def dedicated_lane_limit_case():
+    """Without classical ballast, the dedicated trim must bind before global trim."""
+    restart_p(DEFAULT_CAP)
+    accepted = 0
+    for index in range(240):
+        tx = lane_tx([cap.NATIVE.pop(0)], fee=5_000 + index * 2_500)
+        accept_tx(tx, f"dedicated-lane pressure {index}")
+        accepted += 1
+    info = rpc("P", "getmempoolinfo")
+    log(f"LANE-LIMIT profile={pq.PROFILE_NAME} accepted={accepted} size={info['pq']['size']} "
+        f"bytes={info['pq']['bytes']} usage={info['pq']['usage']} global_usage={info['usage']} "
+        f"pq_minfee={info['pq']['pqmempoolminfee']} global_minfee={info['mempoolminfee']}")
+    require("dedicated lane bounds PQ usage without help from the global five MiB trim",
+            accepted == 240 and info["pq"]["size"] < 240 and info["pq"]["usage"] <= 1_000_000
+            and info["usage"] < 5_000_000, repr(info))
+    require("dedicated trim raises only the PQ rolling fee",
+            info["pq"]["pqmempoolminfee"] > info["pq"]["pqminrelaytxfee"]
+            and info["mempoolminfee"] == 0.00001, repr(info))
+    verbose = rpc("P", "getrawmempool", True)
+    require("dedicated-lane RPC accounting exactly matches retained PQ entries",
+            info["pq"]["size"] == sum(entry["pqclass"] for entry in verbose.values())
+            and info["pq"]["bytes"] == sum(entry["vsize"] for entry in verbose.values() if entry["pqclass"]))
+
 
 
 def reorg_bypass_fee_case():
@@ -463,8 +511,8 @@ def main():
             base.stake_heights[kernel[:2]] = (height, blocks[height].hash)
             base.stake_pool.append(kernel)
     tip = fund_more_pq(fund, blocks[120].hash)
-    selected = set(filter(None, os.environ.get("PQ_LANE_CASES", "ordering,rbf,package,spam,reorgfee,reorg").split(",")))
-    require("lane case selection is valid", selected <= {"ordering", "rbf", "package", "spam", "reorgfee", "reorg"}, repr(selected))
+    selected = set(filter(None, os.environ.get("PQ_LANE_CASES", "ordering,rbf,package,spam,lanelimit,reorgfee,reorg").split(",")))
+    require("lane case selection is valid", selected <= {"ordering", "rbf", "package", "spam", "lanelimit", "reorgfee", "reorg"}, repr(selected))
     if "ordering" in selected:
         rpc_and_ordering_case()
     if "rbf" in selected:
@@ -473,6 +521,8 @@ def main():
         package_case()
     if "spam" in selected:
         spam_case()
+    if "lanelimit" in selected:
+        dedicated_lane_limit_case()
     if "reorgfee" in selected:
         reorg_bypass_fee_case()
     if "reorg" in selected:

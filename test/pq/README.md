@@ -168,7 +168,10 @@ files cover, respectively: `pq_lane_mempool_test.py` for classification,
 RPC accounting, packages, RBF, eviction and reorgs; `pq_lane_relay_test.py` for
 pre-signature ordering, peer byte/in-flight limits, orphan charging and
 class-aware announcements; `pq_lane_miner_test.py` for PoW/PoS fee-market
-selection and atomic CPFP; and `pq_lane_fees_test.py` for independent estimates,
+selection and atomic CPFP. Its native-staker cases keep the synthetic wallet
+locked until every candidate is in P's mempool, then unlock it for staking only,
+so an early PoS block cannot race transaction submission. Finally,
+`pq_lane_fees_test.py` covers independent estimates,
 queue statistics, insufficient history and fee-file compatibility.
 
 ## Node-level cap coverage

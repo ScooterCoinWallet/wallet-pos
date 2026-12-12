@@ -23,6 +23,7 @@ MODE = os.environ.get("PQ_CAP", "weight")
 WEIGHT_CAP = 16_000
 ALWAYS_ACTIVE = "pqmldsa:-1:-1"
 KEY = None
+STAKER_PASSPHRASE = None
 NATIVE = []
 CLASSICAL = []
 POW_COINS = []
@@ -290,15 +291,40 @@ def find_staker_slot():
     raise RuntimeError("no synthetic native-staker kernel found")
 
 
-def staker_lane_case(label, pq_fee, classical_fee, slots):
+def prepare_locked_staker():
+    """Start the native staker with its synthetic wallet locked."""
+    global STAKER_PASSPHRASE
     restart_p()
+    if STAKER_PASSPHRASE is None:
+        STAKER_PASSPHRASE = secrets.token_hex(24)
+        cap.rpc("P", "encryptwallet", STAKER_PASSPHRASE)
+    cap.rpc("P", "walletlock")
     find_staker_slot()
     restart_p(staking=True)
+    require("native staker starts with its synthetic wallet locked",
+            cap.rpc("P", "getwalletinfo").get("unlocked_until", 0) == 0)
+
+
+def unlock_staker_with_full_mempool(label, expected):
+    """Make transaction submission, not the staker's polling race, deterministic."""
+    complete = base.wait_for(
+        f"{label} complete mempool",
+        lambda: expected <= set(cap.rpc("P", "getrawmempool", quiet=True)),
+        laps=40, pause=0.1)
+    require(f"{label}: all candidates are in P's mempool before staking is unlocked",
+            complete, f"expected={len(expected)}")
+    cap.rpc("P", "walletpassphrase", STAKER_PASSPHRASE, 300, True)
+    base.log(f"{label}: unlocked the synthetic wallet for staking with {len(expected)} candidates present")
+
+
+def staker_lane_case(label, pq_fee, classical_fee, slots):
+    prepare_locked_staker()
     height = cap.rpc("P", "getblockcount")
     pq_txs = [pq_spend(NATIVE.pop(0), pq_fee) for _ in range(8)]
     classical_txs = [classical_spend(CLASSICAL.pop(0), classical_fee) for _ in range(3)]
     submit(pq_txs + classical_txs)
     expected = {tx.hash for tx in pq_txs + classical_txs}
+    unlock_staker_with_full_mempool(label, expected)
 
     found = None
     for poll in range(160):
@@ -327,12 +353,11 @@ def staker_lane_case(label, pq_fee, classical_fee, slots):
 
 
 def staker_cpfp_case(slots):
-    restart_p()
-    find_staker_slot()
-    restart_p(staking=True)
+    prepare_locked_staker()
     height = cap.rpc("P", "getblockcount")
     earlier, parent, child, standalone = cpfp_fixture(slots)
     expected = {tx.hash for tx in earlier + [parent, child, standalone]}
+    unlock_staker_with_full_mempool("staker CPFP", expected)
 
     found = None
     for poll in range(160):

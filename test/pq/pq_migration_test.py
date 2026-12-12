@@ -71,9 +71,17 @@ def funding_tx(coin, outputs):
     return sign_and_send(raw_tx([coin[:2]], outputs + [(change, script_for("U", external))]))
 
 
-def confirm(tip, txs=(), label="migration"):
+def confirm(tip, txs=(), label="migration", signal=False):
     height = rpc("P", "getblockcount") + 1
-    return pq.extend(tip, height, "P", f"{label}-{height}", txs)
+    new_tip = pq.extend(tip, height, "P", f"{label}-{height}", txs, signal=signal)
+    # Recycle each new synthetic coinstake as a future kernel. This keeps the
+    # long maturity fixture self-sustaining without creating PoW blocks.
+    stake = rpc("P", "getblock", new_tip, 2)["tx"][1]
+    for out in stake["vout"][1:]:
+        coin = stake["txid"], out["n"], round(out["value"] * COIN)
+        base.stake_pool.append(coin)
+        base.stake_heights[coin[:2]] = (height, new_tip)
+    return new_tip
 
 
 def create_base_chain():
@@ -192,6 +200,22 @@ def main():
     require("mixed fixture retains four script forms on the revealed key",
             all(rpc("P", "gettxout", txid, vout, False) for txid, vout in expected_reused))
 
+    # Account for every funding key: retire two unused coinbases externally and
+    # turn the fifth into the required classical coinstake fixture.
+    for index in (2, 3):
+        retired_txid, retired = funding_tx(owned[index], [])
+        tip = confirm(tip, (retired,), f"retire-funding-{index}")
+    stake_tip = wallet.wallet_stake("P", "guided migration stake", [owned[4]])
+    stake_block = rpc("P", "getblock", stake_tip, 2)
+    coinstake = stake_block["tx"][1]
+    stake_outpoints = {(coinstake["txid"], out["n"]) for out in coinstake["vout"][1:]}
+    tip = stake_tip
+    for _ in range(100):
+        tip = confirm(tip, label="mature-stake")
+    require("synthetic coinstake outputs are mature and wallet-owned",
+            stake_outpoints and all(rpc("P", "gettxout", txid, vout, False)["confirmations"] >= 100
+                                    for txid, vout in stake_outpoints))
+
     before_info = rpc("P", "getwalletinfo")
     before_inventory = rpc("P", "listexposure")
     before_mempool = rpc("P", "getrawmempool")
@@ -199,9 +223,8 @@ def main():
     require("planning works before ACTIVE", preactive["pq_active"] is False and preactive["side_effect_free"] is True)
     expected_order = ["p2pk", "bare_multisig", "revealed_key", "message_signed",
                       "stake_key", "hidden", "hidden"]
-    # The stake group is absent until its coinstake exists; all other classes already have exact positions.
-    require("pre-ACTIVE priority starts with exposed, revealed and hidden classes",
-            [group["class"] for group in preactive["groups"]] == expected_order[:4] + expected_order[5:],
+    require("pre-ACTIVE priority includes the gated stake class in its exact position",
+            [group["class"] for group in preactive["groups"]] == expected_order,
             repr([(group["class"], group["reason"]) for group in preactive["groups"]]))
     require("planning repeats without keypool, inventory or mempool changes",
             rpc("P", "planpqmigration") == preactive and
@@ -221,20 +244,11 @@ def main():
     message = rpc_error("P", -4, "migratetopq", {"group_ids": [first_group], "dry_run": True})
     require("execution before ACTIVE uses the agreed anyone-can-spend refusal", ACTIVE_REFUSAL in message, message)
 
-    for height in range(113, 119):
-        tip = pq.extend(tip, height, "P", f"migration-activation-{height}", signal=height in (113, 114, 115))
+    for _ in range(8):
+        if rpc("P", "getblockchaininfo")["softforks"]["pqmldsa"]["bip9"]["status"] == "active":
+            break
+        tip = confirm(tip, label="migration-activation", signal=True)
     pq.deployment("active")
-
-    stake_tip = wallet.wallet_stake("P", "guided migration stake", [owned[4]])
-    stake_block = rpc("P", "getblock", stake_tip, 2)
-    coinstake = stake_block["tx"][1]
-    stake_outpoints = {(coinstake["txid"], out["n"]) for out in coinstake["vout"][1:]}
-    tip = stake_tip
-    for _ in range(100):
-        tip = confirm(tip, label="mature-stake")
-    require("synthetic coinstake outputs are mature and wallet-owned",
-            stake_outpoints and all(rpc("P", "gettxout", txid, vout, False)["confirmations"] >= 100
-                                    for txid, vout in stake_outpoints))
 
     pq_address = rpc("P", "getnewpqaddress")["address"]
     pq_funding = rpc("U", "sendtoaddress", pq_address, "1.5")

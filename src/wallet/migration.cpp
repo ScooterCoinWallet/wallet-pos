@@ -314,6 +314,9 @@ PqMigrationPlan BuildPqMigrationPlan(CWallet& wallet, interfaces::Chain::Lock& l
         if (a_priority == 1 && a.historical_priority != b.historical_priority) {
             return a.historical_priority > b.historical_priority;
         }
+        if (a_priority == 2 && a.primary_class != b.primary_class) {
+            return a.primary_class == ExposureClass::REVEALED_KEY;
+        }
         if (a.oldest_confirmations != b.oldest_confirmations) return a.oldest_confirmations > b.oldest_confirmations;
         return a.key < b.key;
     });

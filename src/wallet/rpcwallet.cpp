@@ -564,7 +564,18 @@ static UniValue setlabel(const JSONRPCRequest& request)
 }
 
 
-static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet * const pwallet, const CTxDestination &address, CAmount nValue, bool fSubtractFeeFromAmount, const CCoinControl& coin_control, mapValue_t mapValue)
+static bool ParsePqInputsOption(const UniValue& value, CCoinControl& coin_control)
+{
+    if (value.isNull()) return true;
+    const std::string mode = value.get_str();
+    if (mode == "exclude") coin_control.m_pq_inputs = PqInputSelection::EXCLUDE;
+    else if (mode == "only") coin_control.m_pq_inputs = PqInputSelection::ONLY;
+    else if (mode == "allow") coin_control.m_pq_inputs = PqInputSelection::ALLOW;
+    else throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid pq_inputs parameter: must be exclude, only or allow");
+    return true;
+}
+
+static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet * const pwallet, const CTxDestination &address, CAmount nValue, bool fSubtractFeeFromAmount, const CCoinControl& coin_control, mapValue_t mapValue, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, CAmount* fee_out = nullptr, int* estimated_vsize_out = nullptr)
 {
     CAmount curBalance = pwallet->GetBalance(0, coin_control.m_avoid_address_reuse).m_mine_trusted;
 
@@ -589,12 +600,16 @@ static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet 
     CRecipient recipient = {scriptPubKey, nValue, fSubtractFeeFromAmount};
     vecSend.push_back(recipient);
     CTransactionRef tx;
-    if (!pwallet->CreateTransaction(locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strError, coin_control)) {
+    if (!pwallet->CreateTransaction(locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strError, coin_control, true, fee_calc_out, backup_required, estimated_vsize_out)) {
         if (!fSubtractFeeFromAmount && nValue + nFeeRequired > curBalance)
             strError = strprintf("Error: This transaction requires a transaction fee of at least %s", FormatMoney(nFeeRequired));
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
     }
-    pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */);
+    std::string broadcast_error;
+    if (fee_out) *fee_out = nFeeRequired;
+    if (!pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */, &broadcast_error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, broadcast_error);
+    }
     return tx;
 }
 
@@ -643,7 +658,7 @@ static UniValue spendpqoutput(const JSONRPCRequest& request)
 {
     const auto wallet = GetWalletForJSONRPCRequest(request);
     if (!EnsureWalletIsAvailable(wallet.get(), request.fHelp)) return NullUniValue;
-    RPCHelpMan{"spendpqoutput", "\nSpend one confirmed regtest PQ output to a legacy address using the key's stored profile.\nThe profile must be enabled on this chain; the witness is [profile, pubkey, signature].",
+    RPCHelpMan{"spendpqoutput", "\nDeprecated compatibility wrapper over the ordinary wallet send path. Spend one confirmed regtest PQ output to a legacy address using the key's stored profile and an exact absolute fee.\nThe profile must be enabled on this chain; the witness is [profile, pubkey, signature].",
         {{"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Funding transaction ID."},
          {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Funding output index."},
          {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Legacy destination."},
@@ -680,20 +695,49 @@ static UniValue spendpqoutput(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ transaction fee");
     }
 
-    CMutableTransaction tx;
-    tx.vin.emplace_back(outpoint);
-    tx.vout.emplace_back(prevout.nValue - fee, GetScriptForDestination(dest));
-    std::string signing_error;
-    if (!wallet->SignPqInput(tx, prevout, signing_error)) {
+    const PqWalletKey* pq_key = wallet->GetPqKey(prevout.scriptPubKey);
+    const PqProfile* pq_profile = pq_key ? GetPqProfile(pq_key->profile) : nullptr;
+    if (!pq_key || !pq_profile) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "No usable key for this PQ output");
+    }
+    if ((Params().GetConsensus().pqEnabledProfiles & PqProfileMaskBit(pq_profile->id)) == 0) {
         throw JSONRPCError(RPC_WALLET_ERROR,
-            signing_error.empty() ? "No usable key for this PQ output" : signing_error);
+            std::string("PQ key profile ") + pq_profile->name + " is not enabled on this chain");
     }
-    auto signed_tx = MakeTransactionRef(std::move(tx));
-    std::string error;
-    if (!wallet->chain().broadcastTransaction(signed_tx, wallet->m_default_max_tx_fee, true, error)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, error);
+
+    CMutableTransaction estimate_tx;
+    estimate_tx.vin.emplace_back(outpoint);
+    estimate_tx.vout.emplace_back(prevout.nValue - fee, GetScriptForDestination(dest));
+    const int64_t estimated_size = CalculateMaximumSignedTxSize(CTransaction(estimate_tx), wallet.get());
+    if (estimated_size <= 0) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Could not estimate the PQ transaction size");
     }
-    // The usual validation callbacks add the spend to wallet history on admission.
+
+    CCoinControl coin_control;
+    coin_control.m_pq_inputs = PqInputSelection::ONLY;
+    CFeeRate requested_rate(fee, estimated_size);
+    while (requested_rate.GetFee(estimated_size) < fee) requested_rate += CFeeRate(1);
+    if (requested_rate.GetFee(estimated_size) != fee) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Absolute PQ fee cannot be represented at this transaction size");
+    }
+    coin_control.m_feerate = requested_rate;
+    coin_control.Select(outpoint);
+    std::vector<CRecipient> recipients{{GetScriptForDestination(dest), prevout.nValue, true}};
+    CTransactionRef signed_tx;
+    CAmount actual_fee = 0;
+    int change_position = -1;
+    std::string create_error;
+    if (!wallet->CreateTransaction(*chain_lock, recipients, signed_tx, actual_fee, change_position,
+                                   create_error, coin_control, true)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, create_error);
+    }
+    if (actual_fee != fee) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Requested PQ fee differs from the required PQ lane fee");
+    }
+    std::string broadcast_error;
+    if (!wallet->CommitTransaction(signed_tx, {}, {}, &broadcast_error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, broadcast_error);
+    }
     return signed_tx->GetHash().GetHex();
 }
 
@@ -727,6 +771,7 @@ static UniValue sendtoaddress(const JSONRPCRequest& request)
             "       \"CONSERVATIVE\""},
                     {"avoid_reuse", RPCArg::Type::BOOL, /* default */ "true", "(only available if avoid_reuse wallet flag is set) Avoid spending from dirty addresses; addresses are considered\n"
             "                             dirty if they have previously been used in a transaction."},
+                    {"pq_inputs", RPCArg::Type::STR, /* default */ "exclude", "PQ input selection: exclude (classical only), only (automatic PQ selection), or allow (explicitly selected PQ inputs may be mixed with classical inputs). Any PQ input makes the whole transaction PQ-classed."},
                 },
                 RPCResult{
                     RPCResult::Type::STR_HEX, "txid", "The transaction id."
@@ -786,10 +831,27 @@ static UniValue sendtoaddress(const JSONRPCRequest& request)
     coin_control.m_avoid_address_reuse = GetAvoidReuseFlag(pwallet, request.params[8]);
     // We also enable partial spend avoidance if reuse avoidance is set.
     coin_control.m_avoid_partial_spends |= coin_control.m_avoid_address_reuse;
+    ParsePqInputsOption(request.params[9], coin_control);
 
     EnsureWalletIsUnlocked(pwallet);
 
-    CTransactionRef tx = SendMoney(*locked_chain, pwallet, dest, nAmount, fSubtractFeeFromAmount, coin_control, std::move(mapValue));
+    FeeCalculation fee_calc;
+    bool backup_required = false;
+    CAmount pq_fee = 0;
+    int estimated_vsize = 0;
+    CTransactionRef tx = SendMoney(*locked_chain, pwallet, dest, nAmount, fSubtractFeeFromAmount, coin_control, std::move(mapValue), &fee_calc, &backup_required, &pq_fee, &estimated_vsize);
+    if (backup_required) {
+        UniValue result(UniValue::VOBJ);
+        result.pushKV("txid", tx->GetHash().GetHex());
+        result.pushKV("fee", ValueFromAmount(pq_fee));
+        result.pushKV("fee_lane", "pq");
+        result.pushKV("estimated_vsize", estimated_vsize);
+        result.pushKV("pq_class", true);
+        result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
+        result.pushKV("backup_required", true);
+        result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
+        return result;
+    }
     return tx->GetHash().GetHex();
 }
 
@@ -1209,6 +1271,7 @@ static UniValue sendmany(const JSONRPCRequest& request)
             "       \"UNSET\"\n"
             "       \"ECONOMICAL\"\n"
             "       \"CONSERVATIVE\""},
+                    {"pq_inputs", RPCArg::Type::STR, /* default */ "exclude", "PQ input selection: exclude, only or allow. Any explicitly mixed PQ input makes the whole transaction PQ-classed."},
                 },
                  RPCResult{
                      RPCResult::Type::STR_HEX, "txid", "The transaction id for the send. Only 1 transaction is created regardless of\n"
@@ -1260,6 +1323,7 @@ static UniValue sendmany(const JSONRPCRequest& request)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
         }
     }
+    ParsePqInputsOption(request.params[8], coin_control);
 
     std::set<CTxDestination> destinations;
     std::vector<CRecipient> vecSend;
@@ -1302,12 +1366,30 @@ static UniValue sendmany(const JSONRPCRequest& request)
     int nChangePosRet = -1;
     std::string strFailReason;
     CTransactionRef tx;
-    bool fCreated = pwallet->CreateTransaction(*locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strFailReason, coin_control);
+    FeeCalculation fee_calc;
+    bool backup_required = false;
+    int estimated_vsize = 0;
+    bool fCreated = pwallet->CreateTransaction(*locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strFailReason, coin_control, true, &fee_calc, &backup_required, &estimated_vsize);
     if (!fCreated) {
         // The pre-ACTIVE PQ refusal is a wallet policy error, not a funding shortfall.
         throw JSONRPCError(strFailReason == PQ_PREACTIVE_OUTPUT_ERROR ? RPC_WALLET_ERROR : RPC_WALLET_INSUFFICIENT_FUNDS, strFailReason);
     }
-    pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */);
+    std::string broadcast_error;
+    if (!pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */, &broadcast_error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, broadcast_error);
+    }
+    if (backup_required) {
+        UniValue result(UniValue::VOBJ);
+        result.pushKV("txid", tx->GetHash().GetHex());
+        result.pushKV("fee", ValueFromAmount(nFeeRequired));
+        result.pushKV("fee_lane", "pq");
+        result.pushKV("estimated_vsize", estimated_vsize);
+        result.pushKV("pq_class", true);
+        result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
+        result.pushKV("backup_required", true);
+        result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
+        return result;
+    }
     return tx->GetHash().GetHex();
 }
 
@@ -3428,6 +3510,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
     std::vector<COutput> vecOutputs;
     {
         CCoinControl cctl;
+        cctl.m_pq_inputs = PqInputSelection::ALLOW;
         cctl.m_avoid_address_reuse = false;
         cctl.m_min_depth = nMinDepth;
         cctl.m_max_depth = nMaxDepth;
@@ -3525,7 +3608,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
     return results;
 }
 
-void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& fee_out, int& change_position, UniValue options)
+void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& fee_out, int& change_position, UniValue options, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, int* estimated_vsize_out = nullptr)
 {
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
@@ -3558,6 +3641,7 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
                 {"replaceable", UniValueType(UniValue::VBOOL)},
                 {"conf_target", UniValueType(UniValue::VNUM)},
                 {"estimate_mode", UniValueType(UniValue::VSTR)},
+                {"pq_inputs", UniValueType(UniValue::VSTR)},
             },
             true, true);
 
@@ -3618,6 +3702,7 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
             }
         }
+        ParsePqInputsOption(options["pq_inputs"], coinControl);
       }
     } else {
         // if options is null and not a bool
@@ -3642,10 +3727,16 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
     }
 
     std::string strFailReason;
+    FeeCalculation fee_calc;
+    bool pq_backup_required = false;
+    int estimated_vsize = 0;
 
-    if (!pwallet->FundTransaction(tx, fee_out, change_position, strFailReason, lockUnspents, setSubtractFeeFromOutputs, coinControl)) {
+    if (!pwallet->FundTransaction(tx, fee_out, change_position, strFailReason, lockUnspents, setSubtractFeeFromOutputs, coinControl, &fee_calc, &pq_backup_required, &estimated_vsize)) {
         throw JSONRPCError(RPC_WALLET_ERROR, strFailReason);
     }
+    if (fee_calc_out) *fee_calc_out = fee_calc;
+    if (backup_required) *backup_required = pq_backup_required;
+    if (estimated_vsize_out) *estimated_vsize_out = estimated_vsize;
 }
 
 static UniValue fundrawtransaction(const JSONRPCRequest& request)
@@ -3676,6 +3767,7 @@ static UniValue fundrawtransaction(const JSONRPCRequest& request)
                             {"changeAddress", RPCArg::Type::STR, /* default */ "pool address", "The scootercoin address to receive the change. An address whose key was already revealed is refused unless allow_reused_change is true."},
                             {"allow_reused_change", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow changeAddress to reuse an address whose key was already revealed."},
                             {"allow_pubkey_outputs", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow raw recipient outputs of type P2PK or bare multisig, which reveal public keys in the output script."},
+                            {"pq_inputs", RPCArg::Type::STR, /* default */ "exclude", "PQ input selection: exclude, only or allow. Explicit PQ inputs make the whole transaction PQ-classed and require fresh PQ change."},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
                             {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only.\n"
@@ -3740,12 +3832,21 @@ static UniValue fundrawtransaction(const JSONRPCRequest& request)
 
     CAmount fee;
     int change_position;
-    FundTransaction(pwallet, tx, fee, change_position, request.params[1]);
+    FeeCalculation fee_calc;
+    bool backup_required = false;
+    int estimated_vsize = 0;
+    FundTransaction(pwallet, tx, fee, change_position, request.params[1], &fee_calc, &backup_required, &estimated_vsize);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("hex", EncodeHexTx(CTransaction(tx)));
     result.pushKV("fee", ValueFromAmount(fee));
     result.pushKV("changepos", change_position);
+    result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
+    result.pushKV("fee_lane", backup_required ? "pq" : "classical");
+    result.pushKV("pq_class", backup_required);
+    result.pushKV("estimated_vsize", estimated_vsize);
+    result.pushKV("backup_required", backup_required);
+    if (backup_required) result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
 
     return result;
 }
@@ -4694,6 +4795,7 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
                             {"changeAddress", RPCArg::Type::STR_HEX, /* default */ "pool address", "The scootercoin address to receive the change. An address whose key was already revealed is refused unless allow_reused_change is true."},
                             {"allow_reused_change", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow changeAddress to reuse an address whose key was already revealed."},
                             {"allow_pubkey_outputs", RPCArg::Type::BOOL, /* default */ "false", "Explicitly allow raw recipient outputs of type P2PK or bare multisig, which reveal public keys in the output script."},
+                            {"pq_inputs", RPCArg::Type::STR, /* default */ "exclude", "PQ input selection: exclude, only or allow. Explicit PQ inputs make the whole transaction PQ-classed and require fresh PQ change."},
                             {"changePosition", RPCArg::Type::NUM, /* default */ "random", "The index of the change output"},
                             {"change_type", RPCArg::Type::STR, /* default */ "set by -changetype", "The output type to use. Only valid if changeAddress is not specified. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\"."},
                             {"includeWatching", RPCArg::Type::BOOL, /* default */ "true for watch-only wallets, otherwise false", "Also select inputs which are watch only"},
@@ -4743,6 +4845,9 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
 
     CAmount fee;
     int change_position;
+    FeeCalculation fee_calc;
+    bool backup_required = false;
+    int estimated_vsize = 0;
     bool rbf = pwallet->m_signal_rbf;
     const UniValue &replaceable_arg = request.params[3]["replaceable"];
     if (!replaceable_arg.isNull()) {
@@ -4750,7 +4855,7 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
         rbf = replaceable_arg.isTrue();
     }
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf);
-    FundTransaction(pwallet, rawTx, fee, change_position, request.params[3]);
+    FundTransaction(pwallet, rawTx, fee, change_position, request.params[3], &fee_calc, &backup_required, &estimated_vsize);
 
     // Make a blank psbt
     PartiallySignedTransaction psbtx(rawTx);
@@ -4771,6 +4876,12 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
     result.pushKV("psbt", EncodeBase64(ssTx.str()));
     result.pushKV("fee", ValueFromAmount(fee));
     result.pushKV("changepos", change_position);
+    result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
+    result.pushKV("fee_lane", backup_required ? "pq" : "classical");
+    result.pushKV("pq_class", backup_required);
+    result.pushKV("estimated_vsize", estimated_vsize);
+    result.pushKV("backup_required", backup_required);
+    if (backup_required) result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
     return result;
 }
 
@@ -4834,11 +4945,11 @@ static const CRPCCommand commands[] =
     { "wallet",             "lockunspent",                      &lockunspent,                   {"unlock","transactions"} },
     { "wallet",             "removeprunedfunds",                &removeprunedfunds,             {"txid"} },
     { "wallet",             "rescanblockchain",                 &rescanblockchain,              {"start_height", "stop_height"} },
-    { "wallet",             "sendmany",                         &sendmany,                      {"dummy","amounts","minconf","comment","subtractfeefrom","replaceable","conf_target","estimate_mode"} },
+    { "wallet",             "sendmany",                         &sendmany,                      {"dummy","amounts","minconf","comment","subtractfeefrom","replaceable","conf_target","estimate_mode","pq_inputs"} },
     { "wallet",             "getnewpqaddress",                    &getnewpqaddress,                {} },
     { "wallet",             "spendpqoutput",                      &spendpqoutput,                 {"txid","vout","address","fee"} },
     { "wallet",             "sweepkeyoutputs",                    &sweepkeyoutputs,               {"address","destination","options"} },
-    { "wallet",             "sendtoaddress",                    &sendtoaddress,                 {"address","amount","comment","comment_to","subtractfeefromamount","replaceable","conf_target","estimate_mode","avoid_reuse"} },
+    { "wallet",             "sendtoaddress",                    &sendtoaddress,                 {"address","amount","comment","comment_to","subtractfeefromamount","replaceable","conf_target","estimate_mode","avoid_reuse","pq_inputs"} },
     { "wallet",             "sethdseed",                        &sethdseed,                     {"newkeypool","seed"} },
     { "wallet",             "setlabel",                         &setlabel,                      {"address","label"} },
     { "wallet",             "settxfee",                         &settxfee,                      {"amount"} },

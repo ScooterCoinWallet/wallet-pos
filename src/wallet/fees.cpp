@@ -7,11 +7,12 @@
 
 #include <wallet/coincontrol.h>
 #include <wallet/wallet.h>
+#include <policy/policy.h>
 
 
-CAmount GetRequiredFee(const CWallet& wallet, unsigned int nTxBytes)
+CAmount GetRequiredFee(const CWallet& wallet, unsigned int nTxBytes, bool pq_lane)
 {
-    return GetRequiredFeeRate(wallet).GetFee(nTxBytes);
+    return GetRequiredFeeRate(wallet, pq_lane).GetFee(nTxBytes);
 }
 
 
@@ -20,9 +21,11 @@ CAmount GetMinimumFee(const CWallet& wallet, unsigned int nTxBytes, const CCoinC
     return GetMinimumFeeRate(wallet, coin_control, feeCalc).GetFee(nTxBytes);
 }
 
-CFeeRate GetRequiredFeeRate(const CWallet& wallet)
+CFeeRate GetRequiredFeeRate(const CWallet& wallet, bool pq_lane)
 {
-    return std::max(wallet.m_min_fee, wallet.chain().relayMinFee());
+    CFeeRate required = std::max(wallet.m_min_fee, wallet.chain().relayMinFee());
+    if (pq_lane) required = std::max(required, CFeeRate(PQ_MIN_RELAY_TX_FEE));
+    return required;
 }
 
 CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_control, FeeCalculation* feeCalc)
@@ -35,11 +38,13 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
        The first parameter that is set is used.
     */
     CFeeRate feerate_needed;
+    const bool pq_lane = coin_control.m_pq_spend;
     if (coin_control.m_feerate) { // 1.
         feerate_needed = *(coin_control.m_feerate);
         if (feeCalc) feeCalc->reason = FeeReason::PAYTXFEE;
-        // Allow to override automatic min/max check over coin control instance
-        if (coin_control.fOverrideFeeRate) return feerate_needed;
+        // Classical callers retain the historical override. PQ transactions
+        // always obey both the static and rolling PQ lane minima below.
+        if (coin_control.fOverrideFeeRate && !pq_lane) return feerate_needed;
     }
     else if (!coin_control.m_confirm_target && wallet.m_pay_tx_fee != CFeeRate(0)) { // 3. TODO: remove magic value of 0 for wallet member m_pay_tx_fee
         feerate_needed = wallet.m_pay_tx_fee;
@@ -54,7 +59,7 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
         if (coin_control.m_fee_mode == FeeEstimateMode::CONSERVATIVE) conservative_estimate = true;
         else if (coin_control.m_fee_mode == FeeEstimateMode::ECONOMICAL) conservative_estimate = false;
 
-        feerate_needed = wallet.chain().estimateSmartFee(target, conservative_estimate, feeCalc);
+        feerate_needed = wallet.chain().estimateSmartFee(target, conservative_estimate, feeCalc, pq_lane);
         if (feerate_needed == CFeeRate(0)) {
             // if we don't have enough data for estimateSmartFee, then use fallback fee
             feerate_needed = wallet.m_fallback_fee;
@@ -64,15 +69,23 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
             if (wallet.m_fallback_fee == CFeeRate(0)) return feerate_needed;
         }
         // Obey mempool min fee when using smart fee estimation
-        CFeeRate min_mempool_feerate = wallet.chain().mempoolMinFee();
+        CFeeRate min_mempool_feerate = wallet.chain().mempoolMinFee(pq_lane);
         if (feerate_needed < min_mempool_feerate) {
             feerate_needed = min_mempool_feerate;
             if (feeCalc) feeCalc->reason = FeeReason::MEMPOOL_MIN;
         }
     }
 
+    if (pq_lane) {
+        const CFeeRate pq_mempool_min = wallet.chain().mempoolMinFee(true);
+        if (feerate_needed < pq_mempool_min) {
+            feerate_needed = pq_mempool_min;
+            if (feeCalc) feeCalc->reason = FeeReason::MEMPOOL_MIN;
+        }
+    }
+
     // prevent user from paying a fee below the required fee rate
-    CFeeRate required_feerate = GetRequiredFeeRate(wallet);
+    CFeeRate required_feerate = GetRequiredFeeRate(wallet, pq_lane);
     if (required_feerate > feerate_needed) {
         feerate_needed = required_feerate;
         if (feeCalc) feeCalc->reason = FeeReason::REQUIRED;
@@ -80,10 +93,10 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
     return feerate_needed;
 }
 
-CFeeRate GetDiscardRate(const CWallet& wallet)
+CFeeRate GetDiscardRate(const CWallet& wallet, bool pq_lane)
 {
     unsigned int highest_target = wallet.chain().estimateMaxBlocks();
-    CFeeRate discard_rate = wallet.chain().estimateSmartFee(highest_target, false /* conservative */);
+    CFeeRate discard_rate = wallet.chain().estimateSmartFee(highest_target, false /* conservative */, nullptr, pq_lane);
     // Don't let discard_rate be greater than longest possible fee estimate if we get a valid fee estimate
     discard_rate = (discard_rate == CFeeRate(0)) ? wallet.m_discard_rate : std::min(discard_rate, wallet.m_discard_rate);
     // Discard rate must be at least dustRelayFee

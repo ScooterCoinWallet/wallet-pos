@@ -1554,6 +1554,18 @@ bool CWallet::DummySignInput(CTxIn &tx_in, const CTxOut &txout, bool use_max_sig
 {
     // Fill in dummy signatures for fee calculation.
     const CScript& scriptPubKey = txout.scriptPubKey;
+    if (IsPqWitnessScript(scriptPubKey)) {
+        const PqWalletKey* key = GetPqKey(scriptPubKey);
+        const PqProfile* profile = key ? GetPqProfile(key->profile) : nullptr;
+        if (!profile || key->pubkey.size() != profile->pubkey_size) return false;
+        tx_in.scriptSig.clear();
+        tx_in.scriptWitness.stack = {
+            valtype{profile->id},
+            valtype(profile->pubkey_size, 0),
+            valtype(profile->signature_size, 0),
+        };
+        return true;
+    }
     SignatureData sigdata;
 
     std::unique_ptr<SigningProvider> provider = GetSolvingProvider(scriptPubKey);
@@ -2313,6 +2325,7 @@ void CWallet::AvailableCoins(interfaces::Chain::Lock& locked_chain, std::vector<
     bool allow_used_addresses = !IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE) || (coinControl && !coinControl->m_avoid_address_reuse);
     const int min_depth = {coinControl ? coinControl->m_min_depth : DEFAULT_MIN_DEPTH};
     const int max_depth = {coinControl ? coinControl->m_max_depth : DEFAULT_MAX_DEPTH};
+    const bool pq_active = IsPqPolicyAllowed();
 
     std::set<uint256> trusted_parents;
     for (const auto& entry : mapWallet)
@@ -2396,6 +2409,10 @@ void CWallet::AvailableCoins(interfaces::Chain::Lock& locked_chain, std::vector<
                 continue;
             }
 
+            const bool is_pq = IsPqWitnessScript(wtx.tx->vout[i].scriptPubKey);
+            if (coinControl && coinControl->m_pq_inputs == PqInputSelection::EXCLUDE && is_pq) continue;
+            if (coinControl && coinControl->m_pq_inputs == PqInputSelection::ONLY && !is_pq) continue;
+
             if (!allow_used_addresses && IsSpentKey(wtxid, i)) {
                 continue;
             }
@@ -2405,8 +2422,9 @@ void CWallet::AvailableCoins(interfaces::Chain::Lock& locked_chain, std::vector<
             bool solvable = provider ? IsSolvable(*provider, wtx.tx->vout[i].scriptPubKey) : false;
             bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable));
 
-            // Listed as wallet-owned, but spendable only through the dedicated PQ RPC.
-            if (IsPqWitnessScript(wtx.tx->vout[i].scriptPubKey)) spendable = solvable = false;
+            // Native PQ outputs are ordinary wallet coins only while the
+            // deployment is ACTIVE and this wallet holds the stored PQ key.
+            if (is_pq) spendable = solvable = pq_active && GetPqKey(wtx.tx->vout[i].scriptPubKey) != nullptr;
             vCoins.push_back(COutput(&wtx, i, nDepth, spendable, solvable, safeTx, (coinControl && coinControl->fAllowWatchOnly)));
 
             // Checks the sum amount of all UTXO's.
@@ -2623,6 +2641,7 @@ bool CWallet::SelectCoinsMinConf(const CAmount& nTargetValue, const CoinEligibil
         FeeCalculation feeCalc;
         CCoinControl temp;
         temp.m_confirm_target = 1008;
+        temp.m_pq_spend = coin_selection_params.m_pq_spend;
         CFeeRate long_term_feerate = GetMinimumFeeRate(*this, temp, &feeCalc);
 
         // Calculate cost of change
@@ -2793,12 +2812,29 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     // Each iteration, we may sign more txins than the txin that is specified in that iteration.
     // We assume that each input is signed by only one ScriptPubKeyMan.
     std::set<uint256> visited_spk_mans;
+    bool all_signed = true;
+    // Give every PQ input its final witness before a classical ScriptPubKeyMan
+    // evaluates whether the whole mixed transaction is complete.
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const auto coin = coins.find(tx.vin[i].prevout);
+        if (coin == coins.end() || !IsPqWitnessScript(coin->second.out.scriptPubKey)) continue;
+        std::string error;
+        if (!SignPqInput(tx, i, coin->second.out, error)) {
+            input_errors[i] = error.empty() ? "Unable to sign PQ input" : error;
+            all_signed = false;
+        }
+    }
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
         // Get the prevout
         CTxIn& txin = tx.vin[i];
         auto coin = coins.find(txin.prevout);
         if (coin == coins.end() || coin->second.IsSpent()) {
             input_errors[i] = "Input not found or already spent";
+            all_signed = false;
+            continue;
+        }
+
+        if (IsPqWitnessScript(coin->second.out.scriptPubKey)) {
             continue;
         }
 
@@ -2812,6 +2848,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         std::set<ScriptPubKeyMan*> spk_mans = GetScriptPubKeyMans(coin->second.out.scriptPubKey, sigdata);
         if (spk_mans.size() == 0) {
             input_errors[i] = "Unable to sign input, missing keys";
+            all_signed = false;
             continue;
         }
 
@@ -2827,12 +2864,13 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
             if (spk_man->SignTransaction(tx, coins, sighash, input_errors)) {
                 return true;
             }
+            all_signed = false;
 
             // Add this spk_man to visited_spk_mans so we can skip it later
             visited_spk_mans.insert(spk_man->GetID());
         }
     }
-    return false;
+    return all_signed && input_errors.empty();
 }
 
 TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs) const
@@ -2883,15 +2921,29 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
 
         // Get the scriptPubKey to know which ScriptPubKeyMan to use
         CScript script;
+        CTxOut prevout;
         if (!input.witness_utxo.IsNull()) {
+            prevout = input.witness_utxo;
             script = input.witness_utxo.scriptPubKey;
         } else if (input.non_witness_utxo) {
             if (txin.prevout.n >= input.non_witness_utxo->vout.size()) {
                 return TransactionError::MISSING_INPUTS;
             }
-            script = input.non_witness_utxo->vout[txin.prevout.n].scriptPubKey;
+            prevout = input.non_witness_utxo->vout[txin.prevout.n];
+            script = prevout.scriptPubKey;
         } else {
             // There's no UTXO so we can just skip this now
+            continue;
+        }
+        if (IsPqWitnessScript(script)) {
+            if (sign && !IsLocked()) {
+                CMutableTransaction tx(*psbtx.tx);
+                std::string error;
+                if (!SignPqInput(tx, i, prevout, error)) return TransactionError::INVALID_PSBT;
+                input.witness_utxo = prevout;
+                input.non_witness_utxo.reset();
+                input.final_script_witness = tx.vin[i].scriptWitness;
+            }
             continue;
         }
         SignatureData sigdata;
@@ -2939,7 +2991,7 @@ SigningResult CWallet::SignMessage(const std::string& message, const PKHash& pkh
     return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
 }
 
-bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl)
+bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl, FeeCalculation* fee_calc_out, bool* pq_change_created, int* estimated_vsize_out)
 {
     std::vector<CRecipient> vecSend;
 
@@ -2962,7 +3014,7 @@ bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nC
     LOCK(cs_wallet);
 
     CTransactionRef tx_new;
-    if (!CreateTransaction(*locked_chain, vecSend, tx_new, nFeeRet, nChangePosInOut, strFailReason, coinControl, false)) {
+    if (!CreateTransaction(*locked_chain, vecSend, tx_new, nFeeRet, nChangePosInOut, strFailReason, coinControl, false, fee_calc_out, pq_change_created, estimated_vsize_out)) {
         return false;
     }
 
@@ -3079,8 +3131,12 @@ OutputType CWallet::TransactionChangeType(OutputType change_type, const std::vec
 }
 
 bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet,
-                         int& nChangePosInOut, std::string& strFailReason, const CCoinControl& coin_control, bool sign)
+                         int& nChangePosInOut, std::string& strFailReason, const CCoinControl& coin_control_in, bool sign,
+                         FeeCalculation* fee_calc_out, bool* pq_change_created, int* estimated_vsize_out)
 {
+    CCoinControl coin_control(coin_control_in);
+    if (pq_change_created) *pq_change_created = false;
+    bool generated_pq_change_key = false;
     CAmount nValue = 0;
     const OutputType change_type = TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : m_default_change_type, vecSend);
     ReserveDestination reservedest(this, change_type);
@@ -3139,17 +3195,73 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
         auto locked_chain = chain().lock();
         LOCK(cs_wallet);
         {
+            bool explicit_pq_input = false;
+            std::vector<COutPoint> selected_outpoints;
+            coin_control.ListSelected(selected_outpoints);
+            for (const COutPoint& outpoint : selected_outpoints) {
+                const auto wallet_tx = mapWallet.find(outpoint.hash);
+                if (wallet_tx == mapWallet.end() || outpoint.n >= wallet_tx->second.tx->vout.size()) continue;
+                const bool is_pq = IsPqWitnessScript(wallet_tx->second.tx->vout[outpoint.n].scriptPubKey);
+                explicit_pq_input |= is_pq;
+                if (is_pq && coin_control.m_pq_inputs == PqInputSelection::EXCLUDE) {
+                    strFailReason = "Explicit PQ inputs require pq_inputs=only or pq_inputs=allow";
+                    return false;
+                }
+                if (!is_pq && coin_control.m_pq_inputs == PqInputSelection::ONLY) {
+                    strFailReason = "pq_inputs=only does not permit classical inputs";
+                    return false;
+                }
+            }
+            if (explicit_pq_input && !IsPqPolicyAllowed()) {
+                strFailReason = "PQ wallet payments require ACTIVE";
+                return false;
+            }
+            coin_control.m_pq_spend = coin_control.m_pq_inputs == PqInputSelection::ONLY ||
+                (coin_control.m_pq_inputs == PqInputSelection::ALLOW && explicit_pq_input);
+
             std::vector<COutput> vAvailableCoins;
             AvailableCoins(*locked_chain, vAvailableCoins, true, &coin_control, 1, MAX_MONEY, MAX_MONEY, 0);
+            if (coin_control.m_pq_inputs == PqInputSelection::ALLOW && !coin_control.m_pq_spend) {
+                vAvailableCoins.erase(std::remove_if(vAvailableCoins.begin(), vAvailableCoins.end(), [](const COutput& output) {
+                    return IsPqWitnessScript(output.tx->tx->vout[output.i].scriptPubKey);
+                }), vAvailableCoins.end());
+            }
             CoinSelectionParams coin_selection_params; // Parameters for coin selection, init with dummy
+            coin_selection_params.m_pq_spend = coin_control.m_pq_spend;
 
             // Create change script that will be used if we need change
             // TODO: pass in scriptChange instead of reservedest so
             // change transaction isn't always pay-to-bitcoin-address
             CScript scriptChange;
 
-            // coin control: send change to custom address
-            if (!boost::get<CNoDestination>(&coin_control.destChange)) {
+            // PQ-classed transactions never send change to a classical or
+            // user-reused source address. Normal spends generate a fresh PQ
+            // key; fee bumping alone may retain the original PQ change key.
+            if (coin_control.m_pq_spend) {
+                if (!IsPqPolicyAllowed()) {
+                    strFailReason = PQ_PREACTIVE_OUTPUT_ERROR;
+                    return false;
+                }
+                if (!boost::get<CNoDestination>(&coin_control.destChange)) {
+                    scriptChange = GetScriptForDestination(coin_control.destChange);
+                    if (!coin_control.m_reuse_pq_change || !IsPqWitnessScript(scriptChange) || !GetPqKey(scriptChange)) {
+                        strFailReason = "PQ change must be a fresh wallet-generated PQ address";
+                        return false;
+                    }
+                } else {
+                    if (IsLocked() || m_wallet_unlock_staking_only) {
+                        strFailReason = "PQ change requires a fully unlocked wallet";
+                        return false;
+                    }
+                    CTxDestination dest;
+                    if (!GeneratePqAddress(dest)) {
+                        strFailReason = "Could not generate a fresh PQ change address";
+                        return false;
+                    }
+                    generated_pq_change_key = true;
+                    scriptChange = GetScriptForDestination(dest);
+                }
+            } else if (!boost::get<CNoDestination>(&coin_control.destChange)) {
                 if (!coin_control.m_allow_reused_change && IsSpentDestination(coin_control.destChange)) {
                     strFailReason = "Refusing to send change to an address whose key was already revealed; set allow_reused_change=true to override";
                     return false;
@@ -3181,7 +3293,7 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
             CTxOut change_prototype_txout(0, scriptChange);
             coin_selection_params.change_output_size = GetSerializeSize(change_prototype_txout);
 
-            CFeeRate discard_rate = GetDiscardRate(*this);
+            CFeeRate discard_rate = GetDiscardRate(*this, coin_control.m_pq_spend);
 
             // Get the fee rate to use effective values in coin selection
             CFeeRate nFeeRateNeeded = GetMinimumFeeRate(*this, coin_control, &feeCalc);
@@ -3444,6 +3556,9 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
     // Before we return success, we assume any change key will be used to prevent
     // accidental re-use.
     reservedest.KeepDestination();
+    if (fee_calc_out) *fee_calc_out = feeCalc;
+    if (pq_change_created) *pq_change_created = generated_pq_change_key;
+    if (estimated_vsize_out) *estimated_vsize_out = nBytes;
 
     WalletLogPrintf("Fee Calculation: Fee:%d Bytes:%u Needed:%d Tgt:%d (requested %d) Reason:\"%s\" Decay %.5f: Estimation: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)\n",
               nFeeRet, nBytes, nFeeNeeded, feeCalc.returnedTarget, feeCalc.desiredTarget, StringForFeeReason(feeCalc.reason), feeCalc.est.decay,
@@ -3707,8 +3822,9 @@ bool CWallet::CreateCoinStake(unsigned int nBits, const CAmount& nTotalFees, uin
 /**
  * Call after CreateTransaction unless you want to abort
  */
-void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm)
+bool CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm, std::string* broadcast_error)
 {
+    if (broadcast_error) broadcast_error->clear();
     auto locked_chain = chain().lock();
     LOCK(cs_wallet);
 
@@ -3737,14 +3853,16 @@ void CWallet::CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::ve
 
     if (!fBroadcastTransactions) {
         // Don't submit tx to the mempool
-        return;
+        return true;
     }
 
     std::string err_string;
     if (!wtx.SubmitMemoryPoolAndRelay(err_string, true)) {
         WalletLogPrintf("CommitTransaction(): Transaction cannot be broadcast immediately, %s\n", err_string);
-        // TODO: if we expect the failure to be long term or permanent, instead delete wtx from the wallet and return failure.
+        if (broadcast_error) *broadcast_error = err_string;
+        return false;
     }
+    return true;
 }
 
 struct PqOqsSigDeleter {
@@ -3921,16 +4039,23 @@ bool CWallet::GetPqSecret(const CScript& script, CPrivKey& secret, std::string& 
     return true;
 }
 
-bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::string& error) const
+bool CWallet::SignPqInput(CMutableTransaction& tx, unsigned int input_index, const CTxOut& prevout, std::string& error) const
 {
     AssertLockHeld(cs_wallet);
     error.clear();
-    if (tx.vin.size() != 1) return false;
+    if (input_index >= tx.vin.size()) {
+        error = "PQ input index is out of range";
+        return false;
+    }
+    CTxIn& txin = tx.vin[input_index];
     CScript effectiveScript;
-    if (!GetEffectiveWitnessProgram(prevout.scriptPubKey, tx.vin.front().scriptSig, effectiveScript) ||
+    if (!GetEffectiveWitnessProgram(prevout.scriptPubKey, txin.scriptSig, effectiveScript) ||
         !IsPqWitnessScript(effectiveScript)) return false;
     auto it = m_pq_keys.find(effectiveScript);
-    if (it == m_pq_keys.end()) return false;
+    if (it == m_pq_keys.end()) {
+        error = "No usable key for this PQ output";
+        return false;
+    }
     const PqProfile* profile = GetPqProfile(it->second.profile);
     if (!profile) return false;
     if ((Params().GetConsensus().pqEnabledProfiles & PqProfileMaskBit(profile->id)) == 0) {
@@ -3940,14 +4065,22 @@ bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::s
     CPrivKey secret;
     if (!GetPqSecret(effectiveScript, secret, error)) return false;
     auto sig = NewPqWalletSig(*profile);
-    if (!sig) return false;
-    const auto bip143 = SignatureHash(effectiveScript, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
+    if (!sig) {
+        memory_cleanse(secret.data(), secret.size());
+        return false;
+    }
+    const auto bip143 = SignatureHash(effectiveScript, tx, input_index, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
     const auto sighash = PqSignatureHash(profile->id, bip143);
     valtype signature(profile->signature_size);
     size_t size = 0;
-    if (OQS_SIG_sign(sig.get(), signature.data(), &size, sighash.begin(), sighash.size(),
-                     secret.data()) != OQS_SUCCESS || size != signature.size()) return false;
-    tx.vin.front().scriptWitness.stack = {valtype{profile->id}, it->second.pubkey, std::move(signature)};
+    const bool signed_ok = OQS_SIG_sign(sig.get(), signature.data(), &size, sighash.begin(), sighash.size(),
+                                        secret.data()) == OQS_SUCCESS && size == signature.size();
+    memory_cleanse(secret.data(), secret.size());
+    if (!signed_ok) {
+        error = "Could not create the PQ signature";
+        return false;
+    }
+    txin.scriptWitness.stack = {valtype{profile->id}, it->second.pubkey, std::move(signature)};
     return true;
 }
 

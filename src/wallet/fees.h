@@ -17,7 +17,7 @@ struct FeeCalculation;
  * Return the minimum required absolute fee for this size
  * based on the required fee rate
  */
-CAmount GetRequiredFee(const CWallet& wallet, unsigned int nTxBytes);
+CAmount GetRequiredFee(const CWallet& wallet, unsigned int nTxBytes, bool pq_lane = false);
 
 /**
  * Estimate the minimum fee considering user set parameters
@@ -29,7 +29,7 @@ CAmount GetMinimumFee(const CWallet& wallet, unsigned int nTxBytes, const CCoinC
  * Return the minimum required feerate taking into account the
  * minimum relay feerate and user set minimum transaction feerate
  */
-CFeeRate GetRequiredFeeRate(const CWallet& wallet);
+CFeeRate GetRequiredFeeRate(const CWallet& wallet, bool pq_lane = false);
 
 /**
  * Estimate the minimum fee rate considering user set parameters
@@ -40,6 +40,6 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
 /**
  * Return the maximum feerate for discarding change.
  */
-CFeeRate GetDiscardRate(const CWallet& wallet);
+CFeeRate GetDiscardRate(const CWallet& wallet, bool pq_lane = false);
 
 #endif // BITCOIN_WALLET_FEES_H

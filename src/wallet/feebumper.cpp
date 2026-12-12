@@ -57,13 +57,13 @@ static feebumper::Result PreconditionChecks(const CWallet& wallet, const CWallet
 }
 
 //! Check if the user provided a valid feeRate
-static feebumper::Result CheckFeeRate(const CWallet& wallet, const CWalletTx& wtx, const CFeeRate& newFeerate, const int64_t maxTxSize, std::vector<std::string>& errors) {
+static feebumper::Result CheckFeeRate(const CWallet& wallet, const CWalletTx& wtx, const CFeeRate& newFeerate, const int64_t maxTxSize, std::vector<std::string>& errors, bool pq_lane) {
     // check that fee rate is higher than mempool's minimum fee
     // (no point in bumping fee if we know that the new tx won't be accepted to the mempool)
     // This may occur if the user set fee_rate or paytxfee too low, if fallbackfee is too low, or, perhaps,
     // in a rare situation where the mempool minimum fee increased significantly since the fee estimation just a
     // moment earlier. In this case, we report an error to the user, who may adjust the fee.
-    CFeeRate minMempoolFeeRate = wallet.chain().mempoolMinFee();
+    CFeeRate minMempoolFeeRate = wallet.chain().mempoolMinFee(pq_lane);
 
     if (newFeerate.GetFeePerK() < minMempoolFeeRate.GetFeePerK()) {
         errors.push_back(strprintf(
@@ -91,7 +91,7 @@ static feebumper::Result CheckFeeRate(const CWallet& wallet, const CWalletTx& wt
         return feebumper::Result::INVALID_PARAMETER;
     }
 
-    CAmount requiredFee = GetRequiredFee(wallet, maxTxSize);
+    CAmount requiredFee = GetRequiredFee(wallet, maxTxSize, pq_lane);
     if (new_total_fee < requiredFee) {
         errors.push_back(strprintf("Insufficient total fee (cannot be less than required fee %s)",
             FormatMoney(requiredFee)));
@@ -171,6 +171,19 @@ Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCo
         return result;
     }
 
+    bool pq_spend = false;
+    for (const CTxIn& input : wtx.tx->vin) {
+        const auto previous = wallet.mapWallet.find(input.prevout.hash);
+        if (previous != wallet.mapWallet.end() && input.prevout.n < previous->second.tx->vout.size() &&
+            IsPqWitnessScript(previous->second.tx->vout[input.prevout.n].scriptPubKey)) {
+            pq_spend = true;
+            break;
+        }
+    }
+    new_coin_control.m_pq_inputs = pq_spend ? PqInputSelection::ALLOW : PqInputSelection::EXCLUDE;
+    new_coin_control.m_pq_spend = pq_spend;
+    new_coin_control.m_reuse_pq_change = pq_spend;
+
     // Fill in recipients(and preserve a single change key if there is one)
     std::vector<CRecipient> recipients;
     for (const auto& output : wtx.tx->vout) {
@@ -191,7 +204,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCo
         // The user provided a feeRate argument.
         // We calculate this here to avoid compiler warning on the cs_wallet lock
         const int64_t maxTxSize = CalculateMaximumSignedTxSize(*wtx.tx, &wallet);
-        Result res = CheckFeeRate(wallet, wtx, *new_coin_control.m_feerate, maxTxSize, errors);
+        Result res = CheckFeeRate(wallet, wtx, *new_coin_control.m_feerate, maxTxSize, errors, pq_spend);
         if (res != Result::OK) {
             return res;
         }
@@ -270,7 +283,11 @@ Result CommitTransaction(CWallet& wallet, const uint256& txid, CMutableTransacti
     mapValue_t mapValue = oldWtx.mapValue;
     mapValue["replaces_txid"] = oldWtx.GetHash().ToString();
 
-    wallet.CommitTransaction(tx, std::move(mapValue), oldWtx.vOrderForm);
+    std::string broadcast_error;
+    if (!wallet.CommitTransaction(tx, std::move(mapValue), oldWtx.vOrderForm, &broadcast_error)) {
+        errors.push_back(broadcast_error);
+        return Result::WALLET_ERROR;
+    }
 
     // mark the original tx as bumped
     bumped_txid = tx->GetHash();

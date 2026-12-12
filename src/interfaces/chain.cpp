@@ -32,6 +32,7 @@
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -319,17 +320,22 @@ public:
         return ::mempool.CalculateMemPoolAncestors(entry, ancestors, limit_ancestor_count, limit_ancestor_size,
             limit_descendant_count, limit_descendant_size, unused_error_string);
     }
-    CFeeRate estimateSmartFee(int num_blocks, bool conservative, FeeCalculation* calc) override
+    CFeeRate estimateSmartFee(int num_blocks, bool conservative, FeeCalculation* calc, bool pq_lane) override
     {
-        return ::feeEstimator.estimateSmartFee(num_blocks, calc, conservative);
+        return ::feeEstimator.estimateSmartFee(num_blocks, calc, conservative,
+                                               pq_lane ? FeeEstimateLane::PQ : FeeEstimateLane::CLASSICAL);
     }
     unsigned int estimateMaxBlocks() override
     {
         return ::feeEstimator.HighestTargetTracked(FeeEstimateHorizon::LONG_HALFLIFE);
     }
-    CFeeRate mempoolMinFee() override
+    CFeeRate mempoolMinFee(bool pq_lane) override
     {
-        return ::mempool.GetMinFee(gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000);
+        const CFeeRate global = ::mempool.GetMinFee(gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000);
+        if (!pq_lane) return global;
+        return std::max({global,
+                         ::mempool.GetPqMinFee(GetPqMempoolSizeLimit(gArgs)),
+                         CFeeRate(PQ_MIN_RELAY_TX_FEE), ::minRelayTxFee});
     }
     CFeeRate relayMinFee() override { return ::minRelayTxFee; }
     CFeeRate relayIncrementalFee() override { return ::incrementalRelayFee; }

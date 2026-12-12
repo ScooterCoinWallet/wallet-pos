@@ -15,6 +15,13 @@
 const int DEFAULT_MIN_DEPTH = 0;
 const int DEFAULT_MAX_DEPTH = 9999999;
 
+/** Which inputs may be selected by the ordinary wallet transaction builder. */
+enum class PqInputSelection {
+    EXCLUDE,
+    ONLY,
+    ALLOW,
+};
+
 //! Default for -avoidpartialspends
 static constexpr bool DEFAULT_AVOIDPARTIALSPENDS = true;
 
@@ -46,6 +53,12 @@ public:
     bool m_allow_reused_change;
     //! Allow recipient outputs that directly reveal public keys
     bool m_allow_pubkey_outputs;
+    //! PQ input selection mode. EXCLUDE is the safe default for classical sends.
+    PqInputSelection m_pq_inputs;
+    //! Internal: set before selection when the transaction is known to be PQ-classed.
+    bool m_pq_spend;
+    //! Internal: fee bumping may retain the original wallet-owned PQ change output.
+    bool m_reuse_pq_change;
     //! Fee estimation mode to control arguments to estimateSmartFee
     FeeEstimateMode m_fee_mode;
     //! Minimum chain depth value for coin availability

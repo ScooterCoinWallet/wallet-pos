@@ -170,14 +170,14 @@ public:
     //! Check if transaction will pass the mempool's chain limits.
     virtual bool checkChainLimits(const CTransactionRef& tx) = 0;
 
-    //! Estimate smart fee.
-    virtual CFeeRate estimateSmartFee(int num_blocks, bool conservative, FeeCalculation* calc = nullptr) = 0;
+    //! Estimate smart fee. The optional lane flag preserves classical behavior by default.
+    virtual CFeeRate estimateSmartFee(int num_blocks, bool conservative, FeeCalculation* calc = nullptr, bool pq_lane = false) = 0;
 
     //! Fee estimator max target.
     virtual unsigned int estimateMaxBlocks() = 0;
 
-    //! Mempool minimum fee.
-    virtual CFeeRate mempoolMinFee() = 0;
+    //! Mempool minimum fee, including the static and rolling PQ minima for a PQ-classed transaction.
+    virtual CFeeRate mempoolMinFee(bool pq_lane = false) = 0;
 
     //! Relay current minimum fee (from -minrelaytxfee and -incrementalrelayfee settings).
     virtual CFeeRate relayMinFee() = 0;

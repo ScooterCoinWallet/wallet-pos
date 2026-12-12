@@ -621,6 +621,8 @@ struct CoinSelectionParams
     size_t tx_noinputs_size = 0;
     //! Indicate that we are subtracting the fee from outputs
     bool m_subtract_fee_outputs = false;
+    //! Use the PQ estimator for long-term input fees as well as the current fee.
+    bool m_pq_spend = false;
 
     CoinSelectionParams(bool use_bnb, size_t change_output_size, size_t change_spend_size, CFeeRate effective_fee, size_t tx_noinputs_size) : use_bnb(use_bnb), change_output_size(change_output_size), change_spend_size(change_spend_size), effective_fee(effective_fee), tx_noinputs_size(tx_noinputs_size) {}
     CoinSelectionParams() {}
@@ -967,7 +969,7 @@ public:
      * Insert additional inputs into the transaction by
      * calling CreateTransaction();
      */
-    bool FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl);
+    bool FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl, FeeCalculation* fee_calc_out = nullptr, bool* pq_change_created = nullptr, int* estimated_vsize_out = nullptr);
     // Fetch the inputs and sign with SIGHASH_ALL.
     bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     // Sign the tx given the input coins and sighash.
@@ -999,7 +1001,8 @@ public:
      * @note passing nChangePosInOut as -1 will result in setting a random position
      */
     bool CreateTransaction(interfaces::Chain::Lock& locked_chain, const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut,
-                           std::string& strFailReason, const CCoinControl& coin_control, bool sign = true);
+                           std::string& strFailReason, const CCoinControl& coin_control, bool sign = true,
+                           FeeCalculation* fee_calc_out = nullptr, bool* pq_change_created = nullptr, int* estimated_vsize_out = nullptr);
     /**
      * Submit the transaction to the node's mempool and then relay to peers.
      * Should be called after CreateTransaction unless you want to abort
@@ -1009,7 +1012,7 @@ public:
      * @param[in] mapValue key-values to be set on the transaction.
      * @param[in] orderForm BIP 70 / BIP 21 order form details to be set on the transaction.
      */
-    void CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm);
+    bool CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm, std::string* broadcast_error = nullptr);
 
     uint64_t GetStakeWeight(interfaces::Chain::Lock& locked_chain) const;
     bool CreateCoinStake(unsigned int nBits, const CAmount& nTotalFees, uint32_t nTimeBlock, CMutableTransaction& tx, CKey& key, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoins);
@@ -1105,7 +1108,7 @@ public:
     const std::map<CScript, PqWalletKey>& GetPqKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     //! Decrypt on demand for one operation. No decrypted PQ secret cache is retained.
     bool GetPqSecret(const CScript& script, CPrivKey& secret, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool SignPqInput(CMutableTransaction& tx, unsigned int input_index, const CTxOut& prevout, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     DBErrors LoadWallet(bool& fFirstRunRet);
     DBErrors ZapWalletTx(std::vector<CWalletTx>& vWtx);
     DBErrors ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256>& vHashOut) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

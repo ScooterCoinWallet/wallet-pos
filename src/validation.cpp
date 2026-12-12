@@ -321,7 +321,7 @@ static constexpr unsigned int PQ_SCRIPT_FLAGS_MASK = SCRIPT_VERIFY_PQ_MLDSA | SC
 
 static bool HasPqOutput(const CTransaction& tx)
 {
-    return std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& out) { return IsPqWitnessScript(out.scriptPubKey); });
+    return HasPqWitnessOutput(tx.vout);
 }
 
 static void LimitMempoolSize(CTxMemPool& pool, size_t limit, std::chrono::seconds age)
@@ -399,8 +399,7 @@ static void UpdateMempoolForReorg(DisconnectedBlockTransactions& disconnectpool,
     mempool.UpdateTransactionsFromBlock(vHashUpdate);
 
     const auto& params = Params().GetConsensus();
-    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
-        !PqActiveAfter(::ChainActive().Tip(), params)) {
+    if (!IsPqPolicyAllowedAfter(::ChainActive().Tip(), params)) {
         // A reorg can turn off both the output and spend policies. Remove
         // existing PQ transactions and their descendants, not just disconnected ones.
         CCoinsViewMemPool view(&::ChainstateActive().CoinsTip(), mempool);
@@ -672,9 +671,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (fRequireStandard && !IsStandardTx(tx, reason))
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
 
+    // Before ACTIVE, for whatever reason (not yet active, FAILED, or not
+    // defined on this chain), creating a recognized native PQ output is
+    // non-standard: such an output is anyone-can-spend at consensus level.
+    // Known limit: a P2SH output whose hash hides a future PQ redeemscript
+    // cannot be recognized at creation time, so policy cannot stop externally
+    // built wrapped outputs; only their spend is recognized (below).
     const auto& params = Params().GetConsensus();
-    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
-        !PqActiveAfter(::ChainActive().Tip(), params) && HasPqOutput(tx)) {
+    if (!IsPqPolicyAllowedAfter(::ChainActive().Tip(), params) && HasPqOutput(tx)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "pqmldsa-not-active");
     }
 
@@ -798,8 +802,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     ws.m_is_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
         return IsPqMldsaSpend(m_view.AccessCoin(input.prevout).out, input);
     });
-    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout != 0 &&
-        !PqActiveAfter(::ChainActive().Tip(), params) && ws.m_is_pq) {
+    // Every PQ spend, native or P2SH-wrapped through its revealed redeemscript,
+    // is non-standard before ACTIVE.
+    if (!IsPqPolicyAllowedAfter(::ChainActive().Tip(), params) && ws.m_is_pq) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "pqmldsa-not-active");
     }
 
@@ -2101,6 +2106,60 @@ bool IsPqMldsaActiveAfter(const CBlockIndex* prev, const Consensus::Params& para
 {
     AssertLockHeld(cs_main);
     return PqActiveAfter(prev, params);
+}
+
+const char* const PQ_PREACTIVE_OUTPUT_ERROR =
+    "Refusing to create a PQ output before the PQ deployment is ACTIVE: such an output is anyone-can-spend at consensus level";
+
+const char* PqProtectionName(PqProtection protection)
+{
+    switch (protection) {
+    case PqProtection::ACTIVE: return "active";
+    case PqProtection::UNPROTECTED: return "unprotected";
+    case PqProtection::UNPROTECTED_PERMANENT: return "unprotected_permanent";
+    } // no default case, so the compiler can warn about missing cases
+    assert(false);
+}
+
+PqProtection GetPqProtectionAfter(const CBlockIndex* prev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    if (PqActiveAfter(prev, params)) return PqProtection::ACTIVE;
+    // An undefined deployment (nTimeout == 0) can never activate with these
+    // parameters; neither can one without witness support or one that FAILED.
+    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == 0 || !IsScriptWitnessEnabled(params) ||
+        VersionBitsState(prev, params, Consensus::DEPLOYMENT_PQ_MLDSA, versionbitscache) == ThresholdState::FAILED) {
+        return PqProtection::UNPROTECTED_PERMANENT;
+    }
+    return PqProtection::UNPROTECTED;
+}
+
+PqProtection GetPqProtection()
+{
+    LOCK(cs_main);
+    return GetPqProtectionAfter(::ChainActive().Tip(), Params().GetConsensus());
+}
+
+bool IsPqPolicyAllowedAfter(const CBlockIndex* prev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    return GetPqProtectionAfter(prev, params) == PqProtection::ACTIVE;
+}
+
+bool IsPqPolicyAllowed()
+{
+    LOCK(cs_main);
+    return IsPqPolicyAllowedAfter(::ChainActive().Tip(), Params().GetConsensus());
+}
+
+bool HasPqWitnessOutput(const std::vector<CTxOut>& outputs)
+{
+    return std::any_of(outputs.begin(), outputs.end(), [](const CTxOut& out) { return IsPqWitnessScript(out.scriptPubKey); });
+}
+
+bool ArePqOutputsAllowed(const std::vector<CTxOut>& outputs)
+{
+    return !HasPqWitnessOutput(outputs) || IsPqPolicyAllowed();
 }
 
 bool RecomputePqTxCount(const CBlock& block, const CBlockUndo& undo, uint32_t& count)

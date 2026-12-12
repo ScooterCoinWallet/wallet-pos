@@ -220,6 +220,7 @@ BITCOIN_TESTS =\
   test/pq_fees_tests.cpp \
   test/pq_mempool_tests.cpp \
   test/pq_mldsa_tests.cpp \
+  test/pq_preactive_tests.cpp \
   test/prevector_tests.cpp \
   test/raii_event_tests.cpp \
   test/random_tests.cpp \

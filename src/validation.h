@@ -146,6 +146,46 @@ bool IsPqMldsaActive() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 bool IsPqMldsaActiveAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 /** Classify native and revealed P2SH-wrapped PQ inputs, including coinstake. */
 bool IsPqMldsaSpend(const CTxOut& prevout, const CTxIn& input);
+
+/**
+ * Policy view of the PQ deployment for the next block. This is the single
+ * source for every pre-ACTIVE refusal (mempool, wallet, RPC builders) and for
+ * the "pq_protection" marking of existing PQ outputs.
+ *  - ACTIVE: the PQ rule is enforced for the next block.
+ *  - UNPROTECTED: the deployment is defined but not ACTIVE (DEFINED, STARTED,
+ *    LOCKED_IN). A PQ output is anyone-can-spend at consensus level until ACTIVE.
+ *  - UNPROTECTED_PERMANENT: the deployment FAILED or is not defined on this
+ *    chain (nTimeout == 0, or segwit disabled), so PQ outputs never gain protection.
+ */
+enum class PqProtection {
+    ACTIVE,
+    UNPROTECTED,
+    UNPROTECTED_PERMANENT,
+};
+/** "active", "unprotected" or "unprotected_permanent". */
+const char* PqProtectionName(PqProtection protection);
+PqProtection GetPqProtectionAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Protection at the active tip with the active chain parameters; takes cs_main. */
+PqProtection GetPqProtection();
+/**
+ * May a recognized PQ output be created, or a PQ input be spent, under policy
+ * for the block after prev? True only when the deployment is ACTIVE, so an
+ * undefined or FAILED deployment refuses as well.
+ */
+bool IsPqPolicyAllowedAfter(const CBlockIndex* prev, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** IsPqPolicyAllowedAfter() at the active tip; takes cs_main. */
+bool IsPqPolicyAllowed();
+/** True if any output is a native PQ witness program (IsPqWitnessScript). */
+bool HasPqWitnessOutput(const std::vector<CTxOut>& outputs);
+/**
+ * Builder/signer gate: false when outputs contain a recognized native PQ
+ * output and IsPqPolicyAllowed() is false. Callers report PQ_PREACTIVE_OUTPUT_ERROR.
+ * A P2SH output whose hash hides a future PQ redeemscript cannot be recognized
+ * here; see the note at the mempool check.
+ */
+bool ArePqOutputsAllowed(const std::vector<CTxOut>& outputs);
+/** Agreed refusal text for every wallet and RPC path before ACTIVE. */
+extern const char* const PQ_PREACTIVE_OUTPUT_ERROR;
 /** Enforce PQ output bans and the selected per-block/window resource cap. */
 bool CheckPqCapBlock(const CBlock& block, CBlockIndex* pindex, CCoinsViewCache& view,
                      const Consensus::Params& params, BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

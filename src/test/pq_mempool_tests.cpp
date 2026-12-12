@@ -104,6 +104,20 @@ CTxMemPoolEntry MakeEntry(const CMutableTransaction& tx, CAmount fee, bool is_pq
     return CTxMemPoolEntry(MakeTransactionRef(tx), fee, time, 1, false, 4, LockPoints(), is_pq);
 }
 
+int64_t BruteForceOldestPqTime(const CTxMemPool& pool)
+{
+    int64_t oldest = 0;
+    bool have_pq = false;
+    for (const CTxMemPoolEntry& entry : pool.mapTx) {
+        if (!entry.IsPq()) continue;
+        if (!have_pq || entry.GetTime().count() < oldest) {
+            oldest = entry.GetTime().count();
+            have_pq = true;
+        }
+    }
+    return oldest;
+}
+
 struct PqMempoolTestingSetup : RegTestingSetup {
     GlobalForcedArgsGuard args_guard;
 
@@ -431,6 +445,112 @@ BOOST_AUTO_TEST_CASE(accounting_remove_block_reorg_and_check)
     pool.check(&view);
     pool.removeRecursive(CTransaction(classical), MemPoolRemovalReason::REORG);
     BOOST_CHECK_EQUAL(pool.size(), 0U);
+    pool.check(&view);
+}
+
+BOOST_AUTO_TEST_CASE(oldest_pq_lookup_is_bounded_and_correct)
+{
+    constexpr size_t CLASSICAL_COUNT = 300;
+    constexpr size_t PQ_BURST_COUNT = 240;
+    CTxMemPool pool;
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    view.SetBestBlock(::ChainActive().Tip()->GetBlockHash());
+    LOCK2(cs_main, pool.cs);
+    pool.setSanityCheck(1.0);
+
+    auto add_entry = [&](const CMutableTransaction& tx, CAmount fee, bool is_pq, int64_t time) {
+        view.AddCoin(tx.vin[0].prevout, Coin(CTxOut(TEST_AMOUNT, CScript() << OP_TRUE), 1, false, false), false);
+        pool.addUnchecked(MakeEntry(tx, fee, is_pq, time));
+    };
+    auto check_oldest = [&]() {
+        BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, BruteForceOldestPqTime(pool));
+    };
+
+    std::vector<CMutableTransaction> classical;
+    classical.reserve(CLASSICAL_COUNT);
+    for (size_t i = 0; i < CLASSICAL_COUNT; ++i) {
+        classical.push_back(Spend(COutPoint(uint256S(strprintf("%x", i + 1)), 0),
+                                  CScript() << OP_TRUE, TEST_AMOUNT, 100 + i));
+        add_entry(classical.back(), 100 + i, false, i + 1);
+    }
+
+    CMutableTransaction pq_oldest = Spend(COutPoint(uint256S("1000"), 0),
+                                          CScript() << OP_TRUE, TEST_AMOUNT, 900);
+    CMutableTransaction pq_later = Spend(COutPoint(uint256S("1001"), 0),
+                                         CScript() << OP_TRUE, TEST_AMOUNT, 50000);
+    CMutableTransaction pq_newest = Spend(COutPoint(uint256S("3000"), 0),
+                                          CScript() << OP_TRUE, TEST_AMOUNT, 60000);
+    add_entry(pq_oldest, 900, true, 900);
+    add_entry(pq_later, 50000, true, 1001);
+    add_entry(pq_newest, 60000, true, 1002);
+
+    std::vector<CMutableTransaction> pq_burst;
+    pq_burst.reserve(PQ_BURST_COUNT);
+    for (size_t i = 0; i < PQ_BURST_COUNT; ++i) {
+        pq_burst.push_back(Spend(COutPoint(uint256S(strprintf("%x", 2000 + i)), 0),
+                                 CScript() << OP_TRUE, TEST_AMOUNT, 1000 + i));
+        add_entry(pq_burst.back(), 1000 + i, true, 1000);
+    }
+    BOOST_REQUIRE_EQUAL(pool.size(), CLASSICAL_COUNT + PQ_BURST_COUNT + 3);
+    BOOST_CHECK_EQUAL(pool.GetPqOldestLookupVisitsForTesting(), 0U);
+    check_oldest();
+    pool.check(&view);
+
+    uint64_t removals = 0;
+    pool.removeRecursive(CTransaction(pq_later), MemPoolRemovalReason::REORG);
+    ++removals;
+    check_oldest();
+    BOOST_CHECK_EQUAL(pool.GetPqOldestLookupVisitsForTesting(), 0U);
+    pool.check(&view);
+
+    pool.removeRecursive(CTransaction(pq_oldest), MemPoolRemovalReason::REORG);
+    ++removals;
+    check_oldest();
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 1000);
+    BOOST_CHECK_EQUAL(pool.GetPqOldestLookupVisitsForTesting(), 2U);
+
+    // Drain the last half of the same-second burst in reverse insertion order.
+    // Removing the final equal-time index entry first exercises the case where
+    // the next iterator is not the oldest remaining entry.
+    for (size_t i = PQ_BURST_COUNT; i-- > PQ_BURST_COUNT / 2;) {
+        pool.removeForBlock({MakeTransactionRef(pq_burst[i])}, 2);
+        ++removals;
+        check_oldest();
+        BOOST_CHECK_LE(pool.GetPqOldestLookupVisitsForTesting(), 2 * removals);
+    }
+
+    // Drain the other half through the real PQ eviction path. Increasing fees
+    // ensure that each one-entry trim selects the next burst transaction.
+    for (size_t i = 0; i < PQ_BURST_COUNT / 2; ++i) {
+        const uint64_t count_before = pool.GetPqTransactionCount();
+        pool.TrimPqToSize(pool.PqDynamicMemoryUsage() - 1);
+        ++removals;
+        BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), count_before - 1);
+        BOOST_CHECK(!pool.exists(pq_burst[i].GetHash()));
+        check_oldest();
+        BOOST_CHECK_LE(pool.GetPqOldestLookupVisitsForTesting(), 2 * removals);
+    }
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 1002);
+
+    pool.removeForBlock({MakeTransactionRef(pq_newest)}, 2);
+    ++removals;
+    check_oldest();
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 0);
+    BOOST_CHECK_EQUAL(pool.GetPqTransactionCount(), 0U);
+    BOOST_CHECK_GT(pool.GetPqOldestLookupVisitsForTesting(), 0U);
+    BOOST_CHECK_LE(pool.GetPqOldestLookupVisitsForTesting(), 2 * removals);
+    for (const auto& tx : classical) BOOST_CHECK(pool.exists(tx.GetHash()));
+
+    CMutableTransaction pq_after_drain = Spend(COutPoint(uint256S("4000"), 0),
+                                               CScript() << OP_TRUE, TEST_AMOUNT, 1000);
+    add_entry(pq_after_drain, 1000, true, 50);
+    check_oldest();
+    pool._clear();
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    BOOST_CHECK_EQUAL(pool.GetPqQueueStats().second, 0);
+    BOOST_CHECK_EQUAL(BruteForceOldestPqTime(pool), 0);
+    BOOST_CHECK_EQUAL(pool.GetPqOldestLookupVisitsForTesting(), 0U);
     pool.check(&view);
 }
 

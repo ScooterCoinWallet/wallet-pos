@@ -322,6 +322,7 @@ public:
 // Multi_index tag names
 struct descendant_score {};
 struct pq_descendant_score {};
+struct pq_entry_time {};
 struct entry_time {};
 struct ancestor_score {};
 
@@ -392,9 +393,11 @@ public:
  *
  * CTxMemPool::mapTx, and CTxMemPoolEntry bookkeeping:
  *
- * mapTx is a boost::multi_index that sorts the mempool on 4 criteria:
+ * mapTx is a boost::multi_index that sorts the mempool on 6 criteria:
  * - transaction hash
  * - descendant feerate [we use max(feerate of tx, feerate of tx with all descendants)]
+ * - PQ class and descendant feerate
+ * - PQ class and time in mempool
  * - time in mempool
  * - ancestor feerate [we use min(feerate of tx, feerate of tx with all unconfirmed ancestors)]
  *
@@ -463,6 +466,7 @@ private:
     uint64_t cachedPqInnerUsage; //!< sum of PQ-classed entries' transaction allocations
     uint64_t pqTotalWeight;    //!< sum of PQ-classed entries' transaction weights
     int64_t pqOldestEntryTime; //!< oldest PQ entry time, or zero when the lane is empty
+    uint64_t pqOldestLookupVisits; //!< entries inspected by oldest-PQ lookups, for tests
 
     mutable int64_t lastRollingFeeUpdate;
     mutable bool blockSinceLastRollingFeeBump;
@@ -505,6 +509,20 @@ public:
                 boost::multi_index::composite_key_compare<
                     std::less<bool>,
                     CompareTxMemPoolEntryByDescendantScore
+                >
+            >,
+            // PQ class first, then entry time. The oldest remaining PQ entry
+            // is reachable without visiting any classical entries.
+            boost::multi_index::ordered_non_unique<
+                boost::multi_index::tag<pq_entry_time>,
+                boost::multi_index::composite_key<
+                    CTxMemPoolEntry,
+                    boost::multi_index::const_mem_fun<CTxMemPoolEntry, bool, &CTxMemPoolEntry::IsPq>,
+                    boost::multi_index::const_mem_fun<CTxMemPoolEntry, std::chrono::seconds, &CTxMemPoolEntry::GetTime>
+                >,
+                boost::multi_index::composite_key_compare<
+                    std::less<bool>,
+                    std::less<std::chrono::seconds>
                 >
             >,
             // sorted by entry time
@@ -763,6 +781,13 @@ public:
 
     /** Return PQ queue weight and oldest entry time (zero when the lane is empty). */
     std::pair<uint64_t, int64_t> GetPqQueueStats() const;
+
+    /** Number of entries inspected by oldest-PQ lookups since the last clear. */
+    uint64_t GetPqOldestLookupVisitsForTesting() const
+    {
+        LOCK(cs);
+        return pqOldestLookupVisits;
+    }
 
 private:
     /** UpdateForDescendants is used by UpdateTransactionsFromBlock to update

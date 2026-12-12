@@ -448,15 +448,15 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
         if (pqTxCount == 0) {
             pqOldestEntryTime = 0;
         } else if (removed_oldest) {
-            bool have_oldest = false;
-            for (const CTxMemPoolEntry& other : mapTx) {
-                if (!other.IsPq() || other.GetTx().GetHash() == hash) continue;
-                if (!have_oldest || other.GetTime().count() < pqOldestEntryTime) {
-                    pqOldestEntryTime = other.GetTime().count();
-                    have_oldest = true;
-                }
+            const auto& pq_time_index = mapTx.get<pq_entry_time>();
+            auto next_oldest = pq_time_index.equal_range(true).first;
+            ++pqOldestLookupVisits;
+            if (next_oldest == mapTx.project<pq_entry_time>(it)) {
+                ++next_oldest;
+                ++pqOldestLookupVisits;
             }
-            assert(have_oldest);
+            assert(next_oldest != pq_time_index.end());
+            pqOldestEntryTime = next_oldest->GetTime().count();
         }
     }
     cachedInnerUsage -= memusage::DynamicUsage(mapLinks[it].parents) + memusage::DynamicUsage(mapLinks[it].children);
@@ -625,6 +625,7 @@ void CTxMemPool::_clear()
     cachedPqInnerUsage = 0;
     pqTotalWeight = 0;
     pqOldestEntryTime = 0;
+    pqOldestLookupVisits = 0;
     lastRollingFeeUpdate = GetTime();
     blockSinceLastRollingFeeBump = false;
     rollingMinimumFeeRate = 0;
@@ -774,6 +775,20 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
         assert(it2 != mapTx.end());
         assert(&tx == it->second);
     }
+
+    const auto& pq_time_index = mapTx.get<pq_entry_time>();
+    const auto pq_time_range = pq_time_index.equal_range(true);
+    uint64_t pqIndexCountCheck = 0;
+    for (auto it = pq_time_range.first; it != pq_time_range.second; ++it) {
+        assert(it->IsPq());
+        const auto map_it = mapTx.find(it->GetTx().GetHash());
+        assert(map_it != mapTx.end());
+        assert(&*map_it == &*it);
+        ++pqIndexCountCheck;
+    }
+    assert(pqIndexCountCheck == pqCountCheck);
+    assert(pq_time_range.first == pq_time_range.second ||
+           pq_time_range.first->GetTime().count() == pqOldestEntryTime);
 
     assert(totalTxSize == checkTotal);
     assert(innerUsage == cachedInnerUsage);
@@ -979,8 +994,8 @@ bool CCoinsViewMemPool::HaveCoin(const COutPoint &outpoint) const {
 
 size_t CTxMemPool::DynamicMemoryUsage() const {
     LOCK(cs);
-    // Estimate the overhead of mapTx to be 12 pointers + an allocation, as no exact formula for boost::multi_index_contained is implemented.
-    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 12 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(mapLinks) + memusage::DynamicUsage(vTxHashes) + cachedInnerUsage;
+    // Estimate the overhead of mapTx to be 15 pointers + an allocation, as no exact formula for boost::multi_index_contained is implemented.
+    return memusage::MallocUsage(sizeof(CTxMemPoolEntry) + 15 * sizeof(void*)) * mapTx.size() + memusage::DynamicUsage(mapNextTx) + memusage::DynamicUsage(mapDeltas) + memusage::DynamicUsage(mapLinks) + memusage::DynamicUsage(vTxHashes) + cachedInnerUsage;
 }
 
 std::pair<uint64_t, int64_t> CTxMemPool::GetPqQueueStats() const

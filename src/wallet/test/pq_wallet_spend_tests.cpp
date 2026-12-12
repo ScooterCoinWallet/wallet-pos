@@ -357,7 +357,7 @@ BOOST_AUTO_TEST_CASE(pq_psbt_prevouts_are_authenticated)
     {
         auto psbt = MakePqPsbt(outpoint);
         CMutableTransaction wrong;
-        wrong.nVersion = 2;
+        wrong.nVersion = 1;
         wrong.vout.emplace_back(COIN, script);
         psbt.inputs[0].non_witness_utxo = MakeTransactionRef(std::move(wrong));
         bool complete = true;
@@ -369,7 +369,7 @@ BOOST_AUTO_TEST_CASE(pq_psbt_prevouts_are_authenticated)
 
     // Without mapWallet, a witness-only prevout is unauthenticated and refused.
     CMutableTransaction external;
-    external.nVersion = 2;
+    external.nVersion = 1;
     external.vout.emplace_back(COIN, script);
     const CTransactionRef external_ref = MakeTransactionRef(std::move(external));
     const COutPoint external_outpoint(external_ref->GetHash(), 0);

@@ -514,8 +514,9 @@ test/pq/run.sh --u U/scootercoind --p P/scootercoind \
   --suite pqwallet --profile mldsa44 --build-dir HARNESS --workdir FRESH-44
 ```
 
-The group runs, in order, `pq_wallet_keystore_test.py` (112 checks),
-`pq_preactive_test.py` (176 checks), `pq_wallet_spend_test.py` (490 checks) and
+The group runs, in order, `pq_wallet_keystore_test.py` (112 baseline checks plus
+one BDB-log-scan check and one residue check per BDB log file),
+`pq_preactive_test.py` (176 checks), `pq_wallet_spend_test.py` (497 checks) and
 `pq_migration_test.py` (364 checks) per profile. `--suite all` includes this
 group after consensus, cap, lanes, wallet and phase 0. Every file also accepts
 `run-01 --profile mldsa65|mldsa44` directly with the environment exported by

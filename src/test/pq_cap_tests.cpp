@@ -622,6 +622,23 @@ BOOST_AUTO_TEST_CASE(window_real_disconnect_invalidate_reconsider)
     BOOST_CHECK(::ChainActive().Tip() == replacement);
 }
 
+BOOST_AUTO_TEST_CASE(staker_priority_guard_restores_on_every_scope_exit)
+{
+    std::vector<int> requested_priorities;
+    auto set_priority = [&](int priority) { requested_priorities.push_back(priority); };
+    auto signing_scope = [&](bool return_early) {
+        StakerThreadPriorityGuard priority_guard(set_priority);
+        BOOST_CHECK_EQUAL(requested_priorities.back(), THREAD_PRIORITY_ABOVE_NORMAL);
+        if (return_early) return;
+    };
+
+    signing_scope(false);
+    signing_scope(true); // A break or return in the staker has the same RAII semantics.
+    BOOST_REQUIRE_EQUAL(requested_priorities.size(), 4);
+    BOOST_CHECK_EQUAL(requested_priorities[1], THREAD_PRIORITY_LOWEST);
+    BOOST_CHECK_EQUAL(requested_priorities[3], THREAD_PRIORITY_LOWEST);
+}
+
 BOOST_AUTO_TEST_CASE(staker_retries_after_window_history_recovers)
 {
     LOCK2(cs_main, m_node.mempool->cs);

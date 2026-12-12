@@ -52,7 +52,7 @@ def cap_spec(mode, weight=DEFAULT_WEIGHT, count=4, window=24, window_max=48):
 
 
 def start(node, kind, ordinal, settings=None, staking=False, restart=False,
-          vbparams="pqmldsa:1:" + str(pq.MAX_TIME)):
+          vbparams="pqmldsa:1:" + str(pq.MAX_TIME), extra_args=()):
     port = 29300 + ordinal
     datadir = base.RUN / node
     datadir.mkdir(mode=0o700, exist_ok=restart)
@@ -74,6 +74,7 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False,
     ]
     if staking:
         args.append("-walletbroadcast=0")
+    args.extend(extra_args)
     if kind == "P":
         selected = settings or CAP
         args.extend([f"-vbparams={vbparams}", f"-pqprofile={pq.PROFILE_NAME}",
@@ -686,8 +687,12 @@ def assembler_case(tip, settings, tx_count):
             included_weight <= settings["weight_limit"] if settings["mode"] == "weight"
             else len(included) <= settings["count_limit"],
             f"count={len(included)} weight={included_weight}")
+    # The wallet may already have staked a descendant. Confirm that the block
+    # containing the queued transactions is on both active chains, not that it
+    # is still the tip at this later RPC read.
     require("native assembler block was accepted by P and U",
-            rpc("P", "getbestblockhash") == block_hash and rpc("U", "getbestblockhash") == block_hash)
+            rpc("P", "getblockheader", block_hash)["confirmations"] > 0 and
+            rpc("U", "getblockheader", block_hash)["confirmations"] > 0)
     require("native assembler leaves excess PQ transactions for later blocks", included != set(expected))
 
     # Stop native production, restore the non-staking node and confirm every

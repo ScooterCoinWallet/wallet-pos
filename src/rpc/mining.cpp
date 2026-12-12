@@ -122,9 +122,15 @@ static UniValue generateBlocks(const CTxMemPool& mempool, const CScript& coinbas
     while (nHeight < nHeightEnd && !ShutdownRequested())
     {
         uint64_t maxTries = nMaxTries;
-        std::unique_ptr<CBlockTemplate> pblocktemplate(BlockAssembler(mempool, Params()).CreateNewBlock(coinbase_script, false, nullptr, 0, GetAdjustedTime()+POW_MINER_MAX_TIME));
-        if (!pblocktemplate.get())
+        BlockTemplateError template_error;
+        std::unique_ptr<CBlockTemplate> pblocktemplate(BlockAssembler(mempool, Params()).CreateNewBlock(
+            coinbase_script, false, nullptr, 0, true, &template_error));
+        if (!pblocktemplate.get()) {
+            if (template_error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE) {
+                throw JSONRPCError(RPC_MISC_ERROR, "PQ cap window history unavailable");
+            }
             throw JSONRPCError(RPC_INTERNAL_ERROR, "Couldn't create new block");
+        }
         CBlock *pblock = &pblocktemplate->block;
         {
             LOCK(cs_main);
@@ -741,9 +747,16 @@ static UniValue getblocktemplate(const JSONRPCRequest& request)
 
         // Create new block
         CScript scriptDummy = CScript() << OP_TRUE;
-        pblocktemplate = BlockAssembler(mempool, Params()).CreateNewBlock(scriptDummy, ::ChainActive().Tip()->nHeight>=Params().GetConsensus().nLastPOWBlock? true : false);
-        if (!pblocktemplate)
+        BlockTemplateError template_error;
+        pblocktemplate = BlockAssembler(mempool, Params()).CreateNewBlock(
+            scriptDummy, ::ChainActive().Tip()->nHeight>=Params().GetConsensus().nLastPOWBlock ? true : false,
+            nullptr, 0, true, &template_error);
+        if (!pblocktemplate) {
+            if (template_error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE) {
+                throw JSONRPCError(RPC_MISC_ERROR, "PQ cap window history unavailable");
+            }
             throw JSONRPCError(RPC_OUT_OF_MEMORY, "Out of memory");
+        }
 
         // Need to update only after we know CreateNewBlock succeeded
         pindexPrev = pindexPrevNew;

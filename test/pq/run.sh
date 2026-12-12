@@ -111,11 +111,11 @@ check_interfaces() {
 
 save_excerpts() {
     local suite_name=$1 run_dir=$2 node log
-    if [[ $suite_name == consensus || $suite_name == cap || $suite_name == lanes_* ]]; then
+    if [[ $suite_name == consensus || $suite_name == cap || $suite_name == cap_staker_retry || $suite_name == lanes_* ]]; then
         for node in U P fresh-U fresh-P window-P A B; do
             log=$run_dir/$node/regtest/debug.log
             [[ -f $log ]] || continue
-            grep -E 'pqmldsa|pqcap|pq-lane|PQ-lane|PQ rolling|ML-DSA-44|ML-DSA-65|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
+            grep -E 'pqmldsa|pqcap|PQ window|ThreadStakeMiner|pq-lane|PQ-lane|PQ rolling|ML-DSA-44|ML-DSA-65|mandatory-script-verify-flag-failed|Witness version reserved|Failed signature check|InvalidChainFound|coinstake-input-output|Shutdown: done' \
                 "$log" >"$run_dir/node-$node-excerpt.log" || true
         done
     else
@@ -146,6 +146,9 @@ if [[ $suite == consensus || $suite == all ]]; then
 fi
 if [[ $suite == cap || $suite == all ]]; then
     run_suite cap pq_cap_test.py || status=$?
+    if [[ $cap == count ]]; then
+        run_suite cap_staker_retry pq_staker_retry_test.py || status=$?
+    fi
 fi
 if [[ $suite == lanes || $suite == all ]]; then
     for lane_test in "$here"/pq_lane_*_test.py; do

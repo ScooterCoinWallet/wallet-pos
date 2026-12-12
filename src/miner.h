@@ -9,8 +9,10 @@
 #include <optional.h>
 #include <primitives/block.h>
 #include <txmempool.h>
+#include <util/system.h>
 #include <validation.h>
 
+#include <functional>
 #include <memory>
 #include <stdint.h>
 
@@ -147,6 +149,20 @@ enum class BlockTemplateError {
     NONE,
     PQ_WINDOW_HISTORY_UNAVAILABLE,
     PQ_CAP_INVALID,
+};
+
+/** Restore the staker's low priority on every exit from its signing scope. */
+class StakerThreadPriorityGuard
+{
+public:
+    explicit StakerThreadPriorityGuard(std::function<void(int)> set_priority = SetThreadPriority);
+    ~StakerThreadPriorityGuard();
+
+    StakerThreadPriorityGuard(const StakerThreadPriorityGuard&) = delete;
+    StakerThreadPriorityGuard& operator=(const StakerThreadPriorityGuard&) = delete;
+
+private:
+    std::function<void(int)> m_set_priority;
 };
 
 /** Whether the staker may wait and retry instead of exiting its thread. */

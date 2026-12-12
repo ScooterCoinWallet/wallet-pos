@@ -107,6 +107,17 @@ void BlockAssembler::resetBlock()
 Optional<int64_t> BlockAssembler::m_last_block_num_txs{nullopt};
 Optional<int64_t> BlockAssembler::m_last_block_weight{nullopt};
 
+StakerThreadPriorityGuard::StakerThreadPriorityGuard(std::function<void(int)> set_priority)
+    : m_set_priority(std::move(set_priority))
+{
+    m_set_priority(THREAD_PRIORITY_ABOVE_NORMAL);
+}
+
+StakerThreadPriorityGuard::~StakerThreadPriorityGuard()
+{
+    m_set_priority(THREAD_PRIORITY_LOWEST);
+}
+
 bool IsRetryableBlockTemplateError(BlockTemplateError error)
 {
     return error == BlockTemplateError::PQ_WINDOW_HISTORY_UNAVAILABLE ||
@@ -797,8 +808,9 @@ void ThreadStakeMiner(CWallet *pwallet, CConnman* connman, CTxMemPool* mempool)
                 pblocktemplate->block.nTime = i;
                 std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>(pblocktemplate->block);
                 if (SignBlock(pblock, *pwallet, nTotalFees, i, setCoins)) {
-                    // increase priority so we can build the full PoS block ASAP to ensure the timestamp doesn't expire
-                    SetThreadPriority(THREAD_PRIORITY_ABOVE_NORMAL);
+                    // Build the full PoS block before its timestamp expires. The
+                    // guard covers every break, return and normal scope exit.
+                    StakerThreadPriorityGuard priority_guard;
 
                     if (::ChainActive().Tip()->GetBlockHash() != pblock->hashPrevBlock) {
                         //another block was received while building ours, scrap progress
@@ -867,8 +879,6 @@ void ThreadStakeMiner(CWallet *pwallet, CConnman* connman, CTxMemPool* mempool)
                         }
                         break;
                     }
-                    //return back to low priority
-                    SetThreadPriority(THREAD_PRIORITY_LOWEST);
                 }
             }
         }

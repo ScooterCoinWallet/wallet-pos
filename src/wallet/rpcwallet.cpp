@@ -280,7 +280,24 @@ static UniValue PqMigrationGroupJSON(const PqMigrationGroup& group, PqProtection
         batches.push_back(entry);
     }
     result.pushKV("batches", batches);
+    result.pushKV("key_complete", group.deferred.empty());
+    result.pushKV("shared_utxo_count", static_cast<int>(group.shared.size()));
+    result.pushKV("deferred_utxo_count", static_cast<int>(group.deferred.size()));
+    UniValue deferred(UniValue::VARR);
+    for (const ExposureOutput& output : group.deferred) deferred.push_back(PqMigrationOutputJSON(output, protection));
+    result.pushKV("deferred", deferred);
     return result;
+}
+
+static UniValue PqMigrationSharedJSON(const PqMigrationSharedOutput& item, PqProtection protection)
+{
+    UniValue entry = PqMigrationOutputJSON(item.output, protection);
+    UniValue group_ids(UniValue::VARR);
+    for (const CKeyID& key : item.keys) group_ids.push_back(key.GetHex());
+    entry.pushKV("group_ids", group_ids);
+    entry.pushKV("migratable", item.migratable);
+    entry.pushKV("reason", item.reason);
+    return entry;
 }
 
 static UniValue planpqmigration(const JSONRPCRequest& request)
@@ -292,7 +309,9 @@ static UniValue planpqmigration(const JSONRPCRequest& request)
         "\nBuild a read-only, key-grouped migration plan in the planning study's priority order.\n"
         "All scripts associated with one classical key are grouped together. Stake keys are listed but not selected without include_stake=true.\n"
         "Migration spends classical inputs to one new PQ output without classical change, so its fee uses the classical mempool lane.\n"
-        "The dummy planning destination is never persisted; this RPC consumes no keypool or PQ keys and writes no wallet records.\n",
+        "The dummy planning destination is never persisted; this RPC consumes no keypool or PQ keys and writes no wallet records.\n"
+        "An output shared by several keys (bare multisig) is listed in every participant group and in shared_outputs, but is spent once.\n"
+        "It is deferred in all of them (key_complete=false) unless every participant group is selected and available.\n",
         {{"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "Planning options",
             {
                 {"minconf", RPCArg::Type::NUM, "1", "Minimum confirmations required for every output in a key group"},
@@ -353,6 +372,9 @@ static UniValue planpqmigration(const JSONRPCRequest& request)
         skipped.push_back(entry);
     }
     result.pushKV("skipped", skipped);
+    UniValue shared(UniValue::VARR);
+    for (const PqMigrationSharedOutput& item : plan.shared) shared.push_back(PqMigrationSharedJSON(item, protection));
+    result.pushKV("shared_outputs", shared);
     return result;
 }
 
@@ -399,10 +421,16 @@ static UniValue migratetopq(const JSONRPCRequest& request)
     const bool confirm_stake = options.exists("confirm_stake") && options["confirm_stake"].get_bool();
     const bool dry_run = options.exists("dry_run") && options["dry_run"].get_bool();
     std::set<std::string> requested_ids;
+    std::set<CKeyID> requested_keys;
     if (options.exists("group_ids")) {
         for (const UniValue& id : options["group_ids"].getValues()) {
             RPCTypeCheckArgument(id, UniValue::VSTR);
             requested_ids.insert(id.get_str());
+            if (IsHex(id.get_str()) && id.get_str().size() == 40) {
+                uint160 key_hash;
+                key_hash.SetHex(id.get_str());
+                requested_keys.insert(CKeyID(key_hash));
+            }
         }
         if (requested_ids.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "group_ids must not be empty");
     }
@@ -422,7 +450,9 @@ static UniValue migratetopq(const JSONRPCRequest& request)
     auto locked_chain = pwallet->chain().lock();
     LOCK(pwallet->cs_wallet);
     EnsureWalletIsUnlocked(pwallet);
-    const PqMigrationPlan plan = BuildPqMigrationPlan(*pwallet, *locked_chain, coin_control, min_conf, include_stake);
+    // Groups outside group_ids are unselected, so outputs they share are deferred.
+    const PqMigrationPlan plan = BuildPqMigrationPlan(*pwallet, *locked_chain, coin_control, min_conf, include_stake,
+                                                      requested_ids.empty() ? nullptr : &requested_keys);
     std::vector<const PqMigrationGroup*> selected;
     bool stake_selected = false;
     for (const PqMigrationGroup& group : plan.groups) {
@@ -444,8 +474,17 @@ static UniValue migratetopq(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_WALLET_ERROR, "Stake-key migration requires include_stake=true and confirm_stake=true; " + std::string(PqMigrationStakeChoice()));
     }
 
-    UniValue transactions(UniValue::VARR);
-    UniValue new_addresses(UniValue::VARR);
+    // Build and sign every batch of every selected group before committing
+    // any of them, so a build or signing failure leaves nothing broadcast.
+    struct PreparedMigration {
+        const PqMigrationGroup* group;
+        size_t batch_index;
+        size_t batch_count;
+        std::vector<ExposureOutput> outputs;
+        PqMigrationTransaction built;
+        std::string destination;
+    };
+    std::vector<PreparedMigration> prepared;
     UniValue covered_groups(UniValue::VARR);
     std::set<COutPoint> already_selected;
     bool stake_migrated = false;
@@ -468,72 +507,108 @@ static UniValue migratetopq(const JSONRPCRequest& request)
         for (size_t batch_index = 0; batch_index < batches.size(); ++batch_index) {
             const PqMigrationBatch& batch = batches[batch_index];
             CTxDestination destination = PqMigrationDummyDestination(true);
-            std::string encoded_destination;
+            PreparedMigration item{group, batch_index, batches.size(), batch.outputs, {}, ""};
             if (!dry_run) {
                 if (!pwallet->GeneratePqAddress(destination)) {
                     throw JSONRPCError(RPC_WALLET_ERROR, "Could not generate a fresh PQ migration destination");
                 }
-                encoded_destination = EncodeDestination(destination);
+                item.destination = EncodeDestination(destination);
             }
-            PqMigrationTransaction built;
             std::string build_error;
             if (!BuildPqMigrationTransaction(*pwallet, *locked_chain, batch.outputs, destination,
-                                             coin_control, !dry_run, built, build_error)) {
+                                             coin_control, !dry_run, item.built, build_error)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Migration transaction creation failed: " + build_error);
             }
-            if (!IsWalletPqOutput(*pwallet, built.tx->vout[0].scriptPubKey)) {
+            if (!IsWalletPqOutput(*pwallet, item.built.tx->vout[0].scriptPubKey)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Migration destination is not a wallet PQ output");
             }
-            if (!dry_run) {
-                std::string broadcast_error;
-                if (!pwallet->CommitTransaction(built.tx, {}, {}, &broadcast_error)) {
-                    throw JSONRPCError(RPC_WALLET_ERROR, broadcast_error);
-                }
-                new_addresses.push_back(encoded_destination);
-            }
-
-            UniValue inputs(UniValue::VARR);
-            for (const ExposureOutput& output : batch.outputs) {
-                already_selected.insert(output.outpoint);
-                UniValue input(UniValue::VOBJ);
-                input.pushKV("txid", output.outpoint.hash.GetHex());
-                input.pushKV("vout", static_cast<int>(output.outpoint.n));
-                input.pushKV("amount", ValueFromAmount(output.txout.nValue));
-                inputs.push_back(input);
-            }
-            UniValue entry(UniValue::VOBJ);
-            entry.pushKV("group_id", group->key.GetHex());
-            entry.pushKV("class", ExposureClassName(group->primary_class));
-            entry.pushKV("batch_index", static_cast<int>(batch_index));
-            entry.pushKV("batch_count", static_cast<int>(batches.size()));
-            entry.pushKV("key_complete", true);
-            entry.pushKV("txid", built.tx->GetHash().GetHex());
-            entry.pushKV("hex", EncodeHexTx(*built.tx, pwallet->chain().rpcSerializationFlags()));
-            entry.pushKV("inputs", inputs);
-            entry.pushKV("input_amount", ValueFromAmount(built.input_amount));
-            entry.pushKV("output_amount", ValueFromAmount(built.tx->vout[0].nValue));
-            entry.pushKV("fee", ValueFromAmount(built.fee));
-            entry.pushKV("fee_lane", "classical");
-            entry.pushKV("mempool_class", "classical");
-            entry.pushKV("pq_class", false);
-            entry.pushKV("estimated_weight", built.estimated_weight);
-            entry.pushKV("estimated_vsize", built.estimated_vsize);
-            entry.pushKV("classical_change", false);
-            entry.pushKV("broadcast", !dry_run);
-            entry.pushKV("backup_required", true);
-            if (dry_run) {
-                entry.pushKV("destination_placeholder", true);
-                entry.pushKV("signed", false);
-            } else {
-                entry.pushKV("destination", encoded_destination);
-                entry.pushKV("signed", true);
-            }
-            transactions.push_back(entry);
+            for (const ExposureOutput& output : batch.outputs) already_selected.insert(output.outpoint);
+            prepared.push_back(std::move(item));
         }
         stake_migrated |= group->primary_class == ExposureClass::STAKE_KEY;
     }
 
+    size_t committed = 0;
+    std::string commit_error;
+    if (!dry_run) {
+        std::vector<CTransactionRef> txs;
+        for (const PreparedMigration& item : prepared) txs.push_back(item.built.tx);
+        committed = CommitPqMigrationTransactions(txs, [&](const CTransactionRef& tx, std::string& error) {
+            return pwallet->CommitTransaction(tx, {}, {}, &error);
+        }, commit_error);
+    }
+    const bool complete = dry_run || committed == prepared.size();
+
+    UniValue transactions(UniValue::VARR);
+    UniValue new_addresses(UniValue::VARR);
+    for (size_t index = 0; index < prepared.size(); ++index) {
+        const PreparedMigration& item = prepared[index];
+        const bool broadcast = !dry_run && index < committed;
+        if (broadcast) new_addresses.push_back(item.destination);
+        UniValue inputs(UniValue::VARR);
+        for (const ExposureOutput& output : item.outputs) {
+            UniValue input(UniValue::VOBJ);
+            input.pushKV("txid", output.outpoint.hash.GetHex());
+            input.pushKV("vout", static_cast<int>(output.outpoint.n));
+            input.pushKV("amount", ValueFromAmount(output.txout.nValue));
+            inputs.push_back(input);
+        }
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("group_id", item.group->key.GetHex());
+        entry.pushKV("class", ExposureClassName(item.group->primary_class));
+        entry.pushKV("batch_index", static_cast<int>(item.batch_index));
+        entry.pushKV("batch_count", static_cast<int>(item.batch_count));
+        entry.pushKV("key_complete", item.group->deferred.empty());
+        entry.pushKV("txid", item.built.tx->GetHash().GetHex());
+        entry.pushKV("hex", EncodeHexTx(*item.built.tx, pwallet->chain().rpcSerializationFlags()));
+        entry.pushKV("inputs", inputs);
+        entry.pushKV("input_amount", ValueFromAmount(item.built.input_amount));
+        entry.pushKV("output_amount", ValueFromAmount(item.built.tx->vout[0].nValue));
+        entry.pushKV("fee", ValueFromAmount(item.built.fee));
+        entry.pushKV("fee_lane", "classical");
+        entry.pushKV("mempool_class", "classical");
+        entry.pushKV("pq_class", false);
+        entry.pushKV("estimated_weight", item.built.estimated_weight);
+        entry.pushKV("estimated_vsize", item.built.estimated_vsize);
+        entry.pushKV("classical_change", false);
+        entry.pushKV("broadcast", broadcast);
+        entry.pushKV("backup_required", true);
+        if (dry_run) {
+            entry.pushKV("destination_placeholder", true);
+            entry.pushKV("signed", false);
+        } else {
+            entry.pushKV("destination", item.destination);
+            entry.pushKV("signed", true);
+            entry.pushKV("status", broadcast ? "committed" : "pending");
+        }
+        transactions.push_back(entry);
+    }
+    if (!complete) {
+        // Earlier batches are already broadcast: report exactly what moved and
+        // what did not instead of discarding that information in an exception.
+        UniValue committed_txids(UniValue::VARR);
+        UniValue pending_txids(UniValue::VARR);
+        for (size_t index = 0; index < prepared.size(); ++index) {
+            (index < committed ? committed_txids : pending_txids).push_back(prepared[index].built.tx->GetHash().GetHex());
+        }
+        UniValue error(UniValue::VOBJ);
+        error.pushKV("message", "Migration commit failed after " + ToString(committed) + " of " + ToString(prepared.size()) +
+                                " transactions: " + commit_error);
+        error.pushKV("committed", committed_txids);
+        error.pushKV("pending", pending_txids);
+        UniValue result(UniValue::VOBJ);
+        result.pushKV("complete", false);
+        result.pushKV("error", error);
+        result.pushKV("transactions", transactions);
+        result.pushKV("committed_count", static_cast<int>(committed));
+        result.pushKV("pending_count", static_cast<int>(prepared.size() - committed));
+        result.pushKV("new_addresses", new_addresses);
+        result.pushKV("backup_required", true);
+        return result;
+    }
+
     UniValue result(UniValue::VOBJ);
+    result.pushKV("complete", true);
     result.pushKV("dry_run", dry_run);
     result.pushKV("transactions", transactions);
     result.pushKV("transaction_count", static_cast<int>(transactions.size()));
@@ -900,7 +975,7 @@ static bool ParsePqInputsOption(const UniValue& value, CCoinControl& coin_contro
     return true;
 }
 
-static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet * const pwallet, const CTxDestination &address, CAmount nValue, bool fSubtractFeeFromAmount, const CCoinControl& coin_control, mapValue_t mapValue, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, CAmount* fee_out = nullptr, int* estimated_vsize_out = nullptr)
+static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet * const pwallet, const CTxDestination &address, CAmount nValue, bool fSubtractFeeFromAmount, const CCoinControl& coin_control, mapValue_t mapValue, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, CAmount* fee_out = nullptr, int* estimated_vsize_out = nullptr, bool* pq_spend_out = nullptr)
 {
     CAmount curBalance = pwallet->GetBalance(0, coin_control.m_avoid_address_reuse).m_mine_trusted;
 
@@ -925,7 +1000,7 @@ static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet 
     CRecipient recipient = {scriptPubKey, nValue, fSubtractFeeFromAmount};
     vecSend.push_back(recipient);
     CTransactionRef tx;
-    if (!pwallet->CreateTransaction(locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strError, coin_control, true, fee_calc_out, backup_required, estimated_vsize_out)) {
+    if (!pwallet->CreateTransaction(locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strError, coin_control, true, fee_calc_out, backup_required, estimated_vsize_out, pq_spend_out)) {
         if (!fSubtractFeeFromAmount && nValue + nFeeRequired > curBalance)
             strError = strprintf("Error: This transaction requires a transaction fee of at least %s", FormatMoney(nFeeRequired));
         throw JSONRPCError(RPC_WALLET_ERROR, strError);
@@ -1164,17 +1239,20 @@ static UniValue sendtoaddress(const JSONRPCRequest& request)
     bool backup_required = false;
     CAmount pq_fee = 0;
     int estimated_vsize = 0;
-    CTransactionRef tx = SendMoney(*locked_chain, pwallet, dest, nAmount, fSubtractFeeFromAmount, coin_control, std::move(mapValue), &fee_calc, &backup_required, &pq_fee, &estimated_vsize);
-    if (backup_required) {
+    bool pq_spend = false;
+    CTransactionRef tx = SendMoney(*locked_chain, pwallet, dest, nAmount, fSubtractFeeFromAmount, coin_control, std::move(mapValue), &fee_calc, &backup_required, &pq_fee, &estimated_vsize, &pq_spend);
+    // The fee class follows the actual PQ inputs; backup_required only
+    // reports whether a new PQ change key was created.
+    if (pq_spend || backup_required) {
         UniValue result(UniValue::VOBJ);
         result.pushKV("txid", tx->GetHash().GetHex());
         result.pushKV("fee", ValueFromAmount(pq_fee));
-        result.pushKV("fee_lane", "pq");
+        result.pushKV("fee_lane", pq_spend ? "pq" : "classical");
         result.pushKV("estimated_vsize", estimated_vsize);
-        result.pushKV("pq_class", true);
+        result.pushKV("pq_class", pq_spend);
         result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
-        result.pushKV("backup_required", true);
-        result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
+        result.pushKV("backup_required", backup_required);
+        if (backup_required) result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
         return result;
     }
     return tx->GetHash().GetHex();
@@ -1694,7 +1772,8 @@ static UniValue sendmany(const JSONRPCRequest& request)
     FeeCalculation fee_calc;
     bool backup_required = false;
     int estimated_vsize = 0;
-    bool fCreated = pwallet->CreateTransaction(*locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strFailReason, coin_control, true, &fee_calc, &backup_required, &estimated_vsize);
+    bool pq_spend = false;
+    bool fCreated = pwallet->CreateTransaction(*locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strFailReason, coin_control, true, &fee_calc, &backup_required, &estimated_vsize, &pq_spend);
     if (!fCreated) {
         // The pre-ACTIVE PQ refusal is a wallet policy error, not a funding shortfall.
         throw JSONRPCError(strFailReason == PQ_PREACTIVE_OUTPUT_ERROR ? RPC_WALLET_ERROR : RPC_WALLET_INSUFFICIENT_FUNDS, strFailReason);
@@ -1703,16 +1782,16 @@ static UniValue sendmany(const JSONRPCRequest& request)
     if (!pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */, &broadcast_error)) {
         throw JSONRPCError(RPC_WALLET_ERROR, broadcast_error);
     }
-    if (backup_required) {
+    if (pq_spend || backup_required) {
         UniValue result(UniValue::VOBJ);
         result.pushKV("txid", tx->GetHash().GetHex());
         result.pushKV("fee", ValueFromAmount(nFeeRequired));
-        result.pushKV("fee_lane", "pq");
+        result.pushKV("fee_lane", pq_spend ? "pq" : "classical");
         result.pushKV("estimated_vsize", estimated_vsize);
-        result.pushKV("pq_class", true);
+        result.pushKV("pq_class", pq_spend);
         result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
-        result.pushKV("backup_required", true);
-        result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
+        result.pushKV("backup_required", backup_required);
+        if (backup_required) result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
         return result;
     }
     return tx->GetHash().GetHex();
@@ -3933,7 +4012,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
     return results;
 }
 
-void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& fee_out, int& change_position, UniValue options, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, int* estimated_vsize_out = nullptr)
+void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& fee_out, int& change_position, UniValue options, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, int* estimated_vsize_out = nullptr, bool* pq_spend_out = nullptr)
 {
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
@@ -4055,13 +4134,15 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
     FeeCalculation fee_calc;
     bool pq_backup_required = false;
     int estimated_vsize = 0;
+    bool pq_spend = false;
 
-    if (!pwallet->FundTransaction(tx, fee_out, change_position, strFailReason, lockUnspents, setSubtractFeeFromOutputs, coinControl, &fee_calc, &pq_backup_required, &estimated_vsize)) {
+    if (!pwallet->FundTransaction(tx, fee_out, change_position, strFailReason, lockUnspents, setSubtractFeeFromOutputs, coinControl, &fee_calc, &pq_backup_required, &estimated_vsize, &pq_spend)) {
         throw JSONRPCError(RPC_WALLET_ERROR, strFailReason);
     }
     if (fee_calc_out) *fee_calc_out = fee_calc;
     if (backup_required) *backup_required = pq_backup_required;
     if (estimated_vsize_out) *estimated_vsize_out = estimated_vsize;
+    if (pq_spend_out) *pq_spend_out = pq_spend;
 }
 
 static UniValue fundrawtransaction(const JSONRPCRequest& request)
@@ -4160,15 +4241,16 @@ static UniValue fundrawtransaction(const JSONRPCRequest& request)
     FeeCalculation fee_calc;
     bool backup_required = false;
     int estimated_vsize = 0;
-    FundTransaction(pwallet, tx, fee, change_position, request.params[1], &fee_calc, &backup_required, &estimated_vsize);
+    bool pq_spend = false;
+    FundTransaction(pwallet, tx, fee, change_position, request.params[1], &fee_calc, &backup_required, &estimated_vsize, &pq_spend);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("hex", EncodeHexTx(CTransaction(tx)));
     result.pushKV("fee", ValueFromAmount(fee));
     result.pushKV("changepos", change_position);
     result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
-    result.pushKV("fee_lane", backup_required ? "pq" : "classical");
-    result.pushKV("pq_class", backup_required);
+    result.pushKV("fee_lane", pq_spend ? "pq" : "classical");
+    result.pushKV("pq_class", pq_spend);
     result.pushKV("estimated_vsize", estimated_vsize);
     result.pushKV("backup_required", backup_required);
     if (backup_required) result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");
@@ -4267,6 +4349,10 @@ UniValue signrawtransactionwithwallet(const JSONRPCRequest& request)
     std::map<int, std::string> input_errors;
 
     bool complete = pwallet->SignTransaction(mtx, coins, nHashType, input_errors);
+    for (const auto& input_error : input_errors) {
+        // No PQ signature is produced before ACTIVE; refuse like every other wallet PQ path.
+        if (input_error.second == PQ_PREACTIVE_OUTPUT_ERROR) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
+    }
     UniValue result(UniValue::VOBJ);
     SignTransactionResultToJSON(mtx, complete, coins, input_errors, result);
     return result;
@@ -5054,15 +5140,19 @@ UniValue walletprocesspsbt(const JSONRPCRequest& request)
     // Fill transaction with our data and also sign
     bool sign = request.params[1].isNull() ? true : request.params[1].get_bool();
     bool bip32derivs = request.params[3].isNull() ? true : request.params[3].get_bool();
+    // FillPSBT checks the PQ deployment state: take cs_main before cs_wallet.
+    auto locked_chain = pwallet->chain().lock();
     LOCK(pwallet->cs_wallet);
     if (sign && pwallet->m_wallet_unlock_staking_only) {
         EnsureWalletIsUnlocked(pwallet);
     }
     bool complete = true;
-    const TransactionError err = pwallet->FillPSBT(psbtx, complete, nHashType, sign, bip32derivs);
+    bool pq_preactive_refused = false;
+    const TransactionError err = pwallet->FillPSBT(psbtx, complete, nHashType, sign, bip32derivs, &pq_preactive_refused);
     if (err != TransactionError::OK) {
         throw JSONRPCTransactionError(err);
     }
+    if (pq_preactive_refused) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
 
     UniValue result(UniValue::VOBJ);
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -5180,7 +5270,8 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
         rbf = replaceable_arg.isTrue();
     }
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf);
-    FundTransaction(pwallet, rawTx, fee, change_position, request.params[3], &fee_calc, &backup_required, &estimated_vsize);
+    bool pq_spend = false;
+    FundTransaction(pwallet, rawTx, fee, change_position, request.params[3], &fee_calc, &backup_required, &estimated_vsize, &pq_spend);
 
     // Make a blank psbt
     PartiallySignedTransaction psbtx(rawTx);
@@ -5202,8 +5293,8 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
     result.pushKV("fee", ValueFromAmount(fee));
     result.pushKV("changepos", change_position);
     result.pushKV("fee_reason", StringForFeeReason(fee_calc.reason));
-    result.pushKV("fee_lane", backup_required ? "pq" : "classical");
-    result.pushKV("pq_class", backup_required);
+    result.pushKV("fee_lane", pq_spend ? "pq" : "classical");
+    result.pushKV("pq_class", pq_spend);
     result.pushKV("estimated_vsize", estimated_vsize);
     result.pushKV("backup_required", backup_required);
     if (backup_required) result.pushKV("warning", "PQ keys are not derived from the HD seed; a new wallet backup is required.");

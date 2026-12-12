@@ -39,6 +39,7 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
     */
     CFeeRate feerate_needed;
     const bool pq_lane = coin_control.m_pq_spend;
+    bool fallback_disabled = false;
     if (coin_control.m_feerate) { // 1.
         feerate_needed = *(coin_control.m_feerate);
         if (feeCalc) feeCalc->reason = FeeReason::PAYTXFEE;
@@ -66,7 +67,12 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
             if (feeCalc) feeCalc->reason = FeeReason::FALLBACK;
 
             // directly return if fallback fee is disabled (feerate 0 == disabled)
-            if (wallet.m_fallback_fee == CFeeRate(0)) return feerate_needed;
+            // Classical behaviour is unchanged. A PQ-lane rate is never below
+            // the PQ and required minima, even when no rate could be estimated.
+            if (wallet.m_fallback_fee == CFeeRate(0)) {
+                if (!pq_lane) return feerate_needed;
+                fallback_disabled = true;
+            }
         }
         // Obey mempool min fee when using smart fee estimation
         CFeeRate min_mempool_feerate = wallet.chain().mempoolMinFee(pq_lane);
@@ -90,6 +96,9 @@ CFeeRate GetMinimumFeeRate(const CWallet& wallet, const CCoinControl& coin_contr
         feerate_needed = required_feerate;
         if (feeCalc) feeCalc->reason = FeeReason::REQUIRED;
     }
+    // Keep reporting the failed estimate, so CreateTransaction still refuses
+    // when the fallback fee is disabled.
+    if (fallback_disabled && feeCalc) feeCalc->reason = FeeReason::FALLBACK;
     return feerate_needed;
 }
 

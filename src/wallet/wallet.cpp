@@ -616,10 +616,17 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
             crypted_key.pubkey = entry.second.pubkey;
             crypted_key.crypted_secret = crypted_pq_secrets[pq_index++];
             if (!encrypted_batch->WriteCryptedPqKey(crypted_key)) {
+                // Nothing has been encrypted in memory yet: abort the whole
+                // database transaction and undo the in-memory master key, so
+                // the wallet stays unencrypted and every plaintext PQ record
+                // stays exactly as it was. Never continue with a null batch.
                 encrypted_batch->TxnAbort();
                 delete encrypted_batch;
                 encrypted_batch = nullptr;
-                assert(false);
+                mapMasterKeys.erase(nMasterKeyMaxID);
+                --nMasterKeyMaxID;
+                WalletLogPrintf("Encrypting PQ key %u failed; wallet left unencrypted\n", pq_index);
+                return false;
             }
         }
 
@@ -2638,6 +2645,14 @@ CAmount CWallet::GetWatchOnlyStake() const
     return nTotal;
 }
 
+CAmount CWallet::GetCostOfChange(const CoinSelectionParams& coin_selection_params) const
+{
+    // A PQ change output is later spent in the PQ lane, so its spend cost uses
+    // the PQ discard rate; classical spends keep the classical rate.
+    return GetDiscardRate(*this, coin_selection_params.m_pq_spend).GetFee(coin_selection_params.change_spend_size) +
+           coin_selection_params.effective_fee.GetFee(coin_selection_params.change_output_size);
+}
+
 bool CWallet::SelectCoinsMinConf(const CAmount& nTargetValue, const CoinEligibilityFilter& eligibility_filter, std::vector<OutputGroup> groups,
                                  std::set<CInputCoin>& setCoinsRet, CAmount& nValueRet, const CoinSelectionParams& coin_selection_params, bool& bnb_used) const
 {
@@ -2654,7 +2669,7 @@ bool CWallet::SelectCoinsMinConf(const CAmount& nTargetValue, const CoinEligibil
         CFeeRate long_term_feerate = GetMinimumFeeRate(*this, temp, &feeCalc);
 
         // Calculate cost of change
-        CAmount cost_of_change = GetDiscardRate(*this).GetFee(coin_selection_params.change_spend_size) + coin_selection_params.effective_fee.GetFee(coin_selection_params.change_output_size);
+        const CAmount cost_of_change = GetCostOfChange(coin_selection_params);
 
         // Filter by the min conf specs and add to utxo_pool and calculate effective value
         for (OutputGroup& group : groups) {
@@ -2824,9 +2839,18 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     bool all_signed = true;
     // Give every PQ input its final witness before a classical ScriptPubKeyMan
     // evaluates whether the whole mixed transaction is complete.
+    // No PQ signature is produced before the deployment is ACTIVE. Every
+    // caller holds the chain lock (cs_main) before cs_wallet.
+    Optional<bool> pq_allowed;
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         const auto coin = coins.find(tx.vin[i].prevout);
         if (coin == coins.end() || !IsPqWitnessScript(coin->second.out.scriptPubKey)) continue;
+        if (!pq_allowed) pq_allowed = IsPqPolicyAllowed();
+        if (!*pq_allowed) {
+            input_errors[i] = PQ_PREACTIVE_OUTPUT_ERROR;
+            all_signed = false;
+            continue;
+        }
         std::string error;
         if (!SignPqInput(tx, i, coin->second.out, error)) {
             input_errors[i] = error.empty() ? "Unable to sign PQ input" : error;
@@ -2882,8 +2906,12 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     return all_signed && input_errors.empty();
 }
 
-TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs) const
+TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs, bool* pq_preactive_refused) const
 {
+    if (pq_preactive_refused) *pq_preactive_refused = false;
+    // Evaluated before cs_wallet so the lock order stays cs_main -> cs_wallet.
+    // No PQ signature is produced before the PQ deployment is ACTIVE.
+    const bool pq_signing_allowed = sign && IsPqPolicyAllowed();
     LOCK(cs_wallet);
     // Staking keeps decrypted keys in memory, but does not authorize spending.
     // Enforce this here as well as at the RPC boundary for other callers.
@@ -2945,6 +2973,10 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
             continue;
         }
         if (IsPqWitnessScript(script)) {
+            if (sign && !pq_signing_allowed) {
+                if (pq_preactive_refused) *pq_preactive_refused = true;
+                continue;
+            }
             if (sign && !IsLocked()) {
                 CMutableTransaction tx(*psbtx.tx);
                 std::string error;
@@ -3000,7 +3032,7 @@ SigningResult CWallet::SignMessage(const std::string& message, const PKHash& pkh
     return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
 }
 
-bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl, FeeCalculation* fee_calc_out, bool* pq_change_created, int* estimated_vsize_out)
+bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl, FeeCalculation* fee_calc_out, bool* pq_change_created, int* estimated_vsize_out, bool* pq_spend_out)
 {
     std::vector<CRecipient> vecSend;
 
@@ -3023,7 +3055,7 @@ bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nC
     LOCK(cs_wallet);
 
     CTransactionRef tx_new;
-    if (!CreateTransaction(*locked_chain, vecSend, tx_new, nFeeRet, nChangePosInOut, strFailReason, coinControl, false, fee_calc_out, pq_change_created, estimated_vsize_out)) {
+    if (!CreateTransaction(*locked_chain, vecSend, tx_new, nFeeRet, nChangePosInOut, strFailReason, coinControl, false, fee_calc_out, pq_change_created, estimated_vsize_out, pq_spend_out)) {
         return false;
     }
 
@@ -3141,10 +3173,11 @@ OutputType CWallet::TransactionChangeType(OutputType change_type, const std::vec
 
 bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet,
                          int& nChangePosInOut, std::string& strFailReason, const CCoinControl& coin_control_in, bool sign,
-                         FeeCalculation* fee_calc_out, bool* pq_change_created, int* estimated_vsize_out)
+                         FeeCalculation* fee_calc_out, bool* pq_change_created, int* estimated_vsize_out, bool* pq_spend_out)
 {
     CCoinControl coin_control(coin_control_in);
     if (pq_change_created) *pq_change_created = false;
+    if (pq_spend_out) *pq_spend_out = false;
     bool generated_pq_change_key = false;
     CAmount nValue = 0;
     const OutputType change_type = TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : m_default_change_type, vecSend);
@@ -3567,6 +3600,8 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
     reservedest.KeepDestination();
     if (fee_calc_out) *fee_calc_out = feeCalc;
     if (pq_change_created) *pq_change_created = generated_pq_change_key;
+    // The fee class follows the inputs actually selected, independent of key creation.
+    if (pq_spend_out) *pq_spend_out = coin_control.m_pq_spend;
     if (estimated_vsize_out) *estimated_vsize_out = nBytes;
 
     WalletLogPrintf("Fee Calculation: Fee:%d Bytes:%u Needed:%d Tgt:%d (requested %d) Reason:\"%s\" Decay %.5f: Estimation: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)\n",

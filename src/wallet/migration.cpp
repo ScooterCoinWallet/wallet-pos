@@ -112,10 +112,25 @@ CTxDestination PqMigrationDummyDestination(bool pq_program)
     return destination;
 }
 
+const char* const PQ_MIGRATION_TOO_HEAVY_ERROR = "Migration transaction exceeds maximum signed standard weight";
+
+void ApplyPqMigrationSharedOutputRule(std::vector<PqMigrationSharedOutput>& shared, const std::set<CKeyID>& viable)
+{
+    for (PqMigrationSharedOutput& item : shared) {
+        item.migratable = std::all_of(item.keys.begin(), item.keys.end(), [&](const CKeyID& key) {
+            return viable.count(key) > 0;
+        });
+        item.reason = item.migratable
+            ? "Shared by several selected key groups; spent once, by the first of them."
+            : "Shared with a key group that is not selected or not currently migratable; deferred in every participant group.";
+    }
+}
+
 bool BuildPqMigrationTransaction(CWallet& wallet, interfaces::Chain::Lock& locked_chain,
                                  const std::vector<ExposureOutput>& outputs,
                                  const CTxDestination& destination, CCoinControl coin_control,
-                                 bool sign, PqMigrationTransaction& built, std::string& error)
+                                 bool sign, PqMigrationTransaction& built, std::string& error,
+                                 int max_weight)
 {
     AssertLockHeld(wallet.cs_wallet);
     error.clear();
@@ -168,8 +183,8 @@ bool BuildPqMigrationTransaction(CWallet& wallet, interfaces::Chain::Lock& locke
     }
 
     const int64_t estimated_vsize = CalculateMaximumSignedTxSize(*tx, &wallet);
-    if (estimated_vsize <= 0 || estimated_vsize > MAX_STANDARD_TX_WEIGHT / 4) {
-        error = "Migration transaction exceeds maximum signed standard weight";
+    if (estimated_vsize <= 0 || estimated_vsize > max_weight / WITNESS_SCALE_FACTOR) {
+        error = PQ_MIGRATION_TOO_HEAVY_ERROR;
         return false;
     }
     built.tx = tx;
@@ -179,27 +194,24 @@ bool BuildPqMigrationTransaction(CWallet& wallet, interfaces::Chain::Lock& locke
     return true;
 }
 
-bool BuildPqMigrationBatches(CWallet& wallet, interfaces::Chain::Lock& locked_chain,
-                             const std::vector<ExposureOutput>& outputs,
-                             const CTxDestination& destination, CCoinControl coin_control,
+bool SplitPqMigrationBatches(const std::vector<ExposureOutput>& outputs, const PqMigrationBatchBuilder& build,
                              std::vector<PqMigrationBatch>& batches, std::string& error)
 {
     batches.clear();
+    error.clear();
     std::function<bool(const std::vector<ExposureOutput>&)> append = [&](const std::vector<ExposureOutput>& part) {
-        PqMigrationTransaction built;
+        PqMigrationBatch batch;
         std::string build_error;
-        if (BuildPqMigrationTransaction(wallet, locked_chain, part, destination,
-                                        coin_control, false, built, build_error)) {
-            PqMigrationBatch batch;
+        if (build(part, batch, build_error)) {
             batch.outputs = part;
-            batch.input_amount = built.input_amount;
-            batch.fee = built.fee;
-            batch.estimated_weight = built.estimated_weight;
-            batch.estimated_vsize = built.estimated_vsize;
             batches.push_back(std::move(batch));
             return true;
         }
-        if (part.size() == 1 || build_error.find("too small") != std::string::npos) {
+        // Only weight is solved by splitting; every other failure (dust, fee,
+        // signing) is reported for the whole key so no subset is migrated.
+        const bool too_heavy = build_error == PQ_MIGRATION_TOO_HEAVY_ERROR ||
+                               build_error == _("Transaction too large").translated;
+        if (part.size() == 1 || !too_heavy) {
             error = build_error;
             return false;
         }
@@ -209,14 +221,53 @@ bool BuildPqMigrationBatches(CWallet& wallet, interfaces::Chain::Lock& locked_ch
         return append(first) && append(second);
     };
     if (!append(outputs)) {
+        batches.clear();
         if (error.empty()) error = "Could not build a standard-weight key-complete migration";
         return false;
     }
     return true;
 }
 
+bool BuildPqMigrationBatches(CWallet& wallet, interfaces::Chain::Lock& locked_chain,
+                             const std::vector<ExposureOutput>& outputs,
+                             const CTxDestination& destination, CCoinControl coin_control,
+                             std::vector<PqMigrationBatch>& batches, std::string& error,
+                             int max_weight)
+{
+    return SplitPqMigrationBatches(outputs, [&](const std::vector<ExposureOutput>& part, PqMigrationBatch& batch, std::string& build_error) {
+        PqMigrationTransaction built;
+        if (!BuildPqMigrationTransaction(wallet, locked_chain, part, destination,
+                                         coin_control, false, built, build_error, max_weight)) {
+            return false;
+        }
+        batch.input_amount = built.input_amount;
+        batch.fee = built.fee;
+        batch.estimated_weight = built.estimated_weight;
+        batch.estimated_vsize = built.estimated_vsize;
+        return true;
+    }, batches, error);
+}
+
+size_t CommitPqMigrationTransactions(const std::vector<CTransactionRef>& txs,
+                                     const std::function<bool(const CTransactionRef&, std::string&)>& commit,
+                                     std::string& error)
+{
+    error.clear();
+    size_t committed = 0;
+    for (const CTransactionRef& tx : txs) {
+        std::string commit_error;
+        if (!commit(tx, commit_error)) {
+            error = commit_error.empty() ? "Migration transaction could not be committed" : commit_error;
+            break;
+        }
+        ++committed;
+    }
+    return committed;
+}
+
 PqMigrationPlan BuildPqMigrationPlan(CWallet& wallet, interfaces::Chain::Lock& locked_chain,
-                                     const CCoinControl& coin_control, int min_conf, bool include_stake)
+                                     const CCoinControl& coin_control, int min_conf, bool include_stake,
+                                     const std::set<CKeyID>* requested_keys)
 {
     AssertLockHeld(wallet.cs_wallet);
     PqMigrationPlan plan;
@@ -224,6 +275,7 @@ PqMigrationPlan BuildPqMigrationPlan(CWallet& wallet, interfaces::Chain::Lock& l
     plan.include_stake = include_stake;
 
     std::map<CKeyID, PqMigrationGroup> keyed;
+    std::map<COutPoint, PqMigrationSharedOutput> shared_by_outpoint;
     for (const ExposureOutput& output : ListWalletExposure(wallet, 0)) {
         if (output.classes.count(ExposureClass::PQ)) {
             PqMigrationSkipped skipped;
@@ -244,15 +296,24 @@ PqMigrationPlan BuildPqMigrationPlan(CWallet& wallet, interfaces::Chain::Lock& l
             plan.skipped.push_back(std::move(skipped));
             continue;
         }
+        if (keys.size() > 1) {
+            PqMigrationSharedOutput& shared = shared_by_outpoint[output.outpoint];
+            shared.output = output;
+            shared.keys = keys;
+        }
         for (const CKeyID& key : keys) {
             auto inserted = keyed.emplace(key, PqMigrationGroup{});
             PqMigrationGroup& group = inserted.first->second;
             group.key = key;
             group.outputs.push_back(output);
             group.classes.insert(output.classes.begin(), output.classes.end());
+            if (keys.size() > 1) group.shared.insert(output.outpoint);
         }
     }
 
+    // Availability and selection come first: a shared output may only move
+    // when every participant group can and will be migrated.
+    std::vector<PqMigrationGroup> candidates;
     for (auto& item : keyed) {
         PqMigrationGroup group = std::move(item.second);
         group.primary_class = PqMigrationPrimaryClass(group.classes);
@@ -287,24 +348,72 @@ PqMigrationPlan BuildPqMigrationPlan(CWallet& wallet, interfaces::Chain::Lock& l
         group.historical_priority = std::any_of(outputs.begin(), outputs.end(), [&](const ExposureOutput& output) {
             return IsHistoricalPriorityOutput(wallet, output);
         });
-
-        std::string error;
-        if (!BuildPqMigrationBatches(wallet, locked_chain, outputs, PqMigrationDummyDestination(false),
-                                     coin_control, group.batches, error)) {
-            PqMigrationSkipped skipped;
-            skipped.has_key = true;
-            skipped.key = group.key;
-            skipped.classes = group.classes;
-            skipped.outputs = group.outputs;
-            skipped.value = group.value;
-            skipped.reason = "Key-complete migration is below dust after fee or cannot be built; no subset is migrated. " + error;
-            plan.skipped.push_back(std::move(skipped));
-            continue;
-        }
-        AccumulateEstimate(group);
-        group.selected = group.primary_class != ExposureClass::STAKE_KEY || include_stake;
-        plan.groups.push_back(std::move(group));
+        group.selected = (group.primary_class != ExposureClass::STAKE_KEY || include_stake) &&
+                         (!requested_keys || requested_keys->count(group.key));
+        candidates.push_back(std::move(group));
     }
+
+    std::vector<PqMigrationSharedOutput> shared;
+    for (auto& item : shared_by_outpoint) shared.push_back(std::move(item.second));
+    std::set<CKeyID> blocked;
+    std::vector<PqMigrationGroup> built_groups;
+    // A group that cannot be built blocks its shared outputs in the other
+    // groups, which can change their batches; repeat until nothing changes.
+    for (size_t round = 0; round <= candidates.size(); ++round) {
+        std::set<CKeyID> viable;
+        for (const PqMigrationGroup& group : candidates) {
+            if (group.selected && !blocked.count(group.key)) viable.insert(group.key);
+        }
+        ApplyPqMigrationSharedOutputRule(shared, viable);
+        std::set<COutPoint> deferred_outpoints;
+        for (const PqMigrationSharedOutput& item : shared) {
+            if (!item.migratable) deferred_outpoints.insert(item.output.outpoint);
+        }
+
+        built_groups.clear();
+        bool newly_blocked = false;
+        for (const PqMigrationGroup& candidate : candidates) {
+            if (blocked.count(candidate.key)) continue;
+            PqMigrationGroup group = candidate;
+            group.outputs.clear();
+            for (const ExposureOutput& output : candidate.outputs) {
+                if (deferred_outpoints.count(output.outpoint)) {
+                    group.deferred.push_back(output);
+                } else {
+                    group.outputs.push_back(output);
+                }
+            }
+            std::string error;
+            if (group.outputs.empty()) {
+                error = "Every output of this key is shared with a key group that is not selected or not currently migratable.";
+            } else if (!BuildPqMigrationBatches(wallet, locked_chain, group.outputs, PqMigrationDummyDestination(false),
+                                                coin_control, group.batches, error)) {
+                error = "Key-complete migration is below dust after fee or cannot be built; no subset is migrated. " + error;
+            }
+            if (!error.empty()) {
+                blocked.insert(group.key);
+                newly_blocked = true;
+                PqMigrationSkipped skipped;
+                skipped.has_key = true;
+                skipped.key = group.key;
+                skipped.classes = group.classes;
+                skipped.outputs = candidate.outputs;
+                for (const ExposureOutput& output : candidate.outputs) skipped.value += output.txout.nValue;
+                skipped.reason = error;
+                // Only record the final reason; earlier rounds are recomputed.
+                plan.skipped.erase(std::remove_if(plan.skipped.begin(), plan.skipped.end(), [&](const PqMigrationSkipped& item) {
+                    return item.has_key && item.key == group.key;
+                }), plan.skipped.end());
+                plan.skipped.push_back(std::move(skipped));
+                continue;
+            }
+            AccumulateEstimate(group);
+            built_groups.push_back(std::move(group));
+        }
+        if (!newly_blocked) break;
+    }
+    plan.groups = std::move(built_groups);
+    plan.shared = std::move(shared);
 
     std::sort(plan.groups.begin(), plan.groups.end(), [](const PqMigrationGroup& a, const PqMigrationGroup& b) {
         const int a_priority = PqMigrationPriority(a.classes);

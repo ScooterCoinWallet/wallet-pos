@@ -850,6 +850,9 @@ public:
     bool SelectCoinsMinConf(const CAmount& nTargetValue, const CoinEligibilityFilter& eligibility_filter, std::vector<OutputGroup> groups,
         std::set<CInputCoin>& setCoinsRet, CAmount& nValueRet, const CoinSelectionParams& coin_selection_params, bool& bnb_used) const;
 
+    /** BnB cost of creating and later spending change, using the discard rate of the spend's fee lane. */
+    CAmount GetCostOfChange(const CoinSelectionParams& coin_selection_params) const;
+
     bool IsSpent(const uint256& hash, unsigned int n) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     // Whether this or any known UTXO with the same single key has been spent.
@@ -969,7 +972,7 @@ public:
      * Insert additional inputs into the transaction by
      * calling CreateTransaction();
      */
-    bool FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl, FeeCalculation* fee_calc_out = nullptr, bool* pq_change_created = nullptr, int* estimated_vsize_out = nullptr);
+    bool FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl, FeeCalculation* fee_calc_out = nullptr, bool* pq_change_created = nullptr, int* estimated_vsize_out = nullptr, bool* pq_spend_out = nullptr);
     // Fetch the inputs and sign with SIGHASH_ALL.
     bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     // Sign the tx given the input coins and sighash.
@@ -987,13 +990,17 @@ public:
      * @param[in]  sighash_type the sighash type to use when signing (if PSBT does not specify)
      * @param[in]  sign whether to sign or not
      * @param[in]  bip32derivs whether to fill in bip32 derivation information if available
+     * @param[out] pq_preactive_refused set when a PQ input was left unsigned
+     *             because the PQ deployment is not ACTIVE
      * return error
+     * @note Callers that hold cs_wallet must take the chain lock first.
      */
     TransactionError FillPSBT(PartiallySignedTransaction& psbtx,
                   bool& complete,
                   int sighash_type = 1 /* SIGHASH_ALL */,
                   bool sign = true,
-                  bool bip32derivs = true) const;
+                  bool bip32derivs = true,
+                  bool* pq_preactive_refused = nullptr) const;
 
     /**
      * Create a new transaction paying the recipients with a set of coins
@@ -1002,7 +1009,8 @@ public:
      */
     bool CreateTransaction(interfaces::Chain::Lock& locked_chain, const std::vector<CRecipient>& vecSend, CTransactionRef& tx, CAmount& nFeeRet, int& nChangePosInOut,
                            std::string& strFailReason, const CCoinControl& coin_control, bool sign = true,
-                           FeeCalculation* fee_calc_out = nullptr, bool* pq_change_created = nullptr, int* estimated_vsize_out = nullptr);
+                           FeeCalculation* fee_calc_out = nullptr, bool* pq_change_created = nullptr, int* estimated_vsize_out = nullptr,
+                           bool* pq_spend_out = nullptr);
     /**
      * Submit the transaction to the node's mempool and then relay to peers.
      * Should be called after CreateTransaction unless you want to abort

@@ -5,6 +5,8 @@ ML-DSA-65 regtest matrix. Exactly one profile is enabled per run. It uses only
 synthetic regtest keys and values. It is not a mainnet or testnet runner.
 The dedicated `test/pq` directory keeps this prototype separate from the stock
 functional runner while reusing `test/functional/test_framework` unchanged.
+For encrypted PQ keys, backup/restore, multi-input spending, activation guards
+and guided migration, see [PQ wallet on isolated regtest](../../doc/pq-wallet.md).
 
 ## Prerequisites
 
@@ -101,11 +103,12 @@ every Python suite. The consensus suite starts every P node with the matching
 each regtest datadir, so keep the fresh, separate workdirs shown above when
 changing profiles. Reusing an existing datadir with another profile requires
 `-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
-`--suite all` runs consensus, the cap suite, all four lane files, wallet and all
-six phase-0 suites sequentially for the selected profile and cap mode. The cap
-mode is `weight` unless `--cap count` is supplied; count mode additionally runs
-the staker-retry test after the cap suite. Use `--suite consensus`, `--suite
-cap`, `--suite lanes`, `--suite wallet` or `--suite fas0` for one group.
+`--suite all` runs consensus, the cap suite, all four lane files, wallet, all
+six phase-0 suites and all four PQ-wallet suites sequentially for the selected
+profile and cap mode. The cap mode is `weight` unless `--cap count` is supplied;
+count mode additionally runs the staker-retry test after the cap suite. Use
+`--suite consensus`, `--suite cap`, `--suite lanes`, `--suite wallet`, `--suite
+fas0` or `--suite pqwallet` for one group.
 `--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
@@ -129,6 +132,10 @@ SUMMARY 52/52 checks passed; exit=0
 SUMMARY 45/45 checks passed; exit=0
 SUMMARY 56/56 checks passed; exit=0
 SUMMARY 524/524 checks passed; exit=0
+SUMMARY 112/112 checks passed; exit=0
+SUMMARY 176/176 checks passed; exit=0
+SUMMARY 490/490 checks passed; exit=0
+SUMMARY 364/364 checks passed; exit=0
 pgrep: 0 daemons at run.sh exit
 run.sh suite=all profile=mldsa65 exit=0
 ```
@@ -324,6 +331,38 @@ The `fas0` group contains:
 
 See `doc/pq-phase0-wallet.md` for the plan-to-rule-to-test map. These suites are
 wallet-only and do not change the consensus matrix.
+
+## PQ wallet coverage
+
+The `pqwallet` group contains, in order:
+
+1. `pq_wallet_keystore_test.py` (112 checks): encrypted `cpqkey` conversion and
+   storage, full/staking-only unlock, passphrase changes, mandatory backup
+   warnings, database and dump restore on separate nodes, and spends after
+   restore.
+2. `pq_preactive_test.py` (176 checks): every wallet/raw/PSBT/mining refusal,
+   mempool rejection, unprotected output marking and FAILED/undefined
+   deployments.
+3. `pq_wallet_spend_test.py` (490 checks): `pq_inputs`, exact multi-input
+   sizing, mixed-input classification, PQ change, lane fees and fallback, PSBT
+   signing, fee bumping and backup metadata.
+4. `pq_migration_test.py` (364 checks): priority order, key-complete groups and
+   batches, shared multisig deferral, stake opt-in, dry runs, partial commit
+   reporting and backup/restore after migration.
+
+Run it with the same P/U and harness arguments as the other groups:
+
+```bash
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite pqwallet --profile mldsa65 --build-dir "$PQ_WORK/harness" \
+    --workdir "$PQ_WORK/pqwallet-65"
+```
+
+Select `mldsa44` and another fresh workdir for the second profile. `--suite all`
+includes these four runs after the phase-0 group. The full operator interface,
+error strings, GUI limitation and unit-test commands are in
+[PQ wallet on isolated regtest](../../doc/pq-wallet.md).
 
 ## Isolation
 

@@ -25,7 +25,7 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|cap|lanes|wallet|fas0|all] [--profile mldsa65|mldsa44]
+              [--suite consensus|cap|lanes|wallet|fas0|pqwallet|all] [--profile mldsa65|mldsa44]
               [--cap weight|count] [--cap-weight WU] [--cap-count N]
               [--cap-window Y] [--cap-window-max X]
               [--build-dir HARNESS_BUILD]
@@ -58,7 +58,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
-[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == all ]] || usage
+[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == pqwallet || $suite == all ]] || usage
 [[ $profile == mldsa65 || $profile == mldsa44 ]] || usage
 [[ $cap == weight || $cap == count ]] || usage
 [[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
@@ -119,7 +119,7 @@ save_excerpts() {
                 "$log" >"$run_dir/node-$node-excerpt.log" || true
         done
     else
-        for node in U P restore-dump restore-bdb; do
+        for node in U P R O I A B restore-dump restore-bdb; do
             log=$run_dir/$node/regtest/debug.log
             [[ -f $log ]] || continue
             grep -E 'CreateCoinStake : added kernel|CheckStake\(\) : new proof-of-stake block found|Skipping mature PQ wallet output|Shutdown: done' \
@@ -167,6 +167,12 @@ if [[ $suite == fas0 || $suite == all ]]; then
     run_suite fas0_cache fas0_cache_test.py || status=$?
     run_suite fas0_deep_chain fas0_deep_chain_test.py || status=$?
     run_suite fas0_integration fas0_integration_test.py || status=$?
+fi
+if [[ $suite == pqwallet || $suite == all ]]; then
+    run_suite pqwallet_keystore pq_wallet_keystore_test.py || status=$?
+    run_suite pqwallet_preactive pq_preactive_test.py || status=$?
+    run_suite pqwallet_spend pq_wallet_spend_test.py || status=$?
+    run_suite pqwallet_migration pq_migration_test.py || status=$?
 fi
 check_interfaces "at run.sh exit" || status=1
 check_daemons "at run.sh exit" || status=1

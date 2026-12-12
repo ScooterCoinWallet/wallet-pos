@@ -7,7 +7,10 @@ synthetic keys and values on nodes running in a private network namespace.
 For the separate PQ mempool and relay lane, per-peer budgets, class-aware block
 assembly, independent fee estimators, RPC fields and policy reject strings, see
 [PQ mempool, relay and fee-market lanes](pq-lanes.md). That document also links
-to the `--suite lanes` regression matrix for both profiles and cap modes.
+to the `--suite lanes` regression matrix for both profiles and cap modes. For
+encrypted PQ keys, backup/restore, multi-input spending, activation safety and
+guided migration, see [PQ wallet on isolated regtest](pq-wallet.md) and the
+`--suite pqwallet` matrix below.
 
 ## Pinned inputs
 
@@ -246,8 +249,32 @@ activation, reorg branches, output bans, block assembly, staker retry after a
 transient window-read failure, and genesis termination after a simulated restart.
 Build them with the
 same pinned liboqs prefix and wallet options, replacing `--disable-tests` with
-`--enable-tests`, then run `src/test/test_bitcoin --run_test=pq_mldsa_tests` and
-`src/test/test_bitcoin --run_test=pq_cap_tests`.
+`--enable-tests`. Build `src/test/test_bitcoin` with `make -C src -j4
+test/test_bitcoin`, then run the relevant suites explicitly:
+
+```bash
+src/test/test_bitcoin --run_test=pq_mldsa_tests
+src/test/test_bitcoin --run_test=pq_cap_tests
+src/test/test_bitcoin --run_test=pq_mempool_tests
+src/test/test_bitcoin --run_test=pq_fees_tests
+src/test/test_bitcoin --run_test=pq_preactive_tests
+src/test/test_bitcoin --run_test=pq_wallet_crypto_tests
+src/test/test_bitcoin --run_test=pq_wallet_spend_tests
+src/test/test_bitcoin --run_test=pq_migration_tests
+```
+
+The wallet node-level group uses the ordinary P/U binaries and harness built
+above. Run each profile in a fresh workdir:
+
+```bash
+test/pq/run.sh --u U/scootercoind --p P/scootercoind \
+    --suite pqwallet --profile mldsa65 --build-dir HARNESS --workdir FRESH-65
+test/pq/run.sh --u U/scootercoind --p P/scootercoind \
+    --suite pqwallet --profile mldsa44 --build-dir HARNESS --workdir FRESH-44
+```
+
+`--suite all` includes `pqwallet` after the existing consensus, cap, lane,
+wallet and phase-0 groups. See `test/pq/README.md` for counts and logs.
 
 ### Known prototype limitations
 

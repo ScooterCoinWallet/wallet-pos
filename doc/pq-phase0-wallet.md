@@ -9,6 +9,10 @@ are:
 - [Exposure inventory, same-key sweep and receive warnings](pq-phase0-exposure.md)
 - [Message signing and staking-only limitations](pq-phase0-signing-and-staking.md)
 
+The next wallet stages—encrypted PQ keys, backup/restore, multi-input PQ
+spending, pre-ACTIVE protection and guided migration—are documented in
+[PQ wallet on isolated regtest](pq-wallet.md).
+
 The isolated suites use synthetic regtest keys and values only. They do not
 perform a mainnet inventory or connect to real nodes.
 
@@ -50,6 +54,7 @@ test/pq/run.sh --u U/scootercoind --p P/scootercoind \
   --suite all --profile mldsa44 --build-dir HARNESS --workdir FRESH-44
 ```
 
-`--suite fas0` runs only the five phase-0 files. `--suite all` runs those files
-in addition to the existing consensus and wallet matrices. Every phase-0 script
-accepts `run-01 --profile mldsa65|mldsa44` for direct isolated execution.
+`--suite fas0` runs only the six phase-0 files. `--suite all` runs those files
+in addition to the existing consensus, wallet and PQ-wallet matrices. Every
+phase-0 script accepts `run-01 --profile mldsa65|mldsa44` for direct isolated
+execution.

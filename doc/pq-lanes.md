@@ -225,9 +225,11 @@ reject decision. `ConnectBlock` remains the backstop.
 ## Independent fee estimators
 
 `CBlockPolicyEstimator` owns two `CBlockPolicyEstimatorLane` engines. Mempool
-addition, block processing, removal and unconfirmed-flush events are routed by
-`CTxMemPoolEntry::IsPq()`. Classical congestion therefore does not enter PQ
-history, and an uncleared PQ queue does not enter classical history.
+addition and block processing route entries by `CTxMemPoolEntry::IsPq()`. By
+contrast, `removeTx` calls both lane engines and only the lane holding the hash
+removes it; `FlushUnconfirmed` likewise calls both engines so each clears its
+own unconfirmed state. Classical congestion therefore does not enter PQ history,
+and an uncleared PQ queue does not enter classical history.
 
 ### RPC arguments and results
 
@@ -338,8 +340,9 @@ timeout 900 test/pq/run.sh \
 
 Use a fresh workdir for every run. `--profile mldsa44` selects the other profile
 and `--cap count` exercises count-plus-window mode. `--suite all` includes the
-lane suite in weight mode. Each `pq_lane_*_test.py` file can also be run directly
-with the harness environment described in the PQ test guide.
+lane suite in the selected `--cap` mode: weight by default, or count with
+`--cap count`. Each `pq_lane_*_test.py` file can also be run directly with the
+harness environment described in the PQ test guide.
 
 Coverage by file:
 

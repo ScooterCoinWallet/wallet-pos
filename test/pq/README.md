@@ -155,8 +155,9 @@ timeout 900 "$P_SOURCE/test/pq/run.sh" \
 ```
 
 Select `--profile mldsa44` for the other profile or `--cap count` for
-count-plus-window mode. `--suite all` includes these lane tests in weight mode.
-The lane files cover, respectively: `pq_lane_mempool_test.py` for classification,
+count-plus-window mode. `--suite all` includes these lane tests in the selected
+`--cap` mode: weight by default, or count with `--cap count`. The lane files
+cover, respectively: `pq_lane_mempool_test.py` for classification,
 RPC accounting, packages, RBF, eviction and reorgs; `pq_lane_relay_test.py` for
 pre-signature ordering, peer byte/in-flight limits, orphan charging and
 class-aware announcements; `pq_lane_miner_test.py` for PoW/PoS fee-market

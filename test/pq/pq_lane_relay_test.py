@@ -90,6 +90,16 @@ def ping(peer):
             return
 
 
+def wait_for_bucket_refill(burst, rate, required_bytes=None):
+    """Refill from an empty bucket, independently of mocktime and earlier laps."""
+    required = burst if required_bytes is None else required_bytes
+    if not 0 < required <= burst or rate <= 0:
+        raise ValueError("invalid relay bucket refill request")
+    # The node refills on its steady clock. Derive the wait from the exact burst
+    # and rate passed to it, with a small margin for scheduling overhead.
+    time.sleep(required / rate + 0.2)
+
+
 def wait_relayed(transactions, label):
     expected = {tx.hash for tx in transactions}
 
@@ -160,9 +170,9 @@ def announcement_case(observer, low_pq, classical):
         observer.close()
 
 
-def orphan_reprocess_case(sender, serialized_size):
-    # Refill exactly enough budget for one parent and one PQ orphan.
-    time.sleep(2.2)
+def orphan_reprocess_case(sender, serialized_size, burst, rate):
+    # Refill enough budget for one parent and one PQ orphan, even from empty.
+    wait_for_bucket_refill(burst, rate, required_bytes=2 * serialized_size)
     parent = lane.lane_tx([cap.NATIVE.pop(0)], fee=30000)
     child = lane.lane_tx([pq.outpoint(parent, 0)], fee=30000)
     require("orphan parent and child use the budgeted transaction size",
@@ -246,11 +256,12 @@ def require_rejection_before_scripts(debug, reason, label, expected_relay_charge
             debug.count("PQ relay bytes charged:") == expected_relay_charges, debug)
 
 
-def precheck_ordering_case(sender, receiver_cap):
+def precheck_ordering_case(sender, receiver_cap, burst, rate):
     """Raw-peer proof for fee and package ordering in both cap modes."""
-    # Refill enough for two count-mode parents, the final valid probe and the
-    # single first-pass relay charge made before an over-cap package rejection.
-    time.sleep(3.2)
+    # Start from a full bucket regardless of how many laps earlier relays took.
+    # This covers two count-mode parents, the final valid probe and the single
+    # first-pass relay charge made before an over-cap package rejection.
+    wait_for_bucket_refill(burst, rate)
 
     low_fee = lane.lane_tx([cap.NATIVE.pop(0)], fee=0, valid=False, output=pq.P2PK)
     debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
@@ -382,7 +393,7 @@ def main():
                 any(peer["addr"] == f"127.0.0.1:{sender_port}" for peer in base.rpc("Q", "getpeerinfo")))
         wait_relayed(accepted + classical, "accepted PQ and every classical burst transaction relay to P")
 
-        time.sleep(accepted_in_burst + 0.2)
+        wait_for_bucket_refill(burst, rate)
         for tx in overflow:
             sender.send("tx", tx.serialize_with_witness())
         ping(sender)
@@ -394,8 +405,8 @@ def main():
                 f"policy-lines={debug.count('PQ relay policy passed:')}")
         wait_relayed(overflow, "refilled PQ transactions relay to P")
 
-        orphan_reprocess_case(sender, serialized_size)
-        ordering_accepted = precheck_ordering_case(sender, receiver_cap)
+        orphan_reprocess_case(sender, serialized_size, burst, rate)
+        ordering_accepted = precheck_ordering_case(sender, receiver_cap, burst, rate)
         debug = base.debug_tail("Q", debug_start)[1]
         # Eight burst/refill accepts, two orphan accepts, and this case's valid
         # probes all have exactly one PQ input.

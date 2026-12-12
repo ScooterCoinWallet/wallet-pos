@@ -118,9 +118,9 @@ def fund_chain():
         CLASSICAL.extend(pq.outpoint(funding, PQ_PER_BATCH + index)
                          for index in range(CLASSICAL_PER_BATCH))
         previous = pq.outpoint(funding, len(outputs) - 1)
-    while cap.rpc("U", "getblockcount") < base.LAST_POW_BLOCK:
+    while cap.rpc("S", "getblockcount") < base.LAST_POW_BLOCK:
         tip = cap.rpc("S", "generatetodescriptor", 1, desc)[0]
-    pq.agree(tip, NODE_NAMES)
+        pq.agree(tip, NODE_NAMES)
     require("funding leaves the chain at the PoS boundary",
             cap.rpc("S", "getblockcount") == base.LAST_POW_BLOCK)
     require("both profiles have enough synthetic coins for the sustained fixture",
@@ -244,15 +244,16 @@ def fill_initial_pq(sample, ballast):
     info = cap.rpc("A", "getmempoolinfo")
     require("initial offered PQ allocation is at least 1.5 times the production lane",
             offered >= OFFERED_TARGET, f"offered={offered} target={OFFERED_TARGET}")
-    require("default 8 MiB PQ lane bounds sustained initial pressure",
-            info["pq"]["usage"] <= PQ_LANE_LIMIT and info["pq"]["maxpqmempool"] == PQ_LANE_LIMIT,
-            repr(info["pq"]))
-    require("PQ lane pressure raises only the PQ rolling fee",
-            Decimal(str(info["pq"]["pqmempoolminfee"])) > STATIC_FEE
-            and Decimal(str(info["mempoolminfee"])) == STATIC_FEE, repr(info))
     pool = set(cap.rpc("A", "getrawmempool"))
     require("no classical ballast transaction is evicted by default-lane PQ spam",
             set(ballast) <= pool, f"missing={len(set(ballast) - pool)}")
+    require("classical rolling fee stays at its floor during initial PQ pressure",
+            Decimal(str(info["mempoolminfee"])) == STATIC_FEE, repr(info))
+    require("default 8 MiB PQ lane bounds sustained initial pressure",
+            info["pq"]["usage"] <= PQ_LANE_LIMIT and info["pq"]["maxpqmempool"] == PQ_LANE_LIMIT,
+            repr(info["pq"]))
+    require("PQ lane pressure raises the independent PQ rolling fee",
+            Decimal(str(info["pq"]["pqmempoolminfee"])) > STATIC_FEE, repr(info))
     require("shared scaled pool remains within its documented outer bound",
             info["usage"] <= GLOBAL_LIMIT, repr(info))
     base.log(f"INITIAL PRESSURE profile={pq.PROFILE_NAME} per_entry={per_entry} submitted={submitted} "

@@ -35,7 +35,7 @@ defined on the chain.
 The guarded wallet paths include `getnewpqaddress`, ordinary sends, PQ change,
 `fundrawtransaction`, `walletcreatefundedpsbt`, `bumpfee`, `migratetopq`,
 `signrawtransactionwithwallet` and `walletprocesspsbt`. Raw construction and
-PSBT paths guard `createrawtransaction`, `joinrawtransactions`,
+PSBT paths guard `createrawtransaction`, `combinerawtransaction`,
 `signrawtransactionwithkey`, `createpsbt`, `combinepsbt`, `finalizepsbt`,
 `converttopsbt`, `utxoupdatepsbt`, `joinpsbts` and PSBT analysis. A raw broadcast
 is still subject to the independent mempool guard. Before ACTIVE,
@@ -213,9 +213,12 @@ change, returns an object with:
 - `warning`, when `backup_required` is true: `PQ keys are not derived from the
   HD seed; a new wallet backup is required.`
 
-Thus `backup_required` does not itself mean that the transaction is PQ-classed:
-a classical-input transaction may need PQ change metadata without having a PQ
-input.
+The `backup_required`/`pq_class` distinction belongs to migration results:
+`migratetopq` entries have classical inputs and therefore `pq_class=false`,
+while creating a fresh PQ destination sets `backup_required=true`. In
+`sendtoaddress`, `sendmany`, `fundrawtransaction` and
+`walletcreatefundedpsbt`, `backup_required=true` implies `pq_class=true`
+because PQ change is generated only for a PQ spend.
 
 `fundrawtransaction` returns its usual `hex`, `fee` and `changepos`, plus
 `fee_reason`, `fee_lane`, `pq_class`, `estimated_vsize`, `backup_required` and

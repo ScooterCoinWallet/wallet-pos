@@ -119,7 +119,7 @@ save_excerpts() {
                 "$log" >"$run_dir/node-$node-excerpt.log" || true
         done
     else
-        for node in U P R O I A B restore-dump restore-bdb; do
+        for node in U P R O I A B restore-dump restore-bdb failed undefined failed-U undefined-U; do
             log=$run_dir/$node/regtest/debug.log
             [[ -f $log ]] || continue
             grep -E 'CreateCoinStake : added kernel|CheckStake\(\) : new proof-of-stake block found|Skipping mature PQ wallet output|Shutdown: done' \

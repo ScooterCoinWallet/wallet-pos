@@ -236,7 +236,8 @@ def main():
     tip = wallet_stake("U", "before ACTIVE", owned["U"])
     pq.deployment("started")
     rejected = cli("P", "sendtoaddress", address, 1, expected=4)
-    require("P refused to fund its PQ address before ACTIVE", "PQ wallet payments require ACTIVE" in rejected)
+    require("P refused to fund its PQ address before ACTIVE",
+            "Refusing to create a PQ output before the PQ deployment is ACTIVE" in rejected, rejected)
     require("P wallet refusal left no pending funding on U or P",
             not rpc("P", "getrawmempool") and not rpc("U", "getrawmempool"))
     tip = wallet_stake("P", "before ACTIVE", owned["P"])

@@ -266,11 +266,11 @@ BOOST_AUTO_TEST_CASE(mempool_refuses_before_active_for_every_reason)
 
     // ACTIVE: the same funding transaction is standard (should-accept direction).
     SelectDeployment("pqmldsa:-1:-1");
-    BOOST_CHECK_EQUAL(Reason(PqFunding(0x21)), "accepted");
+    BOOST_CHECK_EQUAL(Reason(PqFunding(0x41)), "accepted");
     // A spend now reaches script verification instead of the pre-ACTIVE rule.
-    const std::string native = Reason(NativePqSpend(0x22));
+    const std::string native = Reason(NativePqSpend(0x42));
     BOOST_CHECK(native != "pqmldsa-not-active" && native != "accepted");
-    const std::string wrapped = Reason(WrappedPqSpend(0x23));
+    const std::string wrapped = Reason(WrappedPqSpend(0x43));
     BOOST_CHECK(wrapped != "pqmldsa-not-active" && wrapped != "accepted");
 }
 

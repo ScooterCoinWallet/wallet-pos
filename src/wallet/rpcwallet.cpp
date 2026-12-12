@@ -5148,9 +5148,10 @@ UniValue walletprocesspsbt(const JSONRPCRequest& request)
     }
     bool complete = true;
     bool pq_preactive_refused = false;
-    const TransactionError err = pwallet->FillPSBT(psbtx, complete, nHashType, sign, bip32derivs, &pq_preactive_refused);
+    std::string pq_error;
+    const TransactionError err = pwallet->FillPSBT(psbtx, complete, nHashType, sign, bip32derivs, &pq_preactive_refused, &pq_error);
     if (err != TransactionError::OK) {
-        throw JSONRPCTransactionError(err);
+        throw JSONRPCTransactionError(err, pq_error);
     }
     if (pq_preactive_refused) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
 

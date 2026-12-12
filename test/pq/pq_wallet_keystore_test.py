@@ -70,6 +70,13 @@ def assert_secret_control(path, secret):
             f"file-bytes={len(data)} synthetic-secret-bytes={len(secret)}")
 
 
+def assert_bdb_log_secret_absence(node, secrets):
+    paths = sorted(wallet_file(node).parent.glob("database/log.*"))
+    require("BDB log scan is non-vacuous", bool(paths), repr(paths))
+    for path in paths:
+        assert_secret_absence(path, secrets, f"BDB log contains no plaintext PQ secret: {path.name}")
+
+
 def create_active_chain():
     owned = []
     for height in range(1, 6):
@@ -169,6 +176,7 @@ def main():
     rpc("P", "backupwallet", str(old_backup))
     assert_secret_absence(wallet_file("P"), [secret_a], "encryptwallet rewrite removes the first plaintext secret")
     assert_secret_absence(converted_backup, [secret_a], "converted backup contains no plaintext PQ secret")
+    assert_bdb_log_secret_absence("P", [secret_a])
 
     created_b = rpc("P", "getnewpqaddress")
     address_b = created_b["address"]

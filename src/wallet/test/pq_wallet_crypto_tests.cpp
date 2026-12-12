@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <key_io.h>
+#include <rpc/server.h>
 #include <script/interpreter.h>
 #include <script/standard.h>
 #include <wallet/crypter.h>
@@ -10,6 +11,9 @@
 #include <wallet/wallet.h>
 
 #include <boost/test/unit_test.hpp>
+#include <univalue.h>
+
+extern UniValue dumpwallet(const JSONRPCRequest& request);
 
 extern "C" {
 #include <oqs/sig.h>
@@ -88,6 +92,16 @@ static CScript GenerateWalletPqKey(CWallet& wallet, CPrivKey& plaintext)
         plaintext = key->secret;
     }
     return GetScriptForDestination(destination);
+}
+
+BOOST_AUTO_TEST_CASE(pq_keygen_and_validation_use_node_rng)
+{
+    const uint64_t before = PqWalletStrongRandomBytesForTesting();
+    CPrivKey plaintext;
+    BOOST_REQUIRE_NO_THROW(GenerateWalletPqKey(m_wallet, plaintext));
+    // ML-DSA key generation and the key-validation signature each request 32
+    // bytes through the callback registered by the wallet.
+    BOOST_CHECK(PqWalletStrongRandomBytesForTesting() >= before + 64);
 }
 
 BOOST_AUTO_TEST_CASE(encrypted_wallet_lock_unlock_and_staking_only)
@@ -254,6 +268,53 @@ BOOST_AUTO_TEST_CASE(unencrypted_wallet_rejects_crypted_pq_record_on_load)
     BOOST_REQUIRE(WalletBatch(m_wallet.GetDBHandle()).WriteCryptedPqKey(crypted_record));
     bool first_run{false};
     BOOST_CHECK(m_wallet.LoadWallet(first_run) == DBErrors::PQ_KEY_ENCRYPTION);
+}
+
+BOOST_AUTO_TEST_CASE(corrupt_pq_record_does_not_leave_partial_dump)
+{
+    auto wallet = std::make_shared<CWallet>(m_chain.get(),
+        WalletLocation((GetDataDir() / "pq-dump-wallet").string()),
+        WalletDatabase::Create(GetDataDir() / "pq-dump-wallet"));
+    bool first_run{false};
+    BOOST_REQUIRE_EQUAL(wallet->LoadWallet(first_run), DBErrors::LOAD_OK);
+    AddWallet(wallet);
+    struct RemoveOnExit {
+        std::shared_ptr<CWallet> wallet;
+        ~RemoveOnExit() { RemoveWallet(wallet); }
+    } remove_on_exit{wallet};
+
+    CTxDestination destination;
+    CKey classical_key;
+    classical_key.MakeNewKey(true);
+    {
+        LOCK(wallet->cs_wallet);
+        BOOST_REQUIRE(wallet->GeneratePqAddress(destination));
+        auto spk_man = wallet->GetOrCreateLegacyScriptPubKeyMan();
+        LOCK(spk_man->cs_KeyStore);
+        BOOST_REQUIRE(spk_man->AddKeyPubKey(classical_key, classical_key.GetPubKey()));
+    }
+    BOOST_REQUIRE(wallet->EncryptWallet("synthetic-dump-passphrase"));
+    BOOST_REQUIRE(wallet->Unlock("synthetic-dump-passphrase"));
+
+    const fs::path honest_path = GetDataDir() / "honest-pq-dump.txt";
+    JSONRPCRequest honest_request;
+    honest_request.params.setArray();
+    honest_request.params.push_back(honest_path.string());
+    BOOST_REQUIRE_NO_THROW(::dumpwallet(honest_request));
+    BOOST_CHECK(fs::exists(honest_path));
+
+    {
+        LOCK(wallet->cs_wallet);
+        PqWalletKey* stored = const_cast<PqWalletKey*>(wallet->GetPqKey(GetScriptForDestination(destination)));
+        BOOST_REQUIRE(stored != nullptr && !stored->crypted_secret.empty());
+        stored->crypted_secret.back() ^= 1;
+    }
+    const fs::path corrupt_path = GetDataDir() / "corrupt-pq-dump.txt";
+    JSONRPCRequest corrupt_request;
+    corrupt_request.params.setArray();
+    corrupt_request.params.push_back(corrupt_path.string());
+    BOOST_CHECK_THROW(::dumpwallet(corrupt_request), UniValue);
+    BOOST_CHECK(!fs::exists(corrupt_path));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -110,6 +110,11 @@ used as the encryption IV, as for classical wallet secrets.
 An encrypted wallet never retains a decrypted PQ-secret cache. A full unlock
 verifies every encrypted PQ key. Each signing or dump operation decrypts the
 required secret on demand and verifies that it matches the stored public key.
+ML-DSA key generation and randomized (hedged) signing obtain their random bytes
+from liboqs through a process-wide callback backed by the node's
+`GetStrongRandBytes`. Two signatures by one key over the same message therefore
+differ while both verify; the wallet unit tests pin this behavior and exercise
+the callback.
 Mixed plaintext/encrypted records, plaintext PQ keys in an encrypted wallet, or
 encrypted PQ keys in an unencrypted wallet fail wallet loading with:
 
@@ -153,7 +158,9 @@ Two backup forms are supported:
 A dump file contains **plaintext private secrets**, even when its source wallet
 is encrypted. Protect it as a sensitive backup, use a private file mode, never
 share it through an insecure channel, and do not use an existing dump file as an
-`encryptwallet` substitute.
+`encryptwallet` substitute. `dumpwallet` resolves and decrypts every PQ record
+before creating the file. An unknown profile, corrupt `cpqkey` or failed PQ
+decryption therefore aborts the RPC without leaving a partial plaintext dump.
 
 After any restore, verify more than address ownership: fully unlock the restored
 wallet and create a regtest spend from a restored PQ output. The
@@ -229,7 +236,15 @@ additional fields beside `psbt`, `fee` and `changepos`.
 signs/finalizes them when their PSBT input carries `witness_utxo`. Their result
 shapes remain `hex`/`complete`/`errors` and `psbt`/`complete`, respectively.
 Both require a full unlock for signing and enforce the pre-ACTIVE output and
-signature refusals.
+signature refusals. For a PQ input, the wallet authenticates the prevout before
+signing. If `mapWallet` contains the funding transaction, its amount and script
+are authoritative and any PSBT `witness_utxo` or `non_witness_utxo` must agree;
+the full transaction must also hash to the input outpoint. Without a wallet
+copy, a hash-matching `non_witness_utxo` is mandatory and a witness-only PSBT is
+refused. A mismatch returns a descriptive RPC error and no PQ signature. Each
+new ML-DSA signature is verified against the actual PQ sighash with the same
+profile verification function used by consensus before it is added to the
+witness.
 
 ### PQ lane fees and fallback
 
@@ -435,6 +450,9 @@ address, amount, funding and RPC type errors still apply.
 | Secret/public-key mismatch | `Decrypted PQ private key does not match its public key` |
 | Signing input index | `PQ input index is out of range` |
 | Signature creation | `Could not create the PQ signature` |
+| Signature self-check | `Created PQ signature failed verification` |
+| PSBT prevout mismatch | `PQ input witness_utxo disagrees with the wallet's prevout`, `PQ input non_witness_utxo disagrees with the wallet's prevout`, or `PQ input non_witness_utxo does not match its outpoint hash` |
+| Unauthenticated PSBT prevout | `PQ input requires a non_witness_utxo when the wallet has no prevout` |
 | Disabled key profile | `PQ key profile <profile> is not enabled on this chain` |
 | Dump format | `Invalid legacy PQ key in wallet dump`, `Invalid PQ key in wallet dump`, or `Unknown PQ profile in wallet dump` |
 | Dump import | `Could not import <profile> PQ wallet key` |

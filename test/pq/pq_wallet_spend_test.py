@@ -2,10 +2,12 @@
 """Exercise ordinary-wallet multi-input PQ spends, lane fees, PQ change and RBF."""
 
 import argparse
+import base64
 from decimal import Decimal
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -39,6 +41,72 @@ def rpc_error(node, code, method, *params):
 
 def output_for_address(node, txid, address):
     return wallet.output_in_wallet(node, txid, rpc(node, "getaddressinfo", address)["scriptPubKey"])
+
+
+def read_compact_size(data, offset):
+    first = data[offset]
+    if first < 253:
+        return first, offset + 1
+    width = {253: 2, 254: 4, 255: 8}[first]
+    end = offset + 1 + width
+    return int.from_bytes(data[offset + 1:end], "little"), end
+
+
+def write_compact_size(value):
+    if value < 253:
+        return bytes([value])
+    if value <= 0xffff:
+        return b"\xfd" + value.to_bytes(2, "little")
+    if value <= 0xffffffff:
+        return b"\xfe" + value.to_bytes(4, "little")
+    return b"\xff" + value.to_bytes(8, "little")
+
+
+def parse_psbt(encoded):
+    raw = base64.b64decode(encoded)
+    if not raw.startswith(b"psbt\xff"):
+        raise ValueError("not a PSBT")
+    offset = 5
+    maps = []
+    while offset < len(raw):
+        pairs = []
+        while True:
+            key_size, offset = read_compact_size(raw, offset)
+            if key_size == 0:
+                break
+            key = raw[offset:offset + key_size]
+            offset += key_size
+            value_size, offset = read_compact_size(raw, offset)
+            value = raw[offset:offset + value_size]
+            offset += value_size
+            pairs.append((key, value))
+        maps.append(pairs)
+    return maps
+
+
+def serialize_psbt(maps):
+    raw = bytearray(b"psbt\xff")
+    for pairs in maps:
+        for key, value in pairs:
+            raw += write_compact_size(len(key)) + key
+            raw += write_compact_size(len(value)) + value
+        raw += b"\x00"
+    return base64.b64encode(raw).decode()
+
+
+def replace_psbt_utxo(encoded, key_type, value):
+    maps = parse_psbt(encoded)
+    maps[1] = [(key, old_value) for key, old_value in maps[1] if key not in (b"\x00", b"\x01")]
+    maps[1].insert(0, (bytes([key_type]), value))
+    return serialize_psbt(maps)
+
+
+def witness_utxo_value(txid, vout, amount=None):
+    coin = rpc("P", "gettxout", txid, vout)
+    value = coin["value"] if amount is None else amount
+    satoshis = int(Decimal(str(value)) * COIN)
+    script = bytes.fromhex(coin["scriptPubKey"]["hex"])
+    return struct.pack("<q", satoshis) + write_compact_size(len(script)) + script
 
 
 def fund_and_send(inputs, mode="only", amount=Decimal("0.25"), fee_rate=FEE_RATE,
@@ -164,6 +232,31 @@ def main():
     require("walletcreatefundedpsbt uses PQ sizing, lane fee and fresh PQ change",
             psbt["pq_class"] and psbt["fee_lane"] == "pq" and psbt["backup_required"] and
             psbt["estimated_vsize"] > 0, repr(psbt))
+
+    # C1: a PSBT cannot choose a different amount or transaction for a PQ coin.
+    honest_witness = replace_psbt_utxo(
+        psbt["psbt"], 1, witness_utxo_value(psbt_coin["txid"], psbt_coin["vout"]))
+    lying_witness = replace_psbt_utxo(
+        psbt["psbt"], 1, witness_utxo_value(psbt_coin["txid"], psbt_coin["vout"], Decimal("0.00000001")))
+    message = rpc_error("P", -22, "walletprocesspsbt", lying_witness, True)
+    require("PQ PSBT rejects a witness_utxo amount that disagrees with mapWallet",
+            "witness_utxo disagrees with the wallet's prevout" in message, message)
+    lying_decoded = rpc("P", "decodepsbt", lying_witness)
+    require("rejected lying witness PSBT has no final PQ witness",
+            "final_scriptwitness" not in lying_decoded["inputs"][0], repr(lying_decoded["inputs"][0]))
+
+    wrong_transaction = bytes.fromhex(rpc("P", "getrawtransaction", automatic["txid"]))
+    wrong_non_witness = replace_psbt_utxo(psbt["psbt"], 0, wrong_transaction)
+    message = rpc_error("P", -22, "walletprocesspsbt", wrong_non_witness, True)
+    require("PQ PSBT rejects a non_witness_utxo with the wrong outpoint hash",
+            "non_witness_utxo does not match its outpoint hash" in message, message)
+    wrong_decoded = rpc("P", "decodepsbt", wrong_non_witness)
+    require("rejected wrong-hash PSBT has no final PQ witness",
+            "final_scriptwitness" not in wrong_decoded["inputs"][0], repr(wrong_decoded["inputs"][0]))
+
+    processed_witness = rpc("P", "walletprocesspsbt", honest_witness, True)
+    require("honest witness-only PQ PSBT still signs against the wallet's own coin",
+            processed_witness["complete"], repr(processed_witness))
     processed = rpc("P", "walletprocesspsbt", psbt["psbt"], True)
     require("walletprocesspsbt produces the stored-profile PQ witness", processed["complete"], repr(processed))
     finalized = rpc("P", "finalizepsbt", processed["psbt"])

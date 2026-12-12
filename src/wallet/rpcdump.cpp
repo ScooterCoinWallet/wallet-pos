@@ -821,6 +821,32 @@ UniValue dumpwallet(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_PARAMETER, filepath.string() + " already exists. If you are sure this is what you want, move it out of the way first");
     }
 
+    // Resolve every PQ secret before creating the output file. A corrupt or
+    // undecryptable record must not leave a partial plaintext wallet dump.
+    std::vector<SecureString> pq_dump_lines;
+    pq_dump_lines.reserve(pwallet->GetPqKeys().size());
+    for (const auto& entry : pwallet->GetPqKeys()) {
+        const PqProfile* profile = GetPqProfile(entry.second.profile);
+        if (!profile) throw JSONRPCError(RPC_WALLET_ERROR, "Cannot dump PQ key with unknown profile");
+        CPrivKey secret_bytes;
+        std::string pq_error;
+        if (!pwallet->GetPqSecret(entry.first, secret_bytes, pq_error)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, pq_error.empty() ? "Cannot decrypt PQ key" : pq_error);
+        }
+        auto secret = HexStr(secret_bytes);
+        memory_cleanse(secret_bytes.data(), secret_bytes.size());
+        secret_bytes.clear();
+        SecureString line("pq02 ");
+        line += profile->name;
+        line += ' ';
+        const auto pubkey = HexStr(entry.second.pubkey);
+        line.append(pubkey.begin(), pubkey.end());
+        line += ' ';
+        line.append(secret.begin(), secret.end());
+        memory_cleanse(&secret[0], secret.size());
+        pq_dump_lines.emplace_back(std::move(line));
+    }
+
     fsbridge::ofstream file;
     file.open(filepath);
     if (!file.is_open())
@@ -898,19 +924,9 @@ UniValue dumpwallet(const JSONRPCRequest& request)
         }
     }
     file << "\n";
-    for (const auto& entry : pwallet->GetPqKeys()) {
-        const PqProfile* profile = GetPqProfile(entry.second.profile);
-        if (!profile) throw JSONRPCError(RPC_WALLET_ERROR, "Cannot dump PQ key with unknown profile");
-        CPrivKey secret_bytes;
-        std::string pq_error;
-        if (!pwallet->GetPqSecret(entry.first, secret_bytes, pq_error)) {
-            throw JSONRPCError(RPC_WALLET_ERROR, pq_error.empty() ? "Cannot decrypt PQ key" : pq_error);
-        }
-        auto secret = HexStr(secret_bytes);
-        memory_cleanse(secret_bytes.data(), secret_bytes.size());
-        secret_bytes.clear();
-        file << "pq02 " << profile->name << ' ' << HexStr(entry.second.pubkey) << ' ' << secret << '\n';
-        memory_cleanse(&secret[0], secret.size());
+    for (auto& line : pq_dump_lines) {
+        file << line << '\n';
+        memory_cleanse(&line[0], line.size());
     }
     file << "# End of dump\n";
     file.close();

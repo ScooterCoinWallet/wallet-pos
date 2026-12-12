@@ -521,7 +521,26 @@ fi
 if test ! -f "$with_liboqs/lib/liboqs.a"; then
   AC_MSG_ERROR([static liboqs library not found in $with_liboqs/lib])
 fi
-CPPFLAGS="$CPPFLAGS -I$with_liboqs/include"
+CPPFLAGS="-I$with_liboqs/include $CPPFLAGS"
+AC_MSG_CHECKING([for liboqs 0.14.0 with ML-DSA-44 and ML-DSA-65])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+  #include <oqs/oqsconfig.h>
+  #if !defined(OQS_VERSION_MAJOR) || OQS_VERSION_MAJOR != 0 || \
+      !defined(OQS_VERSION_MINOR) || OQS_VERSION_MINOR != 14 || \
+      !defined(OQS_VERSION_PATCH) || OQS_VERSION_PATCH != 0 || \
+      defined(OQS_VERSION_PRE_RELEASE)
+    #error liboqs must be exactly version 0.14.0
+  #endif
+  #ifndef OQS_ENABLE_SIG_ml_dsa_44
+    #error liboqs ML-DSA-44 support is required
+  #endif
+  #ifndef OQS_ENABLE_SIG_ml_dsa_65
+    #error liboqs ML-DSA-65 support is required
+  #endif
+]], [[]])],
+ [AC_MSG_RESULT(yes)],
+ [AC_MSG_RESULT(no)
+  AC_MSG_ERROR([--with-liboqs requires exactly liboqs 0.14.0 with ML-DSA-44 and ML-DSA-65 enabled])])
 LIBS="$with_liboqs/lib/liboqs.a $LIBS"
 AC_MSG_NOTICE([using static liboqs from $with_liboqs])
 

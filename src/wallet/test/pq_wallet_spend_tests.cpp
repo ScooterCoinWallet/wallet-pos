@@ -10,6 +10,7 @@
 #include <key.h>
 #include <policy/fees.h>
 #include <policy/policy.h>
+#include <psbt.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
 #include <txmempool.h>
@@ -100,6 +101,19 @@ uint256 AddConfirmedCoin(CWallet& wallet, const CScript& script, CAmount value)
     wallet.mapWallet.emplace(funding_ref->GetHash(), std::move(wallet_tx));
     wallet.SetLastBlockProcessed(0, ::ChainActive().Tip()->GetBlockHash());
     return funding_ref->GetHash();
+}
+
+PartiallySignedTransaction MakePqPsbt(const COutPoint& outpoint)
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(outpoint);
+    tx.vout.emplace_back(COIN / 2, CScript() << OP_TRUE);
+    return PartiallySignedTransaction(tx);
+}
+
+void CorruptProducedPqSignature(valtype& signature)
+{
+    signature.at(0) ^= 1;
 }
 
 } // namespace
@@ -300,6 +314,121 @@ BOOST_AUTO_TEST_CASE(cost_of_change_uses_the_pq_discard_rate)
     BOOST_CHECK_EQUAL(classical_cost, classical_discard.GetFee(2000) + CFeeRate(5000).GetFee(34));
     BOOST_CHECK_EQUAL(pq_cost, pq_discard.GetFee(2000) + CFeeRate(5000).GetFee(34));
     BOOST_CHECK(pq_cost < classical_cost);
+}
+
+BOOST_AUTO_TEST_CASE(pq_psbt_prevouts_are_authenticated)
+{
+    ActivePqDeployment active;
+    const CScript script = AddPqKey(m_wallet, PQ_PROFILE_ID_MLDSA65);
+    const uint256 funding = AddConfirmedCoin(m_wallet, script, COIN);
+    const COutPoint outpoint(funding, 0);
+    const CTxOut prevout(COIN, script);
+    auto locked_chain = m_chain->lock();
+    LOCK(m_wallet.cs_wallet);
+
+    // Both honest PSBT forms sign and normalize to the wallet's own prevout.
+    for (bool use_witness : {false, true}) {
+        auto psbt = MakePqPsbt(outpoint);
+        if (use_witness) {
+            psbt.inputs[0].witness_utxo = prevout;
+        } else {
+            psbt.inputs[0].non_witness_utxo = m_wallet.mapWallet.at(funding).tx;
+        }
+        bool complete = false;
+        std::string error;
+        BOOST_CHECK(m_wallet.FillPSBT(psbt, complete, SIGHASH_ALL, true, true, nullptr, &error) == TransactionError::OK);
+        BOOST_CHECK_MESSAGE(complete, error);
+        BOOST_REQUIRE_EQUAL(psbt.inputs[0].final_script_witness.stack.size(), 3U);
+        BOOST_CHECK(psbt.inputs[0].witness_utxo == prevout);
+    }
+
+    // A witness_utxo that lies about the amount is rejected without a witness.
+    {
+        auto psbt = MakePqPsbt(outpoint);
+        psbt.inputs[0].witness_utxo = CTxOut(COIN - 1, script);
+        bool complete = true;
+        std::string error;
+        BOOST_CHECK(m_wallet.FillPSBT(psbt, complete, SIGHASH_ALL, true, true, nullptr, &error) == TransactionError::INVALID_PSBT);
+        BOOST_CHECK_EQUAL(error, "PQ input witness_utxo disagrees with the wallet's prevout");
+        BOOST_CHECK(psbt.inputs[0].final_script_witness.IsNull());
+    }
+
+    // Even with a wallet copy, a contradictory full transaction is invalid.
+    {
+        auto psbt = MakePqPsbt(outpoint);
+        CMutableTransaction wrong;
+        wrong.nVersion = 2;
+        wrong.vout.emplace_back(COIN, script);
+        psbt.inputs[0].non_witness_utxo = MakeTransactionRef(std::move(wrong));
+        bool complete = true;
+        std::string error;
+        BOOST_CHECK(m_wallet.FillPSBT(psbt, complete, SIGHASH_ALL, true, true, nullptr, &error) == TransactionError::INVALID_PSBT);
+        BOOST_CHECK_EQUAL(error, "PQ input non_witness_utxo does not match its outpoint hash");
+        BOOST_CHECK(psbt.inputs[0].final_script_witness.IsNull());
+    }
+
+    // Without mapWallet, a witness-only prevout is unauthenticated and refused.
+    CMutableTransaction external;
+    external.nVersion = 2;
+    external.vout.emplace_back(COIN, script);
+    const CTransactionRef external_ref = MakeTransactionRef(std::move(external));
+    const COutPoint external_outpoint(external_ref->GetHash(), 0);
+    {
+        auto psbt = MakePqPsbt(external_outpoint);
+        psbt.inputs[0].witness_utxo = prevout;
+        bool complete = true;
+        std::string error;
+        BOOST_CHECK(m_wallet.FillPSBT(psbt, complete, SIGHASH_ALL, true, true, nullptr, &error) == TransactionError::INVALID_PSBT);
+        BOOST_CHECK_EQUAL(error, "PQ input requires a non_witness_utxo when the wallet has no prevout");
+        BOOST_CHECK(psbt.inputs[0].final_script_witness.IsNull());
+    }
+
+    // A hash-matching full transaction is sufficient without mapWallet.
+    {
+        auto psbt = MakePqPsbt(external_outpoint);
+        psbt.inputs[0].non_witness_utxo = external_ref;
+        bool complete = false;
+        std::string error;
+        BOOST_CHECK(m_wallet.FillPSBT(psbt, complete, SIGHASH_ALL, true, true, nullptr, &error) == TransactionError::OK);
+        BOOST_CHECK_MESSAGE(complete, error);
+        BOOST_REQUIRE_EQUAL(psbt.inputs[0].final_script_witness.stack.size(), 3U);
+    }
+
+    WITH_LOCK(m_wallet.cs_wallet, m_wallet.mapWallet.erase(funding));
+}
+
+BOOST_AUTO_TEST_CASE(pq_signatures_are_verified_and_hedged)
+{
+    ActivePqDeployment active;
+    const CScript script = AddPqKey(m_wallet, PQ_PROFILE_ID_MLDSA65);
+    const PqProfile* profile = GetPqProfile(PQ_PROFILE_ID_MLDSA65);
+    BOOST_REQUIRE(profile != nullptr);
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint(uint256S("01"), 0));
+    tx.vout.emplace_back(COIN / 2, CScript() << OP_TRUE);
+    const CTxOut prevout(COIN, script);
+    const auto bip143 = SignatureHash(script, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
+    const auto sighash = PqSignatureHash(profile->id, bip143);
+
+    LOCK(m_wallet.cs_wallet);
+    std::string error;
+    BOOST_REQUIRE(m_wallet.SignPqInput(tx, 0, prevout, error));
+    const valtype first = tx.vin[0].scriptWitness.stack.at(2);
+    BOOST_REQUIRE(m_wallet.SignPqInput(tx, 0, prevout, error));
+    const valtype second = tx.vin[0].scriptWitness.stack.at(2);
+    BOOST_CHECK(first != second);
+    BOOST_CHECK(profile->verify(sighash.begin(), sighash.size(), first.data(), first.size(), tx.vin[0].scriptWitness.stack[1].data()));
+    BOOST_CHECK(profile->verify(sighash.begin(), sighash.size(), second.data(), second.size(), tx.vin[0].scriptWitness.stack[1].data()));
+
+    // Fault injection proves that the real signature is checked before use.
+    m_wallet.m_pq_signature_test_hook = &CorruptProducedPqSignature;
+    CMutableTransaction faulty = tx;
+    faulty.vin[0].scriptWitness.SetNull();
+    const bool signed_ok = m_wallet.SignPqInput(faulty, 0, prevout, error);
+    m_wallet.m_pq_signature_test_hook = nullptr;
+    BOOST_CHECK(!signed_ok);
+    BOOST_CHECK_EQUAL(error, "Created PQ signature failed verification");
+    BOOST_CHECK(faulty.vin[0].scriptWitness.IsNull());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

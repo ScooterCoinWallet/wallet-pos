@@ -1000,7 +1000,8 @@ public:
                   int sighash_type = 1 /* SIGHASH_ALL */,
                   bool sign = true,
                   bool bip32derivs = true,
-                  bool* pq_preactive_refused = nullptr) const;
+                  bool* pq_preactive_refused = nullptr,
+                  std::string* pq_error = nullptr) const;
 
     /**
      * Create a new transaction paying the recipients with a set of coins
@@ -1117,6 +1118,8 @@ public:
     //! Decrypt on demand for one operation. No decrypted PQ secret cache is retained.
     bool GetPqSecret(const CScript& script, CPrivKey& secret, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool SignPqInput(CMutableTransaction& tx, unsigned int input_index, const CTxOut& prevout, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Test-only fault injection before the produced signature is verified.
+    void (*m_pq_signature_test_hook)(valtype& signature) GUARDED_BY(cs_wallet){nullptr};
     DBErrors LoadWallet(bool& fFirstRunRet);
     DBErrors ZapWalletTx(std::vector<CWalletTx>& vWtx);
     DBErrors ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256>& vHashOut) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1351,6 +1354,9 @@ public:
         }
     }
 };
+
+//! Number of bytes requested through the node's liboqs RNG callback (test instrumentation).
+uint64_t PqWalletStrongRandomBytesForTesting();
 
 // Calculate the size of the transaction assuming all signatures are max size
 // Use DummySignatureCreator, which inserts 71 byte signatures everywhere.

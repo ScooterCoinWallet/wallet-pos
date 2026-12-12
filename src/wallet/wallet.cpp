@@ -21,6 +21,7 @@
 #include <policy/policy.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <random.h>
 #include <script/descriptor.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
@@ -38,10 +39,13 @@
 
 #include <algorithm>
 #include <assert.h>
+#include <atomic>
+#include <mutex>
 
 #include <boost/algorithm/string/replace.hpp>
 
 extern "C" {
+#include <oqs/rand.h>
 #include <oqs/sig.h>
 }
 
@@ -2906,9 +2910,14 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     return all_signed && input_errors.empty();
 }
 
-TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs, bool* pq_preactive_refused) const
+TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs, bool* pq_preactive_refused, std::string* pq_error) const
 {
     if (pq_preactive_refused) *pq_preactive_refused = false;
+    if (pq_error) pq_error->clear();
+    const auto fail_pq = [pq_error](const std::string& error) {
+        if (pq_error) *pq_error = error;
+        return TransactionError::INVALID_PSBT;
+    };
     // Evaluated before cs_wallet so the lock order stays cs_main -> cs_wallet.
     // No PQ signature is produced before the PQ deployment is ACTIVE.
     const bool pq_signing_allowed = sign && IsPqPolicyAllowed();
@@ -2956,23 +2965,58 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
             continue;
         }
 
-        // Get the scriptPubKey to know which ScriptPubKeyMan to use
+        // Get the scriptPubKey to know which ScriptPubKeyMan to use. For a PQ
+        // input, never sign an amount or script supplied only by the PSBT when
+        // the wallet has its own copy of the coin.
         CScript script;
         CTxOut prevout;
-        if (!input.witness_utxo.IsNull()) {
-            prevout = input.witness_utxo;
-            script = input.witness_utxo.scriptPubKey;
-        } else if (input.non_witness_utxo) {
-            if (txin.prevout.n >= input.non_witness_utxo->vout.size()) {
-                return TransactionError::MISSING_INPUTS;
+        bool pq_input = false;
+        const auto wallet_tx = mapWallet.find(txin.prevout.hash);
+        if (wallet_tx != mapWallet.end() && txin.prevout.n < wallet_tx->second.tx->vout.size() &&
+            IsPqWitnessScript(wallet_tx->second.tx->vout[txin.prevout.n].scriptPubKey)) {
+            pq_input = true;
+            prevout = wallet_tx->second.tx->vout[txin.prevout.n];
+            if (input.non_witness_utxo) {
+                if (input.non_witness_utxo->GetHash() != txin.prevout.hash) {
+                    return fail_pq("PQ input non_witness_utxo does not match its outpoint hash");
+                }
+                if (txin.prevout.n >= input.non_witness_utxo->vout.size()) {
+                    return TransactionError::MISSING_INPUTS;
+                }
+                if (input.non_witness_utxo->vout[txin.prevout.n] != prevout) {
+                    return fail_pq("PQ input non_witness_utxo disagrees with the wallet's prevout");
+                }
+            } else if (!input.witness_utxo.IsNull() && input.witness_utxo != prevout) {
+                return fail_pq("PQ input witness_utxo disagrees with the wallet's prevout");
             }
-            prevout = input.non_witness_utxo->vout[txin.prevout.n];
             script = prevout.scriptPubKey;
         } else {
-            // There's no UTXO so we can just skip this now
-            continue;
+            if (!input.witness_utxo.IsNull()) {
+                prevout = input.witness_utxo;
+                script = input.witness_utxo.scriptPubKey;
+            } else if (input.non_witness_utxo) {
+                if (txin.prevout.n >= input.non_witness_utxo->vout.size()) {
+                    return TransactionError::MISSING_INPUTS;
+                }
+                prevout = input.non_witness_utxo->vout[txin.prevout.n];
+                script = prevout.scriptPubKey;
+            } else {
+                // There's no UTXO so we can just skip this now
+                continue;
+            }
+            if (IsPqWitnessScript(script)) {
+                pq_input = true;
+                // A witness_utxo alone cannot authenticate a prevout when the
+                // wallet has no independent transaction record for it.
+                if (!input.non_witness_utxo) {
+                    return fail_pq("PQ input requires a non_witness_utxo when the wallet has no prevout");
+                }
+                if (input.non_witness_utxo->GetHash() != txin.prevout.hash) {
+                    return fail_pq("PQ input non_witness_utxo does not match its outpoint hash");
+                }
+            }
         }
-        if (IsPqWitnessScript(script)) {
+        if (pq_input) {
             if (sign && !pq_signing_allowed) {
                 if (pq_preactive_refused) *pq_preactive_refused = true;
                 continue;
@@ -2980,7 +3024,7 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
             if (sign && !IsLocked()) {
                 CMutableTransaction tx(*psbtx.tx);
                 std::string error;
-                if (!SignPqInput(tx, i, prevout, error)) return TransactionError::INVALID_PSBT;
+                if (!SignPqInput(tx, i, prevout, error)) return fail_pq(error.empty() ? "Unable to sign PQ input" : error);
                 input.witness_utxo = prevout;
                 input.non_witness_utxo.reset();
                 input.final_script_witness = tx.vin[i].scriptWitness;
@@ -3914,8 +3958,33 @@ struct PqOqsSigDeleter {
 };
 using PqOqsSig = std::unique_ptr<OQS_SIG, PqOqsSigDeleter>;
 
+static std::atomic<uint64_t> g_pq_wallet_strong_random_bytes{0};
+
+static void PqWalletStrongRandomBytes(uint8_t* output, size_t size) noexcept
+{
+    size_t offset = 0;
+    while (offset < size) {
+        const int chunk = static_cast<int>(std::min<size_t>(size - offset, std::numeric_limits<int>::max()));
+        GetStrongRandBytes(output + offset, chunk);
+        offset += chunk;
+    }
+    g_pq_wallet_strong_random_bytes.fetch_add(size, std::memory_order_relaxed);
+}
+
+uint64_t PqWalletStrongRandomBytesForTesting()
+{
+    return g_pq_wallet_strong_random_bytes.load(std::memory_order_relaxed);
+}
+
+static void EnsurePqWalletRandomness()
+{
+    static std::once_flag registered;
+    std::call_once(registered, []() { OQS_randombytes_custom_algorithm(&PqWalletStrongRandomBytes); });
+}
+
 static PqOqsSig NewPqWalletSig(const PqProfile& profile)
 {
+    EnsurePqWalletRandomness();
     PqOqsSig sig(OQS_SIG_new(profile.algorithm));
     if (!sig || sig->length_public_key != profile.pubkey_size || sig->length_signature != profile.signature_size) {
         return nullptr;
@@ -4122,6 +4191,13 @@ bool CWallet::SignPqInput(CMutableTransaction& tx, unsigned int input_index, con
     memory_cleanse(secret.data(), secret.size());
     if (!signed_ok) {
         error = "Could not create the PQ signature";
+        return false;
+    }
+    if (m_pq_signature_test_hook) m_pq_signature_test_hook(signature);
+    // Use the same profile verification function as consensus. A fault in the
+    // signing implementation must never be serialized into a wallet witness.
+    if (!profile->verify(sighash.begin(), sighash.size(), signature.data(), signature.size(), it->second.pubkey.data())) {
+        error = "Created PQ signature failed verification";
         return false;
     }
     txin.scriptWitness.stack = {valtype{profile->id}, it->second.pubkey, std::move(signature)};

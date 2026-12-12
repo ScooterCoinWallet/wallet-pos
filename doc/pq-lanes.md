@@ -215,7 +215,14 @@ Before returning a PoW template and again in the PoS template path before
 signing, `CheckPqCapBlock` recounts the completed candidate through the consensus
 helper. A failure returns no template with internal reason `PQ_CAP_INVALID` and
 is retryable by the staker. Count-mode history failure uses
-`PQ_WINDOW_HISTORY_UNAVAILABLE` and is also retryable. After signing,
+`PQ_WINDOW_HISTORY_UNAVAILABLE` and is also retryable. While that history is
+unreadable, `getblocktemplate` and the internal `generateBlocks` helper return
+JSON-RPC `RPC_MISC_ERROR` (code `-1`) with the exact message `PQ cap window history
+unavailable`; other null-template failures retain their existing RPC errors.
+The wallet staker logs the unavailable window, waits its normal staking polling
+interval and retries instead of exiting. Its RAII priority guard restores
+`THREAD_PRIORITY_LOWEST` on every normal, break and early-return exit from the
+signing and template-fill scope, including these retry paths. After signing,
 `CheckPqCoinstakeOutput` runs before PoS publication, covering coinstake outputs
 that did not exist in the dummy template.
 
@@ -339,10 +346,14 @@ timeout 900 test/pq/run.sh \
 ```
 
 Use a fresh workdir for every run. `--profile mldsa44` selects the other profile
-and `--cap count` exercises count-plus-window mode. `--suite all` includes the
-lane suite in the selected `--cap` mode: weight by default, or count with
-`--cap count`. Each `pq_lane_*_test.py` file can also be run directly with the
-harness environment described in the PQ test guide.
+and `--cap count` exercises count-plus-window mode. `--suite lanes` runs all four
+lane files in the selected mode, and `--suite all` includes that same lane run:
+weight by default, or count with `--cap count`. The mempool, miner and fee files
+select their P-node cap from `PQ_CAP`. The relay file applies it to both P and
+its receiver Q, asserts the mode reported by both nodes, and executes its
+count-mode parent/child/over-cap ordering branch in a count run. Each
+`pq_lane_*_test.py` file can also be run directly with the harness environment
+described in the PQ test guide.
 
 Coverage by file:
 
@@ -356,6 +367,13 @@ Coverage by file:
   rejection and atomic CPFP skipping.
 - `pq_lane_fees_test.py`: independent estimates, insufficient history, queue
   statistics, restart persistence and safe legacy-file handling.
+
+In count mode, `--suite cap` (including the cap portion of `--suite all`) runs
+`pq_cap_test.py` and then `pq_staker_retry_test.py`. The latter moves synthetic
+`rev*.dat` files aside, restarts P with `-checklevel=0` so startup verification
+does not hide the runtime read failure, checks the dedicated RPC error and at
+least two real staker retries, then restores the files and requires a staked
+block. Weight-mode cap runs omit this count-window-only test.
 
 ## What this is not
 
@@ -379,10 +397,14 @@ Coverage by file:
 - **No guaranteed block share beyond the PQ maximum.** The two fee markets avoid
   premature fee cut-offs; they do not reserve unused capacity for either class.
 
-### Known performance limitation
+### Bounded oldest-entry lookup
 
-Removing the currently oldest PQ entry can require a scan of `mapTx` to find the
-next oldest timestamp. Many removals of same-second oldest entries can therefore
-be quadratic in the number of scanned entries. The cached queue weight and oldest
-age remain correct, and ordinary `GetPqQueueStats` calls are constant-time. This
-is a known prototype limitation, not a correctness exception.
+The `pq_entry_time` ordered, non-unique multi-index is keyed by `(IsPq(),
+GetTime())`. When `removeUnchecked` removes the cached oldest PQ entry, it starts
+at `equal_range(true).first` and steps once only if that iterator is the entry
+being removed. The lookup therefore visits at most two entries and costs
+O(log n), independently of the number of classical entries or same-second PQ
+entries. `GetPqQueueStats` remains constant-time. When mempool sanity checks are
+enabled, `check()` also verifies that the PQ index range contains exactly the
+PQ entries present in `mapTx` and that its first timestamp equals the cached
+oldest-entry time.

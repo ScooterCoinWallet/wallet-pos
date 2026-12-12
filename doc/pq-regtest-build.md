@@ -203,7 +203,12 @@ history is unreadable, assembly returns no template: consensus requires that
 history even for a classical-only block, and a PoS staker must not sign and
 broadcast a template that patched nodes will reject. This specific failure is
 reported separately to the staker, which waits its normal polling interval and
-retries; other null-template failures retain their existing fatal handling.
+retries; other null-template failures retain their existing fatal handling. An
+RAII guard restores the staker's low thread priority on every exit from the
+signing/template-fill scope, including retry and early-return paths. While the
+window is unreadable, `getblocktemplate` and the internal `generateBlocks` helper
+return JSON-RPC `RPC_MISC_ERROR` (code `-1`) with the exact message `PQ cap window
+history unavailable`; other null-template failures retain their old RPC errors.
 
 `getblockchaininfo` reports these values in `softforks.pqmldsa.pq_cap` as `mode`,
 `weight_limit`, `count_limit`, `window`, and `window_max`.

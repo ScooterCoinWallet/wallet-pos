@@ -101,9 +101,11 @@ every Python suite. The consensus suite starts every P node with the matching
 each regtest datadir, so keep the fresh, separate workdirs shown above when
 changing profiles. Reusing an existing datadir with another profile requires
 `-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
-`--suite all` runs consensus, the cap suite in the default `weight` mode, wallet
-and all five phase-0 suites sequentially for the selected profile. Use
-`--suite consensus`, `--suite cap`, `--suite wallet` or `--suite fas0` for one group.
+`--suite all` runs consensus, the cap suite, all four lane files, wallet and all
+six phase-0 suites sequentially for the selected profile and cap mode. The cap
+mode is `weight` unless `--cap count` is supplied; count mode additionally runs
+the staker-retry test after the cap suite. Use `--suite consensus`, `--suite
+cap`, `--suite lanes`, `--suite wallet` or `--suite fas0` for one group.
 `--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
@@ -124,17 +126,19 @@ pgrep: 0 daemons after wallet
 SUMMARY 47/47 checks passed; exit=0
 SUMMARY 124/124 checks passed; exit=0
 SUMMARY 52/52 checks passed; exit=0
-SUMMARY 35/35 checks passed; exit=0
+SUMMARY 45/45 checks passed; exit=0
+SUMMARY 56/56 checks passed; exit=0
 SUMMARY 524/524 checks passed; exit=0
 pgrep: 0 daemons at run.sh exit
 run.sh suite=all profile=mldsa65 exit=0
 ```
 
-The five phase-0 summaries are, in order, `fas0_policy_test.py`,
-`fas0_exposure_test.py`, `fas0_signing_test.py`, `fas0_cache_test.py` and
-`fas0_integration_test.py`. The integration count includes 220 raw-transaction
-signing checks used by its large-wallet history-cache fixture. All phase-0 files
-also accept direct `run-01 --profile mldsa65|mldsa44` arguments.
+The six phase-0 summaries are, in order, `fas0_policy_test.py`,
+`fas0_exposure_test.py`, `fas0_signing_test.py`, `fas0_cache_test.py`,
+`fas0_deep_chain_test.py` and `fas0_integration_test.py`. The integration count
+includes 220 raw-transaction signing checks used by its large-wallet
+history-cache fixture. All phase-0 files also accept direct `run-01` arguments
+with `--profile mldsa65|mldsa44`.
 
 Logs and node excerpts are below `WORKDIR/SUITE/run/run-01`. Exit 0 requires all
 checks, RPC shutdown and daemon cleanup to pass. Test, isolation or cleanup
@@ -155,9 +159,12 @@ timeout 900 "$P_SOURCE/test/pq/run.sh" \
 ```
 
 Select `--profile mldsa44` for the other profile or `--cap count` for
-count-plus-window mode. `--suite all` includes these lane tests in the selected
-`--cap` mode: weight by default, or count with `--cap count`. The lane files
-cover, respectively: `pq_lane_mempool_test.py` for classification,
+count-plus-window mode. `--suite lanes` runs all four lane files in the selected
+mode, and `--suite all` includes those same four runs: weight by default, or
+count with `--cap count`. The relay test starts both P and Q with the selected
+mode, asserts both nodes' reported `softforks.pqmldsa.pq_cap.mode`, and reaches
+the parent/child/over-cap pre-signature ordering branch in count mode. The lane
+files cover, respectively: `pq_lane_mempool_test.py` for classification,
 RPC accounting, packages, RBF, eviction and reorgs; `pq_lane_relay_test.py` for
 pre-signature ordering, peer byte/in-flight limits, orphan charging and
 class-aware announcements; `pq_lane_miner_test.py` for PoW/PoS fee-market
@@ -184,8 +191,8 @@ timeout 900 "$P_SOURCE/test/pq/run.sh" \
 `--cap-window` and `--cap-window-max` arguments correspond to J1's daemon options
 and select the initial P configuration. The suite restarts P with small limits
 for fast cases, the default 400,000 WU for the default-boundary cases, N=2 and
-N=4 for count cases, and Y=3/X=4 for the window cases. `--suite all` omits a cap
-override and therefore runs this suite in weight mode.
+N=4 for count cases, and Y=3/X=4 for the window cases. `--suite all` uses the
+selected mode in the same way: weight by default, or count with `--cap count`.
 
 Both modes construct and sign native and P2SH-wrapped PQ transactions, submit
 hand-built PoS blocks over loopback, and check the exact J1 reject reason. They
@@ -208,7 +215,18 @@ confirm later. Synthetic mock-time advancement handles an initial empty native
 block without changing node rules. The C++ cap suite separately proves that a
 window-history read failure is retryable by the staker and that a restored undo
 position permits a later template, and that an unknown genesis count terminates
-as zero on a short always-active chain after a simulated restart.
+as zero on a short always-active chain after a simulated restart. The C++ suite
+also covers the RAII guard's low-priority restoration on normal and early scope
+exits.
+
+For `--suite cap --cap count`, `run.sh` next runs `pq_staker_retry_test.py` (also
+as part of `--suite all --cap count`). This node-level test moves the synthetic
+chain's `rev*.dat` files aside, restarts the real wallet staker with
+`-checklevel=0` so startup `VerifyDB` does not reject the fixture first, and
+requires `getblocktemplate` to return code `-1` with `PQ cap window history
+unavailable`. It observes at least two retry log lines without the fatal staker
+exit or a new block, restores the undo files, and requires both a staked block
+and a successful template. Weight-mode runs omit this count-window-only test.
 
 Expected cap summaries are:
 
@@ -217,8 +235,10 @@ Expected cap summaries are:
 | `weight` | 252/252 | 245/245 |
 | `count` | 300/300 | 300/300 |
 
-The ML-DSA-44 weight run has fewer later confirmation checks because its native
-assembler block holds two smaller spends; ML-DSA-65 holds one under the test cap.
+These rows are for `pq_cap_test.py`; the separate count-only staker-retry run
+has 51/51 checks. The ML-DSA-44 weight run has fewer later confirmation checks
+because its native assembler block holds two smaller spends; ML-DSA-65 holds
+one under the test cap.
 
 PoS ordering is intentional and unchanged: a native PQ output in a PoS coinbase
 is rejected by the older `CheckFirstCoinstakeOutput` rule as `bad-cb-missing` on

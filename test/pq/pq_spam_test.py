@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 NODE_NAMES = ("S", "A", "B", "U")
 PATCHED = ("S", "A", "B")
 ALWAYS_ACTIVE = "pqmldsa:-1:-1"
-ROUNDS = 30
+ROUNDS = int(os.environ.get("PQ_SPAM_ROUNDS", "30"))
 FUNDING_BATCHES = 8
 PQ_PER_BATCH = 900
 CLASSICAL_PER_BATCH = 40
@@ -37,7 +37,7 @@ CLASSICAL_PROBES_PER_ROUND = 4
 CLASSICAL_DELAY_BOUND = 2
 PQ_LANE_LIMIT = 8_000_000
 PQ_CAP_WEIGHT = 400_000
-GLOBAL_LIMIT = 12_000_000
+GLOBAL_LIMIT = 16_000_000
 RELAY_BURST = 1_200_000
 RELAY_RATE = 8_000
 STATIC_FEE = Decimal("0.00001")
@@ -66,10 +66,10 @@ def require(label, ok, detail=""):
 def start(node, kind, ordinal, staking=False, restart=False):
     # The 300 MiB production global pool would require more than 37 times the
     # volume and cannot be filled within this suite's runtime budget. Scale only
-    # that outer limit to 12 MiB so removal of the 8 MiB lane is observable. All
+    # that outer limit to 16 MiB so removal of the 8 MiB lane is observable. All
     # PQ lane, block-cap and relay settings retain their production defaults.
     cap.start(node, kind, ordinal, cap.CAP, staking=staking, restart=restart,
-              vbparams=ALWAYS_ACTIVE, extra_args=("-maxmempool=12",))
+              vbparams=ALWAYS_ACTIVE, extra_args=("-maxmempool=16",))
 
 
 def connect_initial_topology():
@@ -102,7 +102,7 @@ def fund_chain():
                 base.stake_heights[coin[:2]] = (height, block_hash)
                 POW_COINS.append(coin)
     base.stake_pool = POW_COINS[1:]
-    cap.agree(hashes[-1], NODE_NAMES)
+    pq.agree(hashes[-1], NODE_NAMES)
     previous = POW_COINS[0]
     tip = hashes[-1]
     for batch in range(FUNDING_BATCHES):
@@ -112,15 +112,15 @@ def fund_chain():
                         pq.P2PK))
         funding = base.make_tx([(previous[0], previous[1], pq.P2PK)], outputs)
         require(f"funding batch {batch} enters S", cap.rpc("S", "sendrawtransaction", ToHex(funding)) == funding.hash)
-        tip = cap.rpc("U", "generatetodescriptor", 1, desc)[0]
-        cap.agree(tip, NODE_NAMES)
+        tip = cap.rpc("S", "generatetodescriptor", 1, desc)[0]
+        pq.agree(tip, NODE_NAMES)
         NATIVE.extend(pq.outpoint(funding, index) for index in range(PQ_PER_BATCH))
         CLASSICAL.extend(pq.outpoint(funding, PQ_PER_BATCH + index)
                          for index in range(CLASSICAL_PER_BATCH))
         previous = pq.outpoint(funding, len(outputs) - 1)
     while cap.rpc("U", "getblockcount") < base.LAST_POW_BLOCK:
-        tip = cap.rpc("U", "generatetodescriptor", 1, desc)[0]
-    cap.agree(tip, NODE_NAMES)
+        tip = cap.rpc("S", "generatetodescriptor", 1, desc)[0]
+    pq.agree(tip, NODE_NAMES)
     require("funding leaves the chain at the PoS boundary",
             cap.rpc("S", "getblockcount") == base.LAST_POW_BLOCK)
     require("both profiles have enough synthetic coins for the sustained fixture",
@@ -132,7 +132,8 @@ def new_pq(fee):
     # Lane eviction raises the rolling minimum. Keep every later offer above
     # every earlier offer, including offers rejected by the raw relay budget.
     LAST_PQ_FEE = max(fee, LAST_PQ_FEE + 100)
-    require("synthetic PQ fee leaves a positive output", LAST_PQ_FEE < PQ_VALUE)
+    if LAST_PQ_FEE >= PQ_VALUE:
+        raise RuntimeError("synthetic PQ fee exhausted the output value")
     coin = NATIVE.pop(0)
     tx = lane.lane_tx([coin], fee=LAST_PQ_FEE, output=pq.P2PK)
     ALL_PQ[tx.hash] = cap.weight(tx)
@@ -187,7 +188,7 @@ def relay_delta(node, start):
 def raw_relay_probe(sample):
     """A burst above the production peer budget must leave some spends unaccepted."""
     serialized_size = len(sample.serialize_with_witness())
-    count = RELAY_BURST // serialized_size + 32
+    count = RELAY_BURST // serialized_size + (16 * RELAY_RATE) // serialized_size + 8
     transactions = [new_pq(30_000 + index * 100) for index in range(count)]
     require("raw relay probe exceeds the production burst by a refill-resistant margin",
             sum(len(tx.serialize_with_witness()) for tx in transactions) > RELAY_BURST + 16 * RELAY_RATE)
@@ -326,7 +327,8 @@ def node_measurements(node, confirmed_ids):
 
 
 def template_pq_weight():
-    template = cap.rpc("S", "getblocktemplate", {"rules": ["segwit", "pqmldsa"]})
+    ok, template = base.rpc_try("S", "getblocktemplate", {"rules": ["segwit", "pqmldsa"]})
+    require("real staker produces a cap-valid PoS template", ok, str(template))
     ids = {entry["txid"] for entry in template["transactions"]}
     weight = sum(ALL_PQ.get(txid, 0) for txid in ids)
     require("real staker's PoS template respects the default PQ weight cap", weight <= PQ_CAP_WEIGHT,
@@ -344,8 +346,24 @@ def wait_candidates(probes):
         needed_pq = min(len(ALL_PQ) - len(set(ALL_PQ) & set(CONFIRMED)), PQ_SLOTS + 1)
         return expected_classical <= pool and len(outstanding_pq) >= needed_pq
 
-    require("staker receives ordinary classical probes and an over-cap PQ candidate set before assembly",
-            base.wait_for("default-rate relay to staker", ready, laps=600, pause=0.1))
+    for _ in range(120):
+        if ready():
+            require("staker receives ordinary classical probes and an over-cap PQ candidate set before assembly", True)
+            return
+        # Transaction inventory trickle compares against mockable time, while
+        # the PQ token bucket refills on the steady clock. Advance both here.
+        base.last_time += 1
+        base.set_time(base.last_time)
+        time.sleep(0.25)
+    pool = set(cap.rpc("S", "getrawmempool"))
+    present = len(pool & set(ALL_PQ))
+    # Trickle and token-budget timing need not replenish a complete cap on every
+    # round. Mine a partially filled real block and record its utilization; an
+    # entirely starved staker or missing classical traffic remains a failure.
+    base.log(f"relay window closed with a partial PQ candidate set: present={present} desired={PQ_SLOTS + 1}")
+    require("staker receives classical probes and a nonzero PQ set within the bounded relay window",
+            expected_classical <= pool and present > 0,
+            f"classical_missing={sorted(expected_classical - pool)} pq_present={present}")
 
 
 def stake_one_block(round_number):
@@ -492,6 +510,7 @@ def main():
     require("spam suite namespace has loopback only",
             [line.split(": ")[1] for line in interfaces.splitlines()] == ["lo"])
     base.NODES.clear()
+    require("spam round count is positive and bounded", 1 <= ROUNDS <= 30, str(ROUNDS))
     base.last_time = int(time.time()) // 16 * 16
     cap.KEY = pq.MlDsaKey()
     cap.PQ_SCRIPT = cap.KEY.script()

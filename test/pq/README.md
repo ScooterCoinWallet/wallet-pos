@@ -308,10 +308,12 @@ The `fas0` group contains:
    warnings.
 3. `fas0_signing_test.py` (52 checks): funded/unfunded message signing, opt-in,
    persistent markers, export warnings and staking-only authorization.
-4. `fas0_cache_test.py` (35 checks): import-driven cache invalidation,
+4. `fas0_cache_test.py` (45 checks): import-driven cache invalidation,
    child-before-parent insertion, unfunded message-signed sweep destinations,
    partial/watch-only bare-multisig reveals and receive warnings.
-5. `fas0_integration_test.py` (524 checks): two stakes on one reused key,
+5. `fas0_deep_chain_test.py` (56 checks): bounded child-first import of a
+   30-link chain, with incremental exposure matching a full rebuild.
+6. `fas0_integration_test.py` (524 checks): two stakes on one reused key,
    cross-form funded-key signing, `message_signed` inventory and receive
    warnings, sibling reveals from unspent public-key scripts, used-output sweep
    with keypool-invariant dry runs, and 220 incremental inserts followed by

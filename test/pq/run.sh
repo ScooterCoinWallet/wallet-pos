@@ -25,7 +25,7 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|cap|lanes|wallet|fas0|pqwallet|all] [--profile mldsa65|mldsa44]
+              [--suite consensus|cap|lanes|wallet|fas0|pqwallet|readiness|all] [--profile mldsa65|mldsa44]
               [--cap weight|count] [--cap-weight WU] [--cap-count N]
               [--cap-window Y] [--cap-window-max X]
               [--build-dir HARNESS_BUILD]
@@ -58,7 +58,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
-[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == pqwallet || $suite == all ]] || usage
+[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == pqwallet || $suite == readiness || $suite == all ]] || usage
 [[ $profile == mldsa65 || $profile == mldsa44 ]] || usage
 [[ $cap == weight || $cap == count ]] || usage
 [[ ! -e $workdir ]] || { echo "workdir must be fresh: $workdir" >&2; exit 2; }
@@ -173,6 +173,11 @@ if [[ $suite == pqwallet || $suite == all ]]; then
     run_suite pqwallet_preactive pq_preactive_test.py || status=$?
     run_suite pqwallet_spend pq_wallet_spend_test.py || status=$?
     run_suite pqwallet_migration pq_migration_test.py || status=$?
+fi
+if [[ $suite == readiness || $suite == all ]]; then
+    run_suite readiness_e2e pq_e2e_test.py || status=$?
+    run_suite readiness_spam pq_spam_test.py || status=$?
+    run_suite readiness_staker_mix pq_staker_mix_test.py || status=$?
 fi
 check_interfaces "at run.sh exit" || status=1
 check_daemons "at run.sh exit" || status=1

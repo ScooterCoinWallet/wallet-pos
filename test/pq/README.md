@@ -89,10 +89,10 @@ reporting each digest match and ACVP vector count.
 ## One command
 
 ```bash
-timeout 900 "$P_SOURCE/test/pq/run.sh" \
+timeout 5400 "$P_SOURCE/test/pq/run.sh" \
     --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
     --suite all --profile mldsa65 --build-dir "$PQ_WORK/harness" --workdir "$PQ_WORK/run-65-01"
-timeout 900 "$P_SOURCE/test/pq/run.sh" \
+timeout 5400 "$P_SOURCE/test/pq/run.sh" \
     --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
     --suite all --profile mldsa44 --build-dir "$PQ_WORK/harness" --workdir "$PQ_WORK/run-44-01"
 ```
@@ -104,11 +104,14 @@ each regtest datadir, so keep the fresh, separate workdirs shown above when
 changing profiles. Reusing an existing datadir with another profile requires
 `-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
 `--suite all` runs consensus, the cap suite, all four lane files, wallet, all
-six phase-0 suites and all four PQ-wallet suites sequentially for the selected
-profile and cap mode. The cap mode is `weight` unless `--cap count` is supplied;
-count mode additionally runs the staker-retry test after the cap suite. Use
-`--suite consensus`, `--suite cap`, `--suite lanes`, `--suite wallet`, `--suite
-fas0` or `--suite pqwallet` for one group.
+six phase-0 suites, all four PQ-wallet suites and the three readiness suites
+sequentially for the selected profile and cap mode. The cap mode is `weight`
+unless `--cap count` is supplied; count mode additionally runs the staker-retry
+test after the cap suite. Use `--suite consensus`, `--suite cap`, `--suite
+lanes`, `--suite wallet`, `--suite fas0`, `--suite pqwallet` or `--suite
+readiness` for one group. The end-to-end and spam readiness suites require
+weight mode, so use the default weight mode for `--suite readiness` and
+`--suite all`; run the cap and lane groups separately for count mode.
 `--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
@@ -363,6 +366,38 @@ Select `mldsa44` and another fresh workdir for the second profile. `--suite all`
 includes these four runs after the phase-0 group. The full operator interface,
 error strings, GUI limitation and unit-test commands are in
 [PQ wallet on isolated regtest](../../doc/pq-wallet.md).
+
+## Readiness coverage
+
+The `readiness` group runs, in order:
+
+1. `pq_e2e_test.py`: DEFINED-to-ACTIVE deployment, pre-ACTIVE refusals, guided
+   migration, multi-input and mixed-input wallet spends, an exact 400,000-PQ-WU
+   block from the real staker, reorg and reactivation across the activation
+   boundary, fresh U/P synchronization including side-branch history,
+   `-reindex-chainstate`, and encrypted backup/restore on a fresh node.
+2. `pq_spam_test.py`: thirty blocks of faster-than-cap PQ injection with the
+   default 8 MiB lane and 400,000 WU cap, classical confirmation probes,
+   class-specific eviction and rolling fees, relay backpressure, and RSS data.
+   It uses a 16 MiB outer mempool to make the class limit the binding constraint.
+3. `pq_staker_mix_test.py`: an unpatched staker directly offered valid and
+   over-cap PQ spends, exact/one-over cap branches, patched empty and filled PoS
+   templates, and convergence among two patched stakers and U.
+
+Run the group with the common P/U and harness arguments:
+
+```bash
+timeout 3600 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite readiness --profile mldsa65 --build-dir "$PQ_WORK/harness" \
+    --workdir "$PQ_WORK/readiness-65"
+```
+
+Select `mldsa44` and another fresh workdir for the second profile. The first two
+suites are weight-mode only; the staker-mix suite also supports `--cap count`.
+`PQ_SPAM_ROUNDS` can reduce the spam run for diagnosis, but acceptance requires
+its default of 30 rounds. The full acceptance-item-to-test map is in
+[ACCEPTANCE.md](ACCEPTANCE.md).
 
 ## Isolation
 

@@ -1291,8 +1291,10 @@ static UniValue sendmany(const JSONRPCRequest& request)
     std::string strFailReason;
     CTransactionRef tx;
     bool fCreated = pwallet->CreateTransaction(*locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strFailReason, coin_control);
-    if (!fCreated)
-        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, strFailReason);
+    if (!fCreated) {
+        // The pre-ACTIVE PQ refusal is a wallet policy error, not a funding shortfall.
+        throw JSONRPCError(strFailReason == PQ_PREACTIVE_OUTPUT_ERROR ? RPC_WALLET_ERROR : RPC_WALLET_INSUFFICIENT_FUNDS, strFailReason);
+    }
     pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */);
     return tx->GetHash().GetHex();
 }

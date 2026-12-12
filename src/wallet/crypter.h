@@ -112,4 +112,10 @@ bool EncryptSecret(const CKeyingMaterial& vMasterKey, const CKeyingMaterial &vch
 bool DecryptSecret(const CKeyingMaterial& vMasterKey, const std::vector<unsigned char>& vchCiphertext, const uint256& nIV, CKeyingMaterial& vchPlaintext);
 bool DecryptKey(const CKeyingMaterial& vMasterKey, const std::vector<unsigned char>& vchCryptedSecret, const CPubKey& vchPubKey, CKey& key);
 
+//! PQ public keys are too large for CPubKey; use their double-SHA256 as the IV.
+bool EncryptPqSecret(const CKeyingMaterial& master_key, const CPrivKey& secret,
+                     const std::vector<unsigned char>& pubkey, std::vector<unsigned char>& crypted_secret);
+bool DecryptPqSecret(const CKeyingMaterial& master_key, const std::vector<unsigned char>& crypted_secret,
+                     const std::vector<unsigned char>& pubkey, CPrivKey& secret);
+
 #endif // BITCOIN_WALLET_CRYPTER_H

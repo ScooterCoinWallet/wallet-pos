@@ -592,7 +592,14 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK(cs_wallet);
-        if (!m_pq_keys.empty()) return false;
+        std::vector<std::vector<unsigned char>> crypted_pq_secrets;
+        crypted_pq_secrets.reserve(m_pq_keys.size());
+        for (const auto& entry : m_pq_keys) {
+            if (entry.second.secret.empty() || !entry.second.crypted_secret.empty()) return false;
+            std::vector<unsigned char> crypted_secret;
+            if (!EncryptPqSecret(_vMasterKey, entry.second.secret, entry.second.pubkey, crypted_secret)) return false;
+            crypted_pq_secrets.push_back(std::move(crypted_secret));
+        }
         mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(*database);
         if (!encrypted_batch->TxnBegin()) {
@@ -601,6 +608,20 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
             return false;
         }
         encrypted_batch->WriteMasterKey(nMasterKeyMaxID, kMasterKey);
+
+        size_t pq_index = 0;
+        for (const auto& entry : m_pq_keys) {
+            PqWalletKey crypted_key;
+            crypted_key.profile = entry.second.profile;
+            crypted_key.pubkey = entry.second.pubkey;
+            crypted_key.crypted_secret = crypted_pq_secrets[pq_index++];
+            if (!encrypted_batch->WriteCryptedPqKey(crypted_key)) {
+                encrypted_batch->TxnAbort();
+                delete encrypted_batch;
+                encrypted_batch = nullptr;
+                assert(false);
+            }
+        }
 
         for (const auto& spk_man_pair : m_spk_managers) {
             auto spk_man = spk_man_pair.second.get();
@@ -627,6 +648,13 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         delete encrypted_batch;
         encrypted_batch = nullptr;
+
+        pq_index = 0;
+        for (auto& entry : m_pq_keys) {
+            memory_cleanse(entry.second.secret.data(), entry.second.secret.size());
+            entry.second.secret.clear();
+            entry.second.crypted_secret = std::move(crypted_pq_secrets[pq_index++]);
+        }
 
         Lock();
         Unlock(strWalletPassphrase);
@@ -3777,7 +3805,21 @@ bool CWallet::LoadPqKey(PqWalletKey key)
         // records are ML-DSA-44; there are no real wallets containing them.
         key.profile = PQ_PROFILE_ID_MLDSA44;
     }
-    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !ValidPqWalletKey(key)) return false;
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || IsCrypted() ||
+        !key.crypted_secret.empty() || !ValidPqWalletKey(key)) return false;
+    auto script = PqWalletScript(key.profile, key.pubkey);
+    return m_pq_keys.emplace(std::move(script), std::move(key)).second;
+}
+
+bool CWallet::LoadCryptedPqKey(PqWalletKey key)
+{
+    AssertLockHeld(cs_wallet);
+    const PqProfile* profile = GetPqProfile(key.profile);
+    auto sig = profile ? NewPqWalletSig(*profile) : nullptr;
+    const size_t expected_ciphertext_size = sig ? ((sig->length_secret_key / 16) + 1) * 16 : 0;
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !sig ||
+        key.pubkey.size() != profile->pubkey_size || !key.secret.empty() ||
+        key.crypted_secret.size() != expected_ciphertext_size) return false;
     auto script = PqWalletScript(key.profile, key.pubkey);
     return m_pq_keys.emplace(std::move(script), std::move(key)).second;
 }
@@ -3785,13 +3827,29 @@ bool CWallet::LoadPqKey(PqWalletKey key)
 bool CWallet::AddPqKey(PqWalletKey key)
 {
     AssertLockHeld(cs_wallet);
-    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || IsCrypted() ||
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || !ValidPqWalletKey(key)) return false;
     auto script = PqWalletScript(key.profile, key.pubkey);
     auto existing = m_pq_keys.find(script);
-    if (existing != m_pq_keys.end()) return existing->second.secret == key.secret;
-    if (!WalletBatch(*database).WritePqKey(key)) return false;
-    m_pq_keys.emplace(std::move(script), std::move(key));
+    if (existing != m_pq_keys.end()) {
+        CPrivKey existing_secret;
+        std::string error;
+        return GetPqSecret(script, existing_secret, error) && existing_secret == key.secret;
+    }
+    if (IsCrypted()) {
+        if (IsLocked() || m_wallet_unlock_staking_only) return false;
+        PqWalletKey stored;
+        stored.profile = key.profile;
+        stored.pubkey = key.pubkey;
+        if (!EncryptPqSecret(vMasterKey, key.secret, key.pubkey, stored.crypted_secret) ||
+            !WalletBatch(*database).WriteCryptedPqKey(stored)) return false;
+        memory_cleanse(key.secret.data(), key.secret.size());
+        key.secret.clear();
+        m_pq_keys.emplace(std::move(script), std::move(stored));
+    } else {
+        if (!WalletBatch(*database).WritePqKey(key)) return false;
+        m_pq_keys.emplace(std::move(script), std::move(key));
+    }
     MarkDirty();
     return true;
 }
@@ -3825,6 +3883,44 @@ const std::map<CScript, PqWalletKey>& CWallet::GetPqKeys() const
     return m_pq_keys;
 }
 
+bool CWallet::GetPqSecret(const CScript& script, CPrivKey& secret, std::string& error) const
+{
+    AssertLockHeld(cs_wallet);
+    error.clear();
+    if (!secret.empty()) memory_cleanse(secret.data(), secret.size());
+    secret.clear();
+    const auto it = m_pq_keys.find(script);
+    if (it == m_pq_keys.end()) {
+        error = "No PQ key for this output";
+        return false;
+    }
+    if (it->second.crypted_secret.empty()) {
+        if (IsCrypted() || it->second.secret.empty()) {
+            error = "Invalid plaintext PQ key state";
+            return false;
+        }
+        secret = it->second.secret;
+        return true;
+    }
+    if (!IsCrypted() || IsLocked() || m_wallet_unlock_staking_only) {
+        error = "PQ private keys require a full wallet unlock";
+        return false;
+    }
+    if (!DecryptPqSecret(vMasterKey, it->second.crypted_secret, it->second.pubkey, secret)) {
+        error = "Could not decrypt the PQ private key";
+        return false;
+    }
+    PqWalletKey decrypted = it->second;
+    decrypted.secret = secret;
+    if (!ValidPqWalletKey(decrypted)) {
+        memory_cleanse(secret.data(), secret.size());
+        secret.clear();
+        error = "Decrypted PQ private key does not match its public key";
+        return false;
+    }
+    return true;
+}
+
 bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::string& error) const
 {
     AssertLockHeld(cs_wallet);
@@ -3841,6 +3937,8 @@ bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::s
         error = std::string("PQ key profile ") + profile->name + " is not enabled on this chain";
         return false;
     }
+    CPrivKey secret;
+    if (!GetPqSecret(effectiveScript, secret, error)) return false;
     auto sig = NewPqWalletSig(*profile);
     if (!sig) return false;
     const auto bip143 = SignatureHash(effectiveScript, tx, 0, SIGHASH_ALL, prevout.nValue, SigVersion::WITNESS_V0);
@@ -3848,7 +3946,7 @@ bool CWallet::SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::s
     valtype signature(profile->signature_size);
     size_t size = 0;
     if (OQS_SIG_sign(sig.get(), signature.data(), &size, sighash.begin(), sighash.size(),
-                     it->second.secret.data()) != OQS_SUCCESS || size != signature.size()) return false;
+                     secret.data()) != OQS_SUCCESS || size != signature.size()) return false;
     tx.vin.front().scriptWitness.stack = {valtype{profile->id}, it->second.pubkey, std::move(signature)};
     return true;
 }
@@ -3864,8 +3962,21 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
 
     fFirstRunRet = false;
     DBErrors nLoadWalletRet = WalletBatch(*database,"cr+").LoadWallet(this);
-    if (!m_pq_keys.empty() && (IsCrypted() || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS))) {
-        return DBErrors::CORRUPT;
+    if (nLoadWalletRet == DBErrors::LOAD_OK) {
+        bool has_plaintext_pq{false};
+        bool has_crypted_pq{false};
+        for (const auto& entry : m_pq_keys) {
+            has_plaintext_pq |= !entry.second.secret.empty();
+            has_crypted_pq |= !entry.second.crypted_secret.empty();
+        }
+        if ((has_plaintext_pq && has_crypted_pq) || (IsCrypted() && has_plaintext_pq) ||
+            (!IsCrypted() && has_crypted_pq)) {
+            WalletLogPrintf("Invalid or inconsistent PQ key encryption records; refusing to load wallet\n");
+            return DBErrors::PQ_KEY_ENCRYPTION;
+        }
+        if (!m_pq_keys.empty() && IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+            return DBErrors::CORRUPT;
+        }
     }
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
@@ -4599,6 +4710,10 @@ std::shared_ptr<CWallet> CWallet::CreateWalletFromFile(interfaces::Chain& chain,
     std::shared_ptr<CWallet> walletInstance(new CWallet(&chain, location, WalletDatabase::Create(location.GetPath())), ReleaseWallet);
     DBErrors nLoadWalletRet = walletInstance->LoadWallet(fFirstRun);
     if (nLoadWalletRet != DBErrors::LOAD_OK) {
+        if (nLoadWalletRet == DBErrors::PQ_KEY_ENCRYPTION) {
+            error = strprintf(_("Error loading %s: invalid or inconsistent PQ key encryption records").translated, walletFile);
+            return nullptr;
+        }
         if (nLoadWalletRet == DBErrors::CORRUPT) {
             error = strprintf(_("Error loading %s: Wallet corrupted").translated, walletFile);
             return nullptr;
@@ -5054,6 +5169,7 @@ bool CWallet::Lock()
 
     {
         LOCK(cs_wallet);
+        memory_cleanse(vMasterKey.data(), vMasterKey.size());
         vMasterKey.clear();
     }
 
@@ -5070,6 +5186,28 @@ bool CWallet::Unlock(const CKeyingMaterial& vMasterKeyIn, bool accept_no_keys)
                 return false;
             }
         }
+        bool pq_key_pass = false;
+        bool pq_key_fail = false;
+        for (const auto& entry : m_pq_keys) {
+            if (entry.second.crypted_secret.empty()) {
+                // An encrypted wallet must never retain a plaintext PQ secret.
+                if (!entry.second.secret.empty()) return false;
+                continue;
+            }
+            CPrivKey secret;
+            PqWalletKey decrypted = entry.second;
+            decrypted.secret = secret;
+            if (!DecryptPqSecret(vMasterKeyIn, entry.second.crypted_secret, entry.second.pubkey, decrypted.secret) ||
+                !ValidPqWalletKey(decrypted)) {
+                pq_key_fail = true;
+                break;
+            }
+            pq_key_pass = true;
+        }
+        if (pq_key_pass && pq_key_fail) {
+            throw std::runtime_error("Error unlocking wallet: some PQ keys decrypt but not all. Your wallet file may be corrupt.");
+        }
+        if (pq_key_fail) return false;
         vMasterKey = vMasterKeyIn;
     }
     NotifyStatusChanged(this);

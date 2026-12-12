@@ -136,3 +136,27 @@ bool DecryptKey(const CKeyingMaterial& vMasterKey, const std::vector<unsigned ch
     key.Set(vchSecret.begin(), vchSecret.end(), vchPubKey.IsCompressed());
     return key.VerifyPubKey(vchPubKey);
 }
+
+bool EncryptPqSecret(const CKeyingMaterial& master_key, const CPrivKey& secret,
+                     const std::vector<unsigned char>& pubkey, std::vector<unsigned char>& crypted_secret)
+{
+    crypted_secret.clear();
+    if (master_key.size() != WALLET_CRYPTO_KEY_SIZE || secret.empty() || pubkey.empty()) return false;
+    CKeyingMaterial plaintext(secret.begin(), secret.end());
+    const bool result = EncryptSecret(master_key, plaintext, Hash(pubkey.begin(), pubkey.end()), crypted_secret);
+    memory_cleanse(plaintext.data(), plaintext.size());
+    return result;
+}
+
+bool DecryptPqSecret(const CKeyingMaterial& master_key, const std::vector<unsigned char>& crypted_secret,
+                     const std::vector<unsigned char>& pubkey, CPrivKey& secret)
+{
+    if (!secret.empty()) memory_cleanse(secret.data(), secret.size());
+    secret.clear();
+    if (master_key.size() != WALLET_CRYPTO_KEY_SIZE || crypted_secret.empty() || pubkey.empty()) return false;
+    CKeyingMaterial plaintext;
+    const bool decrypted = DecryptSecret(master_key, crypted_secret, Hash(pubkey.begin(), pubkey.end()), plaintext);
+    if (decrypted) secret.assign(plaintext.begin(), plaintext.end());
+    memory_cleanse(plaintext.data(), plaintext.size());
+    return decrypted;
+}

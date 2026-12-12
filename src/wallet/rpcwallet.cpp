@@ -605,15 +605,24 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
     RPCHelpMan{"getnewpqaddress", "\nCreate a synthetic address for the chain's enabled PQ witness profile on isolated regtest.", {},
         RPCResult{RPCResult::Type::OBJ, "", "",
             {{RPCResult::Type::STR, "address", "The new witness v1 address."},
-             {RPCResult::Type::STR, "pq_profile", "The enabled profile used for the key and program."}}},
+             {RPCResult::Type::STR, "pq_profile", "The enabled profile used for the key and program."},
+             {RPCResult::Type::BOOL, "backup_required", "Always true: a new wallet backup is required after creating this key."},
+             {RPCResult::Type::STR, "warning", "PQ keys are not covered by the HD seed or by older backups."}}},
         RPCExamples{""}}.Check(request);
 
+    wallet->BlockUntilSyncedToCurrentChain();
+    auto chain_lock = wallet->chain().lock();
     LOCK(wallet->cs_wallet);
     CTxDestination dest;
-    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || wallet->IsCrypted() ||
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST ||
         wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "PQ keys require an unencrypted private-key regtest wallet");
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ keys require a private-key regtest wallet");
     }
+    if (!IsPqMldsaActive()) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "Refusing to create a PQ output before the PQ deployment is ACTIVE: such an output is anyone-can-spend at consensus level");
+    }
+    EnsureWalletIsUnlocked(wallet.get());
     if (!wallet->GeneratePqAddress(dest)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Could not create and save a key for the enabled PQ profile");
     }
@@ -625,6 +634,8 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
     UniValue result(UniValue::VOBJ);
     result.pushKV("address", EncodeDestination(dest));
     result.pushKV("pq_profile", profile->name);
+    result.pushKV("backup_required", true);
+    result.pushKV("warning", "PQ keys are not derived from the HD seed; a backup taken before this key was created does not contain it.");
     return result;
 }
 
@@ -645,9 +656,10 @@ static UniValue spendpqoutput(const JSONRPCRequest& request)
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !IsPqMldsaActive()) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet payments require ACTIVE");
     }
-    if (wallet->IsCrypted() || !wallet->GetBroadcastTransactions() || wallet->m_wallet_unlock_staking_only) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "PQ spending requires an unlocked regtest wallet with broadcasting enabled");
+    if (!wallet->GetBroadcastTransactions()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ spending requires a regtest wallet with broadcasting enabled");
     }
+    EnsureWalletIsUnlocked(wallet.get());
     const auto index = request.params[1].get_int64();
     if (index < 0 || index > std::numeric_limits<uint32_t>::max()) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid funding output index");

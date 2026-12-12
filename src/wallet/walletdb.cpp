@@ -83,10 +83,21 @@ bool WalletBatch::EraseTx(uint256 hash)
 
 static const std::string LEGACY_PQ_KEY_RECORD{"pqkey01"};
 static const std::string PQ_KEY_RECORD{"pqkey02"};
+static const std::string CRYPTED_PQ_KEY_RECORD{"cpqkey"};
 
 bool WalletBatch::WritePqKey(const PqWalletKey& key)
 {
     return WriteIC(std::make_pair(PQ_KEY_RECORD, key.pubkey), std::make_pair(key.profile, key.secret), false);
+}
+
+bool WalletBatch::WriteCryptedPqKey(const PqWalletKey& key)
+{
+    if (!WriteIC(std::make_pair(CRYPTED_PQ_KEY_RECORD, key.pubkey),
+                 std::make_pair(key.profile, std::make_pair(key.pubkey, key.crypted_secret)), false)) {
+        return false;
+    }
+    if (!EraseIC(std::make_pair(PQ_KEY_RECORD, key.pubkey))) return false;
+    return EraseIC(std::make_pair(LEGACY_PQ_KEY_RECORD, key.pubkey));
 }
 
 bool WalletBatch::WriteKeyMetadata(const CKeyMetadata& meta, const CPubKey& pubkey, const bool overwrite)
@@ -226,12 +237,32 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             ssKey >> key.pubkey;
             ssValue >> key.secret;
             // LoadPqKey assigns ML-DSA-44 to these pre-profile records.
-            return ssKey.empty() && ssValue.empty() && pwallet->LoadPqKey(std::move(key));
+            if (!ssKey.empty() || !ssValue.empty() || !pwallet->LoadPqKey(std::move(key))) {
+                strErr = "Invalid plaintext PQ key record, or plaintext PQ key in an encrypted wallet";
+                return false;
+            }
+            return true;
         } else if (strType == PQ_KEY_RECORD) {
             PqWalletKey key;
             ssKey >> key.pubkey;
             ssValue >> key.profile >> key.secret;
-            return ssKey.empty() && ssValue.empty() && pwallet->LoadPqKey(std::move(key));
+            if (!ssKey.empty() || !ssValue.empty() || !pwallet->LoadPqKey(std::move(key))) {
+                strErr = "Invalid or duplicate plaintext PQ key record, or plaintext PQ key in an encrypted wallet";
+                return false;
+            }
+            return true;
+        } else if (strType == CRYPTED_PQ_KEY_RECORD) {
+            PqWalletKey key;
+            std::vector<unsigned char> record_pubkey;
+            ssKey >> record_pubkey;
+            ssValue >> key.profile >> key.pubkey >> key.crypted_secret;
+            if (!ssKey.empty() || !ssValue.empty() || record_pubkey != key.pubkey ||
+                !pwallet->LoadCryptedPqKey(std::move(key))) {
+                strErr = "Invalid or duplicate encrypted PQ key record";
+                return false;
+            }
+            wss.fIsEncrypted = true;
+            return true;
         } else if (strType == DBKeys::TX) {
             uint256 hash;
             ssKey >> hash;
@@ -444,8 +475,8 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 
 bool WalletBatch::IsKeyType(const std::string& strType)
 {
-    return (strType == LEGACY_PQ_KEY_RECORD || strType == PQ_KEY_RECORD || strType == DBKeys::KEY ||
-            strType == DBKeys::MASTER_KEY || strType == DBKeys::CRYPTED_KEY);
+    return (strType == LEGACY_PQ_KEY_RECORD || strType == PQ_KEY_RECORD || strType == CRYPTED_PQ_KEY_RECORD ||
+            strType == DBKeys::KEY || strType == DBKeys::MASTER_KEY || strType == DBKeys::CRYPTED_KEY);
 }
 
 DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
@@ -492,7 +523,8 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
                 // losing keys is considered a catastrophic error, anything else
                 // we assume the user can live with:
                 if (IsKeyType(strType) || strType == DBKeys::DEFAULTKEY) {
-                    result = DBErrors::CORRUPT;
+                    result = (strType == LEGACY_PQ_KEY_RECORD || strType == PQ_KEY_RECORD ||
+                              strType == CRYPTED_PQ_KEY_RECORD) ? DBErrors::PQ_KEY_ENCRYPTION : DBErrors::CORRUPT;
                 } else if (strType == DBKeys::FLAGS) {
                     // reading the wallet flags can only fail if unknown flags are present
                     result = DBErrors::TOO_NEW;

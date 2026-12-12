@@ -1100,8 +1100,11 @@ public:
     bool GeneratePqAddress(CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool AddPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadCryptedPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     const PqWalletKey* GetPqKey(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     const std::map<CScript, PqWalletKey>& GetPqKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Decrypt on demand for one operation. No decrypted PQ secret cache is retained.
+    bool GetPqSecret(const CScript& script, CPrivKey& secret, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool SignPqInput(CMutableTransaction& tx, const CTxOut& prevout, std::string& error) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     DBErrors LoadWallet(bool& fFirstRunRet);
     DBErrors ZapWalletTx(std::vector<CWalletTx>& vWtx);

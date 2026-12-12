@@ -49,7 +49,8 @@ enum class DBErrors
     NONCRITICAL_ERROR,
     TOO_NEW,
     LOAD_FAIL,
-    NEED_REWRITE
+    NEED_REWRITE,
+    PQ_KEY_ENCRYPTION
 };
 
 namespace DBKeys {
@@ -178,6 +179,8 @@ struct PqWalletKey {
     unsigned char profile{0};
     std::vector<unsigned char> pubkey;
     CPrivKey secret;
+    //! Nonempty only for encrypted records; secret remains empty in memory.
+    std::vector<unsigned char> crypted_secret;
 };
 
 class WalletBatch
@@ -228,6 +231,7 @@ public:
     bool EraseTx(uint256 hash);
 
     bool WritePqKey(const PqWalletKey& key);
+    bool WriteCryptedPqKey(const PqWalletKey& key);
     bool WriteKeyMetadata(const CKeyMetadata& meta, const CPubKey& pubkey, const bool overwrite);
     bool WriteKey(const CPubKey& vchPubKey, const CPrivKey& vchPrivKey, const CKeyMetadata &keyMeta);
     bool WriteCryptedKey(const CPubKey& vchPubKey, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata &keyMeta);

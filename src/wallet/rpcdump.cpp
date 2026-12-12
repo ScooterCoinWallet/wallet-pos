@@ -901,7 +901,14 @@ UniValue dumpwallet(const JSONRPCRequest& request)
     for (const auto& entry : pwallet->GetPqKeys()) {
         const PqProfile* profile = GetPqProfile(entry.second.profile);
         if (!profile) throw JSONRPCError(RPC_WALLET_ERROR, "Cannot dump PQ key with unknown profile");
-        auto secret = HexStr(entry.second.secret);
+        CPrivKey secret_bytes;
+        std::string pq_error;
+        if (!pwallet->GetPqSecret(entry.first, secret_bytes, pq_error)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, pq_error.empty() ? "Cannot decrypt PQ key" : pq_error);
+        }
+        auto secret = HexStr(secret_bytes);
+        memory_cleanse(secret_bytes.data(), secret_bytes.size());
+        secret_bytes.clear();
         file << "pq02 " << profile->name << ' ' << HexStr(entry.second.pubkey) << ' ' << secret << '\n';
         memory_cleanse(&secret[0], secret.size());
     }

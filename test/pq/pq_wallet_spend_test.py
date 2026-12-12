@@ -245,7 +245,7 @@ def main():
     require("rejected lying witness PSBT has no final PQ witness",
             "final_scriptwitness" not in lying_decoded["inputs"][0], repr(lying_decoded["inputs"][0]))
 
-    wrong_transaction = bytes.fromhex(rpc("P", "getrawtransaction", automatic["txid"]))
+    wrong_transaction = bytes.fromhex(rpc("P", "gettransaction", automatic["txid"])["hex"])
     wrong_non_witness = replace_psbt_utxo(psbt["psbt"], 0, wrong_transaction)
     message = rpc_error("P", -8, "walletprocesspsbt", wrong_non_witness, True)
     require("PQ PSBT rejects a non_witness_utxo with the wrong outpoint hash",

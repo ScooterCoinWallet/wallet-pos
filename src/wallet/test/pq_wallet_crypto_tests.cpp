@@ -1,0 +1,174 @@
+// Copyright (c) 2026 The ScooterCoin developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <key_io.h>
+#include <script/interpreter.h>
+#include <script/standard.h>
+#include <wallet/crypter.h>
+#include <wallet/test/wallet_test_fixture.h>
+#include <wallet/wallet.h>
+
+#include <boost/test/unit_test.hpp>
+
+extern "C" {
+#include <oqs/sig.h>
+}
+
+struct PqWalletTestingSetup : TestingSetup {
+    NodeContext m_node;
+    std::unique_ptr<interfaces::Chain> m_chain = interfaces::MakeChain(m_node);
+    std::unique_ptr<interfaces::ChainClient> m_chain_client = interfaces::MakeWalletClient(*m_chain, {});
+    CWallet m_wallet;
+    std::unique_ptr<interfaces::Handler> m_chain_notifications_handler;
+
+    PqWalletTestingSetup()
+        : TestingSetup(CBaseChainParams::REGTEST),
+          m_wallet(m_chain.get(), WalletLocation((GetDataDir() / "pq-wallet").string()),
+                   WalletDatabase::Create(GetDataDir() / "pq-wallet"))
+    {
+        bool first_run{false};
+        BOOST_REQUIRE_EQUAL(m_wallet.LoadWallet(first_run), DBErrors::LOAD_OK);
+        m_chain_notifications_handler = m_chain->handleNotifications({&m_wallet, [](CWallet*) {}});
+        m_chain_client->registerRpcs();
+    }
+};
+
+BOOST_FIXTURE_TEST_SUITE(pq_wallet_crypto_tests, PqWalletTestingSetup)
+
+BOOST_AUTO_TEST_CASE(pq_secret_encryption_round_trip)
+{
+    CKeyingMaterial master_key(WALLET_CRYPTO_KEY_SIZE);
+    for (size_t i = 0; i < master_key.size(); ++i) master_key[i] = static_cast<unsigned char>(i + 1);
+    std::vector<unsigned char> pubkey(1952);
+    CPrivKey secret(4032);
+    for (size_t i = 0; i < pubkey.size(); ++i) pubkey[i] = static_cast<unsigned char>((3 * i + 7) & 0xff);
+    for (size_t i = 0; i < secret.size(); ++i) secret[i] = static_cast<unsigned char>((5 * i + 11) & 0xff);
+
+    std::vector<unsigned char> crypted;
+    BOOST_REQUIRE(EncryptPqSecret(master_key, secret, pubkey, crypted));
+    BOOST_CHECK_EQUAL(crypted.size(), secret.size() + 16);
+    CPrivKey decrypted;
+    BOOST_REQUIRE(DecryptPqSecret(master_key, crypted, pubkey, decrypted));
+    BOOST_CHECK(decrypted == secret);
+
+    CKeyingMaterial wrong_key(master_key);
+    wrong_key[0] ^= 1;
+    BOOST_CHECK(!DecryptPqSecret(wrong_key, crypted, pubkey, decrypted) || decrypted != secret);
+    auto wrong_pubkey = pubkey;
+    wrong_pubkey[0] ^= 1;
+    BOOST_CHECK(!DecryptPqSecret(master_key, crypted, wrong_pubkey, decrypted) || decrypted != secret);
+    auto corrupted = crypted;
+    corrupted.back() ^= 1;
+    BOOST_CHECK(!DecryptPqSecret(master_key, corrupted, pubkey, decrypted));
+}
+
+static PqWalletKey MakeStandalonePqKey()
+{
+    const PqProfile* profile = GetPqProfile(PQ_PROFILE_ID_MLDSA65);
+    BOOST_REQUIRE(profile != nullptr);
+    std::unique_ptr<OQS_SIG, decltype(&OQS_SIG_free)> sig(OQS_SIG_new(profile->algorithm), &OQS_SIG_free);
+    BOOST_REQUIRE(sig != nullptr);
+    PqWalletKey key;
+    key.profile = profile->id;
+    key.pubkey.resize(profile->pubkey_size);
+    key.secret.resize(sig->length_secret_key);
+    BOOST_REQUIRE_EQUAL(OQS_SIG_keypair(sig.get(), key.pubkey.data(), key.secret.data()), OQS_SUCCESS);
+    return key;
+}
+
+static CScript GenerateWalletPqKey(CWallet& wallet, CPrivKey& plaintext)
+{
+    CTxDestination destination;
+    {
+        LOCK(wallet.cs_wallet);
+        BOOST_REQUIRE(wallet.GeneratePqAddress(destination));
+        const PqWalletKey* key = wallet.GetPqKey(GetScriptForDestination(destination));
+        BOOST_REQUIRE(key != nullptr);
+        plaintext = key->secret;
+    }
+    return GetScriptForDestination(destination);
+}
+
+BOOST_AUTO_TEST_CASE(encrypted_wallet_lock_unlock_and_staking_only)
+{
+    CPrivKey plaintext;
+    const CScript script = GenerateWalletPqKey(m_wallet, plaintext);
+    BOOST_REQUIRE(m_wallet.EncryptWallet("synthetic-passphrase"));
+    BOOST_CHECK(m_wallet.IsCrypted());
+    BOOST_CHECK(m_wallet.IsLocked());
+    {
+        LOCK(m_wallet.cs_wallet);
+        const PqWalletKey* stored = m_wallet.GetPqKey(script);
+        BOOST_REQUIRE(stored != nullptr);
+        BOOST_CHECK(stored->secret.empty());
+        BOOST_CHECK(!stored->crypted_secret.empty());
+        CPrivKey secret;
+        std::string error;
+        BOOST_CHECK(!m_wallet.GetPqSecret(script, secret, error));
+        BOOST_CHECK(secret.empty());
+    }
+    BOOST_CHECK(!m_wallet.Unlock("wrong-synthetic-passphrase"));
+    BOOST_REQUIRE(m_wallet.Unlock("synthetic-passphrase"));
+    {
+        LOCK(m_wallet.cs_wallet);
+        CPrivKey secret;
+        std::string error;
+        BOOST_REQUIRE(m_wallet.GetPqSecret(script, secret, error));
+        BOOST_CHECK(secret == plaintext);
+    }
+    m_wallet.m_wallet_unlock_staking_only = true;
+    {
+        LOCK(m_wallet.cs_wallet);
+        CPrivKey secret;
+        std::string error;
+        BOOST_CHECK(!m_wallet.GetPqSecret(script, secret, error));
+        BOOST_CHECK(secret.empty());
+    }
+    m_wallet.m_wallet_unlock_staking_only = false;
+    BOOST_REQUIRE(m_wallet.ChangeWalletPassphrase("synthetic-passphrase", "new-synthetic-passphrase"));
+    BOOST_REQUIRE(m_wallet.Lock());
+    BOOST_CHECK(!m_wallet.Unlock("synthetic-passphrase"));
+    BOOST_REQUIRE(m_wallet.Unlock("new-synthetic-passphrase"));
+}
+
+BOOST_AUTO_TEST_CASE(unlock_checks_every_crypted_pq_key)
+{
+    CPrivKey plaintext;
+    const CScript script = GenerateWalletPqKey(m_wallet, plaintext);
+    BOOST_REQUIRE(m_wallet.EncryptWallet("synthetic-passphrase"));
+    {
+        LOCK(m_wallet.cs_wallet);
+        PqWalletKey* stored = const_cast<PqWalletKey*>(m_wallet.GetPqKey(script));
+        BOOST_REQUIRE(stored != nullptr && !stored->crypted_secret.empty());
+        stored->crypted_secret.back() ^= 1;
+    }
+    BOOST_CHECK(!m_wallet.Unlock("synthetic-passphrase"));
+    BOOST_CHECK(m_wallet.IsLocked());
+}
+
+BOOST_AUTO_TEST_CASE(encrypted_wallet_rejects_plaintext_pq_record)
+{
+    CPrivKey plaintext;
+    GenerateWalletPqKey(m_wallet, plaintext);
+    PqWalletKey plaintext_record = MakeStandalonePqKey();
+    BOOST_REQUIRE(m_wallet.EncryptWallet("synthetic-passphrase"));
+    LOCK(m_wallet.cs_wallet);
+    BOOST_CHECK(!m_wallet.LoadPqKey(std::move(plaintext_record)));
+}
+
+BOOST_AUTO_TEST_CASE(unencrypted_wallet_rejects_crypted_pq_record_on_load)
+{
+    PqWalletKey crypted_record = MakeStandalonePqKey();
+    CKeyingMaterial master_key(WALLET_CRYPTO_KEY_SIZE, 7);
+    std::vector<unsigned char> crypted_secret;
+    BOOST_REQUIRE(EncryptPqSecret(master_key, crypted_record.secret, crypted_record.pubkey, crypted_secret));
+    memory_cleanse(crypted_record.secret.data(), crypted_record.secret.size());
+    crypted_record.secret.clear();
+    crypted_record.crypted_secret = std::move(crypted_secret);
+    BOOST_REQUIRE(WalletBatch(m_wallet.GetDBHandle()).WriteCryptedPqKey(crypted_record));
+    bool first_run{false};
+    BOOST_CHECK(m_wallet.LoadWallet(first_run) == DBErrors::PQ_KEY_ENCRYPTION);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

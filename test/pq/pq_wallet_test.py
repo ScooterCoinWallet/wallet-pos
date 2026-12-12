@@ -199,17 +199,10 @@ def main():
     require("U does not report the PQ deployment", "pqmldsa" not in rpc("U", "getblockchaininfo")["softforks"])
     pq.deployment("defined")
 
-    created = cli("P", "getnewpqaddress")
-    address = created["address"]
-    require("getnewpqaddress reports the chain's enabled profile",
-            created["pq_profile"] == pq.PROFILE_NAME, repr(created))
-    info = cli("P", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version", "pq_profile"))
-    old = cli("U", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version"))
-    script = info["scriptPubKey"]
-    require("P owns the same v1/32 address that U decodes without ownership",
-            info["ismine"] and not old["ismine"] and old["scriptPubKey"] == script and script.startswith("5120") and len(script) == 68)
-    require("getaddressinfo reports the stored key profile", info["pq_profile"] == pq.PROFILE_NAME, repr(info))
-    cli("U", "getnewpqaddress", expected=89)
+    rejected = cli("P", "getnewpqaddress", expected=4)
+    require("getnewpqaddress refuses to issue anyone-can-spend addresses before ACTIVE",
+            "Refusing to create a PQ output before the PQ deployment is ACTIVE: such an output is anyone-can-spend at consensus level" in rejected,
+            rejected)
 
     def descriptor(pub):
         return rpc("U", "getdescriptorinfo", f"pk({pub})")["descriptor"]
@@ -235,10 +228,7 @@ def main():
 
     tip = wallet_stake("U", "before ACTIVE", owned["U"])
     pq.deployment("started")
-    rejected = cli("P", "sendtoaddress", address, 1, expected=4)
-    require("P refused to fund its PQ address before ACTIVE",
-            "Refusing to create a PQ output before the PQ deployment is ACTIVE" in rejected, rejected)
-    require("P wallet refusal left no pending funding on U or P",
+    require("P pre-ACTIVE refusal left no pending funding on U or P",
             not rpc("P", "getrawmempool") and not rpc("U", "getrawmempool"))
     tip = wallet_stake("P", "before ACTIVE", owned["P"])
     have_signal = bool(rpc("P", "getblock", tip)["version"] & pq.SIGNAL)
@@ -254,6 +244,19 @@ def main():
             for index in range(len(split.vout)):
                 base.stake_heights[(split.hash, index)] = (height, tip)
     pq.deployment("active")
+
+    created = cli("P", "getnewpqaddress")
+    address = created["address"]
+    require("getnewpqaddress reports the chain's enabled profile and backup warning",
+            created["pq_profile"] == pq.PROFILE_NAME and created["backup_required"] is True and
+            "not derived from the HD seed" in created["warning"], repr(created))
+    info = cli("P", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version", "pq_profile"))
+    old = cli("U", "getaddressinfo", address, fields=("ismine", "scriptPubKey", "witness_version"))
+    script = info["scriptPubKey"]
+    require("P owns the same v1/32 address that U decodes without ownership",
+            info["ismine"] and not old["ismine"] and old["scriptPubKey"] == script and script.startswith("5120") and len(script) == 68)
+    require("getaddressinfo reports the stored key profile", info["pq_profile"] == pq.PROFILE_NAME, repr(info))
+    cli("U", "getnewpqaddress", expected=89)
 
     funding = [cli("P", "sendtoaddress", address, amount) for amount in (2, 3, 4)]
     txs = [tx_from_pool("P", txid) for txid in funding]

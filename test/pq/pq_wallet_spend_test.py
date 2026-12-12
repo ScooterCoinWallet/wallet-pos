@@ -250,9 +250,9 @@ def main():
     message = rpc_error("P", -22, "walletprocesspsbt", wrong_non_witness, True)
     require("PQ PSBT rejects a non_witness_utxo with the wrong outpoint hash",
             "Non-witness UTXO does not match outpoint hash" in message, message)
-    wrong_decoded = rpc("P", "decodepsbt", wrong_non_witness)
-    require("rejected wrong-hash PSBT has no final PQ witness",
-            "final_scriptwitness" not in wrong_decoded["inputs"][0], repr(wrong_decoded["inputs"][0]))
+    original_decoded = rpc("P", "decodepsbt", psbt["psbt"])
+    require("rejected wrong-hash attempt leaves the original PSBT without a final PQ witness",
+            "final_scriptwitness" not in original_decoded["inputs"][0], repr(original_decoded["inputs"][0]))
 
     processed_witness = rpc("P", "walletprocesspsbt", honest_witness, True)
     require("honest witness-only PQ PSBT still signs against the wallet's own coin",

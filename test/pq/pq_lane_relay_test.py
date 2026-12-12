@@ -32,6 +32,20 @@ def require(label, ok, detail=""):
         raise RuntimeError(label)
 
 
+def selected_cap():
+    selected = dict(lane.DEFAULT_CAP)
+    if cap.MODE == "count":
+        # Match the mempool lane's rolling-window-safe count configuration.
+        selected = dict(selected, mode="count", window=24, window_max=48)
+    return selected
+
+
+def require_selected_cap(node, selected):
+    active = base.rpc(node, "getblockchaininfo")["softforks"]["pqmldsa"]["pq_cap"]
+    require(f"{node} uses the selected {cap.MODE} cap mode",
+            active["mode"] == cap.MODE == selected["mode"], repr(active))
+
+
 def start_receiver(ordinal, burst, rate):
     port = 29300 + ordinal
     datadir = base.RUN / "Q"
@@ -43,7 +57,7 @@ def start_receiver(ordinal, burst, rate):
     conf = datadir / "scootercoin.conf"
     conf.write_text(f"regtest=1\n[regtest]\nrpcuser=poc\nrpcpassword={cfg['password']}\n")
     conf.chmod(0o600)
-    selected = dict(lane.DEFAULT_CAP)
+    selected = selected_cap()
     if selected["mode"] == "weight":
         # Keep a one-input parent and its one-input orphan child admissible as
         # a package while a three-input invalid-signature spend exercises the cap.
@@ -76,6 +90,7 @@ def start_receiver(ordinal, burst, rate):
             return False
 
     require("Q RPC ready", base.wait_for("Q RPC", ready, laps=120, pause=0.25))
+    require_selected_cap("Q", selected)
     return selected
 
 
@@ -90,6 +105,13 @@ def ping(peer):
             return
 
 
+def wait_for_token_refill(rate, required_bytes):
+    """Wait for new steady-clock tokens, including a scheduling margin."""
+    if required_bytes <= 0 or rate <= 0:
+        raise ValueError("invalid relay token refill request")
+    time.sleep(required_bytes / rate + 0.2)
+
+
 def wait_for_bucket_refill(burst, rate, required_bytes=None):
     """Refill from an empty bucket, independently of mocktime and earlier laps."""
     required = burst if required_bytes is None else required_bytes
@@ -97,7 +119,7 @@ def wait_for_bucket_refill(burst, rate, required_bytes=None):
         raise ValueError("invalid relay bucket refill request")
     # The node refills on its steady clock. Derive the wait from the exact burst
     # and rate passed to it, with a small margin for scheduling overhead.
-    time.sleep(required / rate + 0.2)
+    wait_for_token_refill(rate, required)
 
 
 def wait_relayed(transactions, label):
@@ -259,9 +281,12 @@ def require_rejection_before_scripts(debug, reason, label, expected_relay_charge
 def precheck_ordering_case(sender, receiver_cap, burst, rate):
     """Raw-peer proof for fee and package ordering in both cap modes."""
     # Start from a full bucket regardless of how many laps earlier relays took.
-    # This covers two count-mode parents, the final valid probe and the single
-    # first-pass relay charge made before an over-cap package rejection.
+    # Count mode charges three serialized-size transactions before its final
+    # probe; that probe's classical output makes it one byte larger, so the
+    # derived one-byte refill below is part of the case rather than incidental
+    # signing or RPC delay.
     wait_for_bucket_refill(burst, rate)
+    base.log(f"ORDERING selected cap mode={receiver_cap['mode']} profile={pq.PROFILE_NAME}")
 
     low_fee = lane.lane_tx([cap.NATIVE.pop(0)], fee=0, valid=False, output=pq.P2PK)
     debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
@@ -272,6 +297,7 @@ def precheck_ordering_case(sender, receiver_cap, burst, rate):
                                      "invalid-signature zero-fee PQ spend")
 
     accepted = 0
+    count_charged_bytes = 0
     if receiver_cap["mode"] == "weight":
         over_cap = lane.lane_tx([cap.NATIVE.pop(0), cap.NATIVE.pop(0), cap.NATIVE.pop(0)],
                                 fee=20_000, valid=False, output=pq.P2PK)
@@ -295,8 +321,10 @@ def precheck_ordering_case(sender, receiver_cap, burst, rate):
         ping(sender)
         require("count-ordering second package member enters Q", child.hash in base.rpc("Q", "getrawmempool"))
         accepted += 2
+        count_charged_bytes = len(parent.serialize_with_witness()) + len(child.serialize_with_witness())
 
         over_cap = lane.lane_tx([pq.outpoint(child, 0)], fee=20_000, valid=False)
+        count_charged_bytes += len(over_cap.serialize_with_witness())
         debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
         sender.send("tx", over_cap.serialize_with_witness())
         ping(sender)
@@ -308,6 +336,15 @@ def precheck_ordering_case(sender, receiver_cap, burst, rate):
     # This accepted transaction closes the counter interval across both rejected
     # cases: any hidden verification by either rejection would make a delta > 2.
     final = lane.lane_tx([cap.NATIVE.pop(0)], fee=20_000, output=pq.P2PK)
+    if receiver_cap["mode"] == "count":
+        final_bytes = len(final.serialize_with_witness())
+        required_bytes = count_charged_bytes + final_bytes - burst
+        require("count-ordering budget has the expected one-byte deficit", required_bytes == 1,
+                f"charged={count_charged_bytes} final={final_bytes} burst={burst}")
+        base.log(f"ORDERING count budget profile={pq.PROFILE_NAME} burst={burst} "
+                 f"charged={count_charged_bytes} final={final_bytes} deficit={required_bytes} "
+                 f"rate={rate} wait={required_bytes / rate + 0.2:.6f}s")
+        wait_for_token_refill(rate, required_bytes)
     sender.send("tx", final.serialize_with_witness())
     ping(sender)
     require("valid PQ probe after cheap-check rejections enters Q",
@@ -339,9 +376,10 @@ def main():
     cap.KEY = pq.MlDsaKey()
     cap.PQ_SCRIPT = cap.KEY.script()
     cap.WRAPPED_SCRIPT = pq.p2sh_script(cap.PQ_SCRIPT)
-    cap.CAP = dict(lane.DEFAULT_CAP)
+    cap.CAP = selected_cap()
     lane.start("U", "U", 1)
     lane.start("P", "P", 2)
+    require_selected_cap("P", cap.CAP)
     pq.add_peer("P", "U")
     pq.peers("start", ("U", "P"))
     base.rpc("P", "importprivkey", cap.synthetic_wif(), "synthetic-relay-staker", False)

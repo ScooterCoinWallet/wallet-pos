@@ -263,6 +263,7 @@ BITCOIN_TESTS += \
   wallet/test/wallet_crypto_tests.cpp \
   wallet/test/pq_wallet_crypto_tests.cpp \
   wallet/test/pq_wallet_spend_tests.cpp \
+  wallet/test/pq_migration_tests.cpp \
   wallet/test/coinselector_tests.cpp \
   wallet/test/init_tests.cpp \
   wallet/test/ismine_tests.cpp \

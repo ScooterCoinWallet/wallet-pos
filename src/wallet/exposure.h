@@ -73,6 +73,8 @@ struct ExposureOutput
 
 /** Return every classical key the wallet can associate with an output script. */
 std::set<CKeyID> WalletOutputKeys(const CWallet& wallet, const CScript& script);
+/** Bare multisig is outside stock IsMine; migration may explicitly select it when every key is ours. */
+bool IsWhollyOwnedBareMultisig(const CWallet& wallet, const CScript& script);
 
 /** The single classification routine shared by inventory, sweep and receive warnings. */
 std::set<ExposureClass> ClassifyOutputExposure(const CWallet& wallet, const ExposureHistory& history,

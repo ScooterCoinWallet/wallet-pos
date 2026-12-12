@@ -43,6 +43,8 @@ bool IsPqOutput(const CWallet& wallet, const CScript& script)
     return provider && provider->GetCScript(CScriptID(uint160(solutions[0])), redeem_script) && IsPqWitnessScript(redeem_script);
 }
 
+} // namespace
+
 bool IsWhollyOwnedBareMultisig(const CWallet& wallet, const CScript& script)
 {
     std::vector<std::vector<unsigned char>> solutions;
@@ -52,8 +54,6 @@ bool IsWhollyOwnedBareMultisig(const CWallet& wallet, const CScript& script)
     const auto keys = WalletOutputKeys(wallet, script);
     return !keys.empty() && std::all_of(keys.begin(), keys.end(), [&](const CKeyID& key) { return spk_man->HaveKey(key); });
 }
-
-} // namespace
 
 const char* ExposureClassName(ExposureClass exposure_class)
 {

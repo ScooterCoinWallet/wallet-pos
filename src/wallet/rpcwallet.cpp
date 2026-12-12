@@ -32,6 +32,7 @@
 #include <wallet/coincontrol.h>
 #include <wallet/exposure.h>
 #include <wallet/feebumper.h>
+#include <wallet/migration.h>
 #include <wallet/rpcwallet.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
@@ -219,6 +220,330 @@ static UniValue listexposure(const JSONRPCRequest& request)
         class_results.pushKV(ExposureClassName(exposure_class), summary);
     }
     result.pushKV("classes", class_results);
+    return result;
+}
+
+static void ParsePqMigrationFeeOptions(const UniValue& options, CWallet* wallet, CCoinControl& coin_control)
+{
+    if (options.exists("feeRate")) {
+        coin_control.m_feerate = CFeeRate(AmountFromValue(options["feeRate"]));
+        coin_control.fOverrideFeeRate = true;
+    }
+    if (options.exists("conf_target")) {
+        if (options.exists("feeRate")) throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both conf_target and feeRate");
+        coin_control.m_confirm_target = ParseConfirmTarget(options["conf_target"], wallet->chain().estimateMaxBlocks());
+    }
+    if (options.exists("estimate_mode")) {
+        if (options.exists("feeRate")) throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both estimate_mode and feeRate");
+        if (!FeeModeFromString(options["estimate_mode"].get_str(), coin_control.m_fee_mode)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
+        }
+    }
+}
+
+static UniValue PqMigrationOutputJSON(const ExposureOutput& output, PqProtection protection)
+{
+    return ExposureOutputToJSON(output, protection);
+}
+
+static UniValue PqMigrationGroupJSON(const PqMigrationGroup& group, PqProtection protection)
+{
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("group_id", group.key.GetHex());
+    result.pushKV("key_id", group.key.GetHex());
+    result.pushKV("class", ExposureClassName(group.primary_class));
+    UniValue classes(UniValue::VARR);
+    for (const ExposureClass exposure_class : group.classes) classes.push_back(ExposureClassName(exposure_class));
+    result.pushKV("classes", classes);
+    result.pushKV("value", ValueFromAmount(group.value));
+    result.pushKV("utxo_count", static_cast<int>(group.outputs.size()));
+    result.pushKV("estimated_fee", ValueFromAmount(group.estimated_fee));
+    result.pushKV("estimated_weight", group.estimated_weight);
+    result.pushKV("estimated_vsize", group.estimated_vsize);
+    result.pushKV("fee_lane", "classical");
+    result.pushKV("selected", group.selected);
+    result.pushKV("requires_stake_opt_in", group.primary_class == ExposureClass::STAKE_KEY);
+    result.pushKV("historical_priority", group.historical_priority);
+    result.pushKV("reason", group.reason);
+    result.pushKV("batch_count", static_cast<int>(group.batches.size()));
+    UniValue batches(UniValue::VARR);
+    for (const PqMigrationBatch& batch : group.batches) {
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("utxo_count", static_cast<int>(batch.outputs.size()));
+        entry.pushKV("input_amount", ValueFromAmount(batch.input_amount));
+        entry.pushKV("estimated_fee", ValueFromAmount(batch.fee));
+        entry.pushKV("estimated_weight", batch.estimated_weight);
+        entry.pushKV("estimated_vsize", batch.estimated_vsize);
+        UniValue outputs(UniValue::VARR);
+        for (const ExposureOutput& output : batch.outputs) outputs.push_back(PqMigrationOutputJSON(output, protection));
+        entry.pushKV("outputs", outputs);
+        batches.push_back(entry);
+    }
+    result.pushKV("batches", batches);
+    return result;
+}
+
+static UniValue planpqmigration(const JSONRPCRequest& request)
+{
+    const auto wallet = GetWalletForJSONRPCRequest(request);
+    CWallet* const pwallet = wallet.get();
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    RPCHelpMan{"planpqmigration",
+        "\nBuild a read-only, key-grouped migration plan in the planning study's priority order.\n"
+        "All scripts associated with one classical key are grouped together. Stake keys are listed but not selected without include_stake=true.\n"
+        "Migration spends classical inputs to one new PQ output without classical change, so its fee uses the classical mempool lane.\n"
+        "The dummy planning destination is never persisted; this RPC consumes no keypool or PQ keys and writes no wallet records.\n",
+        {{"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "Planning options",
+            {
+                {"minconf", RPCArg::Type::NUM, "1", "Minimum confirmations required for every output in a key group"},
+                {"include_stake", RPCArg::Type::BOOL, "false", "Mark active stake-key groups as selected"},
+                {"conf_target", RPCArg::Type::NUM, "wallet default", "Classical-lane confirmation target in blocks"},
+                {"estimate_mode", RPCArg::Type::STR, "UNSET", "UNSET, ECONOMICAL or CONSERVATIVE"},
+                {"feeRate", RPCArg::Type::AMOUNT, "wallet default", "Classical-lane fee rate in " + CURRENCY_UNIT + "/kB"},
+            }, "options"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {{RPCResult::Type::ELISION, "", "Ordered key groups, fee estimates and skipped outputs"}}},
+        RPCExamples{HelpExampleCli("planpqmigration", "'{\"include_stake\":false}'")}}.Check(request);
+
+    UniValue options = request.params[0].isNull() ? UniValue(UniValue::VOBJ) : request.params[0];
+    RPCTypeCheckArgument(options, UniValue::VOBJ);
+    RPCTypeCheckObj(options, {
+        {"minconf", UniValueType(UniValue::VNUM)},
+        {"include_stake", UniValueType(UniValue::VBOOL)},
+        {"conf_target", UniValueType(UniValue::VNUM)},
+        {"estimate_mode", UniValueType(UniValue::VSTR)},
+        {"feeRate", UniValueType()},
+    }, true, true);
+    const int min_conf = options.exists("minconf") ? options["minconf"].get_int() : 1;
+    if (min_conf < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "minconf cannot be negative");
+    const bool include_stake = options.exists("include_stake") && options["include_stake"].get_bool();
+    CCoinControl coin_control;
+    coin_control.m_min_depth = min_conf;
+    ParsePqMigrationFeeOptions(options, pwallet, coin_control);
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    auto locked_chain = pwallet->chain().lock();
+    const PqProtection protection = GetWalletPqProtection();
+    LOCK(pwallet->cs_wallet);
+    const PqMigrationPlan plan = BuildPqMigrationPlan(*pwallet, *locked_chain, coin_control, min_conf, include_stake);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("pq_active", plan.pq_active);
+    result.pushKV("pq_protection", PqProtectionName(protection));
+    result.pushKV("include_stake", include_stake);
+    result.pushKV("stake_choice", PqMigrationStakeChoice());
+    result.pushKV("fee_lane", "classical");
+    result.pushKV("fee_reason", "Only PQ outputs are created; classical inputs make this a classical mempool transaction.");
+    result.pushKV("side_effect_free", true);
+    UniValue groups(UniValue::VARR);
+    for (const PqMigrationGroup& group : plan.groups) groups.push_back(PqMigrationGroupJSON(group, protection));
+    result.pushKV("groups", groups);
+    UniValue skipped(UniValue::VARR);
+    for (const PqMigrationSkipped& item : plan.skipped) {
+        UniValue entry(UniValue::VOBJ);
+        if (item.has_key) entry.pushKV("group_id", item.key.GetHex());
+        UniValue classes(UniValue::VARR);
+        for (const ExposureClass exposure_class : item.classes) classes.push_back(ExposureClassName(exposure_class));
+        entry.pushKV("classes", classes);
+        entry.pushKV("value", ValueFromAmount(item.value));
+        entry.pushKV("utxo_count", static_cast<int>(item.outputs.size()));
+        entry.pushKV("reason", item.reason);
+        UniValue outputs(UniValue::VARR);
+        for (const ExposureOutput& output : item.outputs) outputs.push_back(PqMigrationOutputJSON(output, protection));
+        entry.pushKV("outputs", outputs);
+        skipped.push_back(entry);
+    }
+    result.pushKV("skipped", skipped);
+    return result;
+}
+
+static UniValue migratetopq(const JSONRPCRequest& request)
+{
+    const auto wallet = GetWalletForJSONRPCRequest(request);
+    CWallet* const pwallet = wallet.get();
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    RPCHelpMan{"migratetopq",
+        "\nMigrate selected planpqmigration groups to fresh wallet PQ addresses with no classical change.\n"
+        "Every remaining UTXO of each selected key is spent in one transaction, or in standard-weight batches that collectively remain key-complete.\n"
+        "Omitted group_ids selects every group marked selected by the plan. Stake migration requires both include_stake=true and confirm_stake=true.\n"
+        "dry_run returns unsigned transactions with a discarded same-sized PQ destination and has no wallet or mempool side effects.\n" +
+        HELP_REQUIRING_PASSPHRASE,
+        {{"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "Migration options",
+            {
+                {"group_ids", RPCArg::Type::ARR, "all selected groups", "Ordered plan group identifiers", {{"group_id", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "A key hash returned as group_id"}}},
+                {"include_stake", RPCArg::Type::BOOL, "false", "Allow stake-key groups to be selected"},
+                {"confirm_stake", RPCArg::Type::BOOL, "false", "Confirm that migrating stake stops classical staking until PQ-PoS exists"},
+                {"dry_run", RPCArg::Type::BOOL, "false", "Return unsigned templates without creating keys or broadcasting"},
+                {"minconf", RPCArg::Type::NUM, "1", "Minimum confirmations required for every output in a key group"},
+                {"conf_target", RPCArg::Type::NUM, "wallet default", "Classical-lane confirmation target in blocks"},
+                {"estimate_mode", RPCArg::Type::STR, "UNSET", "UNSET, ECONOMICAL or CONSERVATIVE"},
+                {"feeRate", RPCArg::Type::AMOUNT, "wallet default", "Classical-lane fee rate in " + CURRENCY_UNIT + "/kB"},
+            }, "options"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {{RPCResult::Type::ELISION, "", "Broadcast transactions or dry-run templates, fees, lanes and backup warning"}}},
+        RPCExamples{HelpExampleCli("migratetopq", "'{\"dry_run\":true}'")}}.Check(request);
+
+    UniValue options = request.params[0].isNull() ? UniValue(UniValue::VOBJ) : request.params[0];
+    RPCTypeCheckArgument(options, UniValue::VOBJ);
+    RPCTypeCheckObj(options, {
+        {"group_ids", UniValueType(UniValue::VARR)},
+        {"include_stake", UniValueType(UniValue::VBOOL)},
+        {"confirm_stake", UniValueType(UniValue::VBOOL)},
+        {"dry_run", UniValueType(UniValue::VBOOL)},
+        {"minconf", UniValueType(UniValue::VNUM)},
+        {"conf_target", UniValueType(UniValue::VNUM)},
+        {"estimate_mode", UniValueType(UniValue::VSTR)},
+        {"feeRate", UniValueType()},
+    }, true, true);
+    const int min_conf = options.exists("minconf") ? options["minconf"].get_int() : 1;
+    if (min_conf < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "minconf cannot be negative");
+    const bool include_stake = options.exists("include_stake") && options["include_stake"].get_bool();
+    const bool confirm_stake = options.exists("confirm_stake") && options["confirm_stake"].get_bool();
+    const bool dry_run = options.exists("dry_run") && options["dry_run"].get_bool();
+    std::set<std::string> requested_ids;
+    if (options.exists("group_ids")) {
+        for (const UniValue& id : options["group_ids"].getValues()) {
+            RPCTypeCheckArgument(id, UniValue::VSTR);
+            requested_ids.insert(id.get_str());
+        }
+        if (requested_ids.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "group_ids must not be empty");
+    }
+    CCoinControl coin_control;
+    coin_control.m_min_depth = min_conf;
+    ParsePqMigrationFeeOptions(options, pwallet, coin_control);
+
+    if (Params().NetworkIDString() != CBaseChainParams::REGTEST || pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ migration requires a private-key regtest wallet");
+    }
+    if (!IsPqPolicyAllowed()) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
+    if (!pwallet->GetBroadcastTransactions() && !dry_run) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ migration requires a regtest wallet with broadcasting enabled");
+    }
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    auto locked_chain = pwallet->chain().lock();
+    LOCK(pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+    const PqMigrationPlan plan = BuildPqMigrationPlan(*pwallet, *locked_chain, coin_control, min_conf, include_stake);
+    std::vector<const PqMigrationGroup*> selected;
+    bool stake_selected = false;
+    for (const PqMigrationGroup& group : plan.groups) {
+        if (!requested_ids.empty() && !requested_ids.count(group.key.GetHex())) continue;
+        if (!group.selected) {
+            if (requested_ids.count(group.key.GetHex()) && group.primary_class == ExposureClass::STAKE_KEY) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "Stake-key migration requires include_stake=true and confirm_stake=true");
+            }
+            continue;
+        }
+        selected.push_back(&group);
+        stake_selected |= group.primary_class == ExposureClass::STAKE_KEY;
+    }
+    if (!requested_ids.empty() && selected.size() != requested_ids.size()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "A requested group_id is missing, already migrated, or currently not spendable");
+    }
+    if (selected.empty()) throw JSONRPCError(RPC_WALLET_ERROR, "No migration groups selected");
+    if (stake_selected && (!include_stake || !confirm_stake)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Stake-key migration requires include_stake=true and confirm_stake=true; " + std::string(PqMigrationStakeChoice()));
+    }
+
+    UniValue transactions(UniValue::VARR);
+    UniValue new_addresses(UniValue::VARR);
+    UniValue covered_groups(UniValue::VARR);
+    std::set<COutPoint> already_selected;
+    bool stake_migrated = false;
+    for (const PqMigrationGroup* group : selected) {
+        std::vector<ExposureOutput> remaining;
+        for (const ExposureOutput& output : group->outputs) {
+            if (!already_selected.count(output.outpoint)) remaining.push_back(output);
+        }
+        if (remaining.empty()) {
+            covered_groups.push_back(group->key.GetHex());
+            continue;
+        }
+
+        std::vector<PqMigrationBatch> batches;
+        std::string batch_error;
+        if (!BuildPqMigrationBatches(*pwallet, *locked_chain, remaining, PqMigrationDummyDestination(true),
+                                     coin_control, batches, batch_error)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Migration planning failed for " + group->key.GetHex() + ": " + batch_error);
+        }
+        for (size_t batch_index = 0; batch_index < batches.size(); ++batch_index) {
+            const PqMigrationBatch& batch = batches[batch_index];
+            CTxDestination destination = PqMigrationDummyDestination(true);
+            std::string encoded_destination;
+            if (!dry_run) {
+                if (!pwallet->GeneratePqAddress(destination)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Could not generate a fresh PQ migration destination");
+                }
+                encoded_destination = EncodeDestination(destination);
+            }
+            PqMigrationTransaction built;
+            std::string build_error;
+            if (!BuildPqMigrationTransaction(*pwallet, *locked_chain, batch.outputs, destination,
+                                             coin_control, !dry_run, built, build_error)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "Migration transaction creation failed: " + build_error);
+            }
+            if (!IsWalletPqOutput(*pwallet, built.tx->vout[0].scriptPubKey)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "Migration destination is not a wallet PQ output");
+            }
+            if (!dry_run) {
+                std::string broadcast_error;
+                if (!pwallet->CommitTransaction(built.tx, {}, {}, &broadcast_error)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, broadcast_error);
+                }
+                new_addresses.push_back(encoded_destination);
+            }
+
+            UniValue inputs(UniValue::VARR);
+            for (const ExposureOutput& output : batch.outputs) {
+                already_selected.insert(output.outpoint);
+                UniValue input(UniValue::VOBJ);
+                input.pushKV("txid", output.outpoint.hash.GetHex());
+                input.pushKV("vout", static_cast<int>(output.outpoint.n));
+                input.pushKV("amount", ValueFromAmount(output.txout.nValue));
+                inputs.push_back(input);
+            }
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("group_id", group->key.GetHex());
+            entry.pushKV("class", ExposureClassName(group->primary_class));
+            entry.pushKV("batch_index", static_cast<int>(batch_index));
+            entry.pushKV("batch_count", static_cast<int>(batches.size()));
+            entry.pushKV("key_complete", true);
+            entry.pushKV("txid", built.tx->GetHash().GetHex());
+            entry.pushKV("hex", EncodeHexTx(*built.tx, pwallet->chain().rpcSerializationFlags()));
+            entry.pushKV("inputs", inputs);
+            entry.pushKV("input_amount", ValueFromAmount(built.input_amount));
+            entry.pushKV("output_amount", ValueFromAmount(built.tx->vout[0].nValue));
+            entry.pushKV("fee", ValueFromAmount(built.fee));
+            entry.pushKV("fee_lane", "classical");
+            entry.pushKV("mempool_class", "classical");
+            entry.pushKV("pq_class", false);
+            entry.pushKV("estimated_weight", built.estimated_weight);
+            entry.pushKV("estimated_vsize", built.estimated_vsize);
+            entry.pushKV("classical_change", false);
+            entry.pushKV("broadcast", !dry_run);
+            entry.pushKV("backup_required", true);
+            if (dry_run) {
+                entry.pushKV("destination_placeholder", true);
+                entry.pushKV("signed", false);
+            } else {
+                entry.pushKV("destination", encoded_destination);
+                entry.pushKV("signed", true);
+            }
+            transactions.push_back(entry);
+        }
+        stake_migrated |= group->primary_class == ExposureClass::STAKE_KEY;
+    }
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("dry_run", dry_run);
+    result.pushKV("transactions", transactions);
+    result.pushKV("transaction_count", static_cast<int>(transactions.size()));
+    result.pushKV("covered_groups", covered_groups);
+    result.pushKV("new_addresses", new_addresses);
+    result.pushKV("backup_required", true);
+    result.pushKV("warning", "PQ keys are not derived from the HD seed; back up the wallet after migration. Never move confirmed PQ outputs back to classical automatically.");
+    result.pushKV("fee_lane", "classical");
+    result.pushKV("stake_migrated", stake_migrated);
+    result.pushKV("stake_choice", PqMigrationStakeChoice());
     return result;
 }
 
@@ -4933,6 +5258,8 @@ static const CRPCCommand commands[] =
     { "wallet",             "listaddressgroupings",             &listaddressgroupings,          {} },
     { "wallet",             "listexposure",                       &listexposure,                    {"include_outputs","minconf"} },
     { "wallet",             "listlabels",                       &listlabels,                    {"purpose"} },
+    { "wallet",             "planpqmigration",                   &planpqmigration,                {"options"} },
+    { "wallet",             "migratetopq",                       &migratetopq,                    {"options"} },
     { "wallet",             "listlockunspent",                  &listlockunspent,               {} },
     { "wallet",             "listreceivedbyaddress",            &listreceivedbyaddress,         {"minconf","include_empty","include_watchonly","address_filter"} },
     { "wallet",             "listreceivedbylabel",              &listreceivedbylabel,           {"minconf","include_empty","include_watchonly"} },

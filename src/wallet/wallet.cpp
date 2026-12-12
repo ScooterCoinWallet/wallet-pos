@@ -2405,6 +2405,15 @@ void CWallet::AvailableCoins(interfaces::Chain::Lock& locked_chain, std::vector<
 
             isminetype mine = IsMine(wtx.tx->vout[i]);
 
+            // Stock IsMine deliberately excludes bare multisig. An explicitly
+            // selected, wholly owned script is nevertheless spendable by the
+            // guided migration path, which must not leave a participant key's
+            // multisig UTXO behind.
+            if (mine == ISMINE_NO && coinControl && coinControl->HasSelected() &&
+                !coinControl->fAllowOtherInputs && coinControl->IsSelected(COutPoint(entry.first, i)) &&
+                IsWhollyOwnedBareMultisig(*this, wtx.tx->vout[i].scriptPubKey)) {
+                mine = ISMINE_SPENDABLE;
+            }
             if (mine == ISMINE_NO) {
                 continue;
             }

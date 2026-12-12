@@ -155,6 +155,103 @@ def spend_one_pq(node, label):
     return result["txid"], tx
 
 
+BATCHED_UTXOS = 720
+MAX_STANDARD_TX_WEIGHT = 400000
+
+
+def batched_and_shared_phase(tip):
+    """A key whose UTXOs exceed one standard transaction, sharing a 2-of-2 bare multisig with a partner key."""
+    batched_address = rpc("P", "getnewaddress", "migration-batched", "legacy")
+    partner_address = rpc("P", "getnewaddress", "migration-partner", "legacy")
+    batched_pub = rpc("P", "getaddressinfo", batched_address)["pubkey"]
+    partner_pub = rpc("P", "getaddressinfo", partner_address)["pubkey"]
+    shared_script = CScript(bytes.fromhex(rpc("P", "createmultisig", 2, [batched_pub, partner_pub])["redeemScript"]))
+    outputs = [(COIN // 500, script_for("P", batched_address)) for _ in range(BATCHED_UTXOS)]
+    outputs += [(COIN // 2, shared_script), (COIN // 2, script_for("P", partner_address))]
+    unfunded = raw_tx([], outputs)
+    funded = rpc("U", "fundrawtransaction", ToHex(unfunded), {"changePosition": len(outputs)})
+    signed = rpc("U", "signrawtransactionwithwallet", funded["hex"])
+    require("U signs the batched/shared migration fixture", signed["complete"], repr(signed)[:200])
+    fixture_txid = rpc("U", "sendrawtransaction", signed["hex"])
+    base.relay_wait(fixture_txid, "P")
+    tip = confirm(tip, (wallet.tx_from_pool("P", fixture_txid),), "batched-shared-fixture")
+    batched = {(fixture_txid, index) for index in range(BATCHED_UTXOS)}
+    shared = (fixture_txid, BATCHED_UTXOS)
+    partner = (fixture_txid, BATCHED_UTXOS + 1)
+
+    plan = rpc("P", "planpqmigration", {"feeRate": "0.0002"})
+    by_outpoint = {}
+    for group in plan["groups"]:
+        for outpoint in group_outpoints(group):
+            by_outpoint.setdefault(outpoint, []).append(group)
+    batched_groups = by_outpoint.get(min(batched), [])
+    partner_groups = by_outpoint.get(partner, [])
+    require("plan has one group for the batched key and one for its partner",
+            len(batched_groups) == 1 and len(partner_groups) == 1 and
+            batched_groups[0]["group_id"] != partner_groups[0]["group_id"],
+            repr([(group["group_id"], group["utxo_count"], group["batch_count"]) for group in plan["groups"]])[:400])
+    batched_group, partner_group = batched_groups[0], partner_groups[0]
+    batched_id, partner_id = batched_group["group_id"], partner_group["group_id"]
+    log(f"BATCHED plan utxos={batched_group['utxo_count']} batches={batched_group['batch_count']} "
+        f"weights={[batch['estimated_weight'] for batch in batched_group['batches']]}")
+    require("the batched key needs several standard-weight batches",
+            batched_group["batch_count"] >= 2 and batched_group["batch_count"] == len(batched_group["batches"]) and
+            all(batch["estimated_weight"] <= MAX_STANDARD_TX_WEIGHT for batch in batched_group["batches"]))
+    batch_sets = [outpoints(batch["outputs"]) for batch in batched_group["batches"]]
+    require("batches are disjoint and together empty exactly the batched key",
+            sum(len(item) for item in batch_sets) == len(set().union(*batch_sets)) and
+            set().union(*batch_sets) == batched | {shared} and
+            sum(batch["utxo_count"] for batch in batched_group["batches"]) == batched_group["utxo_count"] ==
+            BATCHED_UTXOS + 1)
+    require("shared output is listed in both groups and in shared_outputs as migratable",
+            group_outpoints(partner_group) == {partner, shared} and
+            batched_group["shared_utxo_count"] == 1 and partner_group["shared_utxo_count"] == 1 and
+            batched_group["key_complete"] is True and partner_group["key_complete"] is True and
+            any((item["txid"], item["vout"]) == shared and item["migratable"] is True and
+                set(item["group_ids"]) == {batched_id, partner_id} for item in plan["shared_outputs"]),
+            repr(plan["shared_outputs"])[:400])
+
+    # Selecting only the partner must not move the batched key's shared output.
+    partner_only = rpc("P", "migratetopq", {"group_ids": [partner_id], "dry_run": True, "feeRate": "0.0002"})
+    require("partner-only migration defers the shared output and is marked not key-complete",
+            partner_only["transaction_count"] == 1 and
+            outpoints(partner_only["transactions"][0]["inputs"]) == {partner} and
+            partner_only["transactions"][0]["key_complete"] is False,
+            repr([(entry["group_id"], sorted(outpoints(entry["inputs"]))) for entry in partner_only["transactions"]]))
+    batched_only = rpc("P", "migratetopq", {"group_ids": [batched_id], "dry_run": True, "feeRate": "0.0002"})
+    batched_only_inputs = set().union(*(outpoints(entry["inputs"]) for entry in batched_only["transactions"]))
+    require("batched-only migration also defers the shared output",
+            batched_only_inputs == batched and
+            all(entry["key_complete"] is False for entry in batched_only["transactions"]))
+
+    migrated = rpc("P", "migratetopq", {"group_ids": [batched_id, partner_id], "feeRate": "0.0002"})
+    all_inputs = [outpoint for entry in migrated["transactions"] for outpoint in outpoints(entry["inputs"])]
+    require("joint migration completes and spends every outpoint of both keys exactly once",
+            migrated["complete"] is True and len(all_inputs) == len(set(all_inputs)) and
+            set(all_inputs) == batched | {shared, partner},
+            f"inputs={len(all_inputs)} unique={len(set(all_inputs))}")
+    batch_txs = []
+    for entry in migrated["transactions"]:
+        decoded = rpc("P", "decoderawtransaction", entry["hex"])
+        mempool = rpc("P", "getmempoolentry", entry["txid"])
+        require("each migration batch is standard weight with one PQ output and no classical change",
+                entry["status"] == "committed" and entry["broadcast"] is True and
+                len(decoded["vout"]) == 1 and decoded["vout"][0]["scriptPubKey"]["hex"].startswith("5120") and
+                entry["classical_change"] is False and decoded["weight"] <= MAX_STANDARD_TX_WEIGHT and
+                entry["estimated_vsize"] >= mempool["vsize"] and mempool["pqclass"] is False,
+                f"weight={decoded['weight']} vsize={mempool['vsize']} estimated={entry['estimated_vsize']}")
+        batch_txs.append(wallet.tx_from_pool("P", entry["txid"]))
+    batched_entries = [entry for entry in migrated["transactions"] if entry["group_id"] == batched_id]
+    require("batch metadata matches the executed batches",
+            len(batched_entries) >= 2 and
+            all(entry["batch_count"] == len(batched_entries) for entry in batched_entries) and
+            sorted(entry["batch_index"] for entry in batched_entries) == list(range(len(batched_entries))))
+    tip = confirm(tip, batch_txs, "batched-shared-migration")
+    require("both keys are empty at chain level after the joint migration",
+            all(rpc("P", "gettxout", txid, vout, False) is None for txid, vout in batched | {shared, partner}))
+    return tip
+
+
 def main():
     interfaces = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
     require("migration namespace has loopback only",
@@ -371,6 +468,8 @@ def main():
     tip = confirm(tip, (wallet.tx_from_pool("P", stake_migrated["transactions"][0]["txid"]),), "guided-stake-migration")
     require("stake source is empty only after explicit migration",
             all(rpc("P", "gettxout", txid, vout, False) is None for txid, vout in stake_outpoints))
+
+    tip = batched_and_shared_phase(tip)
 
     spend_txid, spend_tx = spend_one_pq("P", "post-migration-spend")
     tip = confirm(tip, (spend_tx,), "post-migration-spend")

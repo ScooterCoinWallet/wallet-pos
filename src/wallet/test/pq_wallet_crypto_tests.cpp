@@ -147,6 +147,91 @@ BOOST_AUTO_TEST_CASE(unlock_checks_every_crypted_pq_key)
     BOOST_CHECK(m_wallet.IsLocked());
 }
 
+static void FlipCryptedByte(CWallet& wallet, const CScript& script)
+{
+    LOCK(wallet.cs_wallet);
+    PqWalletKey* stored = const_cast<PqWalletKey*>(wallet.GetPqKey(script));
+    BOOST_REQUIRE(stored != nullptr && !stored->crypted_secret.empty());
+    stored->crypted_secret.back() ^= 1;
+}
+
+BOOST_AUTO_TEST_CASE(unlock_checks_every_crypted_pq_key_not_only_the_first)
+{
+    CPrivKey first_plaintext;
+    CPrivKey second_plaintext;
+    const CScript generated_a = GenerateWalletPqKey(m_wallet, first_plaintext);
+    const CScript generated_b = GenerateWalletPqKey(m_wallet, second_plaintext);
+    BOOST_REQUIRE(m_wallet.EncryptWallet("synthetic-passphrase"));
+    BOOST_REQUIRE(m_wallet.Lock());
+    CScript first;
+    CScript second;
+    {
+        LOCK(m_wallet.cs_wallet);
+        // Unlock walks the keys in map order; name them in that order.
+        BOOST_REQUIRE_EQUAL(m_wallet.GetPqKeys().size(), 2U);
+        first = m_wallet.GetPqKeys().begin()->first;
+        second = std::next(m_wallet.GetPqKeys().begin())->first;
+    }
+    BOOST_REQUIRE((first == generated_a && second == generated_b) || (first == generated_b && second == generated_a));
+    const CPrivKey& second_expected = second == generated_a ? first_plaintext : second_plaintext;
+
+    // A later key that fails after an earlier key decrypted is wallet
+    // corruption, not a wrong passphrase: unlock must not stop at the first key.
+    FlipCryptedByte(m_wallet, second);
+    BOOST_CHECK_THROW(m_wallet.Unlock("synthetic-passphrase"), std::runtime_error);
+    BOOST_CHECK(m_wallet.IsLocked());
+    FlipCryptedByte(m_wallet, second);
+
+    // A failing first key fails the unlock before any key passed.
+    FlipCryptedByte(m_wallet, first);
+    bool unlocked = true;
+    BOOST_CHECK_NO_THROW(unlocked = m_wallet.Unlock("synthetic-passphrase"));
+    BOOST_CHECK(!unlocked);
+    BOOST_CHECK(m_wallet.IsLocked());
+    FlipCryptedByte(m_wallet, first);
+
+    // Both keys intact: unlock succeeds and the later key still decrypts.
+    BOOST_REQUIRE(m_wallet.Unlock("synthetic-passphrase"));
+    LOCK(m_wallet.cs_wallet);
+    CPrivKey secret;
+    std::string error;
+    BOOST_REQUIRE(m_wallet.GetPqSecret(second, secret, error));
+    BOOST_CHECK(secret == second_expected);
+}
+
+BOOST_AUTO_TEST_CASE(failed_pq_record_write_leaves_wallet_unencrypted)
+{
+    CPrivKey plaintext;
+    const CScript script = GenerateWalletPqKey(m_wallet, plaintext);
+    PqWalletKey stale;
+    {
+        LOCK(m_wallet.cs_wallet);
+        const PqWalletKey* key = m_wallet.GetPqKey(script);
+        BOOST_REQUIRE(key != nullptr);
+        stale.profile = key->profile;
+        stale.pubkey = key->pubkey;
+    }
+    // A pre-existing crypted record makes the non-overwriting write inside
+    // EncryptWallet fail for this key.
+    stale.crypted_secret.assign(48, 0x5a);
+    BOOST_REQUIRE(WalletBatch(m_wallet.GetDBHandle()).WriteCryptedPqKey(stale));
+
+    BOOST_CHECK(!m_wallet.EncryptWallet("synthetic-passphrase"));
+    BOOST_CHECK(!m_wallet.IsCrypted());
+    BOOST_CHECK(!m_wallet.IsLocked());
+    LOCK(m_wallet.cs_wallet);
+    const PqWalletKey* key = m_wallet.GetPqKey(script);
+    BOOST_REQUIRE(key != nullptr);
+    BOOST_CHECK(key->secret == plaintext);
+    BOOST_CHECK(key->crypted_secret.empty());
+    CPrivKey secret;
+    std::string error;
+    BOOST_CHECK(m_wallet.GetPqSecret(script, secret, error));
+    BOOST_CHECK(secret == plaintext);
+    CTxDestination another;
+    BOOST_CHECK(m_wallet.GeneratePqAddress(another));
+}
+
 BOOST_AUTO_TEST_CASE(encrypted_wallet_rejects_plaintext_pq_record)
 {
     CPrivKey plaintext;

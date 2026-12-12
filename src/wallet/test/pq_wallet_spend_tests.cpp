@@ -7,11 +7,17 @@
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
 #include <node/context.h>
+#include <key.h>
+#include <policy/fees.h>
 #include <policy/policy.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
+#include <txmempool.h>
+#include <util/system.h>
 #include <validation.h>
+#include <versionbits.h>
 #include <wallet/coincontrol.h>
+#include <wallet/fees.h>
 #include <wallet/wallet.h>
 
 #include <boost/test/unit_test.hpp>
@@ -62,6 +68,38 @@ CScript AddPqKey(CWallet& wallet, unsigned char profile_id)
     LOCK(wallet.cs_wallet);
     BOOST_REQUIRE(wallet.AddPqKey(std::move(key)));
     return script;
+}
+
+/** Selects an always-active PQ deployment for one test and restores regtest afterwards. */
+struct ActivePqDeployment {
+    GlobalForcedArgsGuard args_guard;
+    ActivePqDeployment()
+    {
+        gArgs.ForceSetArg("-vbparams", "pqmldsa:-1:-1");
+        SelectParams(CBaseChainParams::REGTEST);
+        versionbitscache.Clear();
+    }
+    ~ActivePqDeployment()
+    {
+        args_guard.Restore();
+        SelectParams(CBaseChainParams::REGTEST);
+        versionbitscache.Clear();
+    }
+};
+
+uint256 AddConfirmedCoin(CWallet& wallet, const CScript& script, CAmount value)
+{
+    CMutableTransaction funding;
+    funding.vout.emplace_back(value, script);
+    CTransactionRef funding_ref = MakeTransactionRef(std::move(funding));
+    CWalletTx wallet_tx(&wallet, funding_ref);
+    wallet_tx.m_confirm.status = CWalletTx::CONFIRMED;
+    wallet_tx.m_confirm.block_height = 0;
+    wallet_tx.m_confirm.hashBlock = ::ChainActive().Tip()->GetBlockHash();
+    LOCK(wallet.cs_wallet);
+    wallet.mapWallet.emplace(funding_ref->GetHash(), std::move(wallet_tx));
+    wallet.SetLastBlockProcessed(0, ::ChainActive().Tip()->GetBlockHash());
+    return funding_ref->GetHash();
 }
 
 } // namespace
@@ -141,11 +179,127 @@ BOOST_AUTO_TEST_CASE(pq_coin_is_not_spendable_before_active)
     m_wallet.mapWallet.erase(funding_ref->GetHash());
 }
 
+BOOST_AUTO_TEST_CASE(pq_minimum_fee_holds_without_estimate_or_fallback)
+{
+    // Must run before any test that feeds the shared PQ lane estimator.
+    m_wallet.m_fallback_fee = CFeeRate(0);
+    m_wallet.m_allow_fallback_fee = false;
+    CCoinControl control;
+    FeeCalculation calc;
+
+    // Classical behaviour is upstream behaviour: zero rate, fallback reason.
+    const CFeeRate classical = GetMinimumFeeRate(m_wallet, control, &calc);
+    BOOST_CHECK(classical == CFeeRate(0));
+    BOOST_CHECK(calc.reason == FeeReason::FALLBACK);
+
+    // The PQ lane never drops below its own and the required minimum; the
+    // reason still reports the failed estimate so CreateTransaction refuses.
+    control.m_pq_spend = true;
+    calc = FeeCalculation();
+    const CFeeRate pq = GetMinimumFeeRate(m_wallet, control, &calc);
+    BOOST_CHECK(pq > CFeeRate(0));
+    BOOST_CHECK(pq >= CFeeRate(PQ_MIN_RELAY_TX_FEE));
+    BOOST_CHECK(pq >= GetRequiredFeeRate(m_wallet, true));
+    BOOST_CHECK(pq >= m_wallet.chain().mempoolMinFee(true));
+    BOOST_CHECK(calc.reason == FeeReason::FALLBACK);
+    BOOST_CHECK(GetMinimumFee(m_wallet, 1000, control, nullptr) >= CFeeRate(PQ_MIN_RELAY_TX_FEE).GetFee(1000));
+}
+
+BOOST_AUTO_TEST_CASE(pq_fee_class_does_not_depend_on_new_change_key)
+{
+    ActivePqDeployment active;
+    BOOST_REQUIRE(IsPqPolicyAllowed());
+    const CScript source = AddPqKey(m_wallet, PQ_PROFILE_ID_MLDSA65);
+    const CScript existing_change = AddPqKey(m_wallet, PQ_PROFILE_ID_MLDSA65);
+    const uint256 funding = AddConfirmedCoin(m_wallet, source, COIN);
+    CKey recipient_key;
+    recipient_key.MakeNewKey(true);
+    const CScript recipient = GetScriptForDestination(PKHash(recipient_key.GetPubKey()));
+
+    CCoinControl control;
+    control.m_pq_inputs = PqInputSelection::ONLY;
+    control.m_feerate = CFeeRate(20000);
+    control.fOverrideFeeRate = true;
+    // Fee bumping keeps its existing PQ change key: no new key is created, yet
+    // the transaction spends a PQ input and pays the PQ lane.
+    control.m_reuse_pq_change = true;
+    CTxDestination change_destination;
+    BOOST_REQUIRE(ExtractDestination(existing_change, change_destination));
+    control.destChange = change_destination;
+
+    const size_t keys_before = WITH_LOCK(m_wallet.cs_wallet, return m_wallet.GetPqKeys().size());
+    auto locked_chain = m_chain->lock();
+    CTransactionRef tx;
+    CAmount fee = 0;
+    int change_position = -1;
+    std::string error;
+    bool pq_change_created = true;
+    bool pq_spend = false;
+    BOOST_REQUIRE_MESSAGE(m_wallet.CreateTransaction(*locked_chain, {{recipient, COIN, true}}, tx, fee, change_position,
+                                                     error, control, false, nullptr, &pq_change_created, nullptr, &pq_spend),
+                          error);
+    BOOST_CHECK(pq_spend);
+    BOOST_CHECK(!pq_change_created);
+    BOOST_CHECK_EQUAL(change_position, -1);
+    BOOST_CHECK_EQUAL(tx->vout.size(), 1U);
+    BOOST_CHECK_EQUAL(WITH_LOCK(m_wallet.cs_wallet, return m_wallet.GetPqKeys().size()), keys_before);
+    BOOST_CHECK(fee >= CFeeRate(PQ_MIN_RELAY_TX_FEE).GetFee(GetVirtualTransactionSize(*tx)));
+
+    // A classical-only request reports a classical fee class.
+    pq_spend = true;
+    CCoinControl classical;
+    classical.m_feerate = CFeeRate(20000);
+    BOOST_CHECK(!m_wallet.CreateTransaction(*locked_chain, {{recipient, COIN / 2, false}}, tx, fee, change_position,
+                                            error, classical, false, nullptr, nullptr, nullptr, &pq_spend));
+    BOOST_CHECK(!pq_spend);
+    WITH_LOCK(m_wallet.cs_wallet, m_wallet.mapWallet.erase(funding));
+}
+
 BOOST_AUTO_TEST_CASE(unknown_pq_key_cannot_be_estimated)
 {
     const PqWalletKey key = MakePqKey(PQ_PROFILE_ID_MLDSA44);
     const CScript script = CScript() << OP_1 << PqProgram(key.profile, key.pubkey);
     BOOST_CHECK_EQUAL(CalculateMaximumSignedInputSize(CTxOut(COIN, script), &m_wallet), -1);
+}
+
+BOOST_AUTO_TEST_CASE(cost_of_change_uses_the_pq_discard_rate)
+{
+    // Feed only the PQ lane of the shared estimator, at heights well above any
+    // test chain so its own block processing is not skipped.
+    constexpr unsigned int BASE_HEIGHT = 100000;
+    constexpr CAmount PQ_FEE = 6000;
+    std::vector<const CTxMemPoolEntry*> no_entries;
+    ::feeEstimator.processBlock(BASE_HEIGHT, no_entries);
+    for (unsigned int height = BASE_HEIGHT; height < BASE_HEIGHT + 30; ++height) {
+        std::vector<CTxMemPoolEntry> owned;
+        owned.reserve(4);
+        std::vector<const CTxMemPoolEntry*> entries;
+        for (unsigned int i = 0; i < 4; ++i) {
+            CMutableTransaction tx;
+            tx.nVersion = 2;
+            tx.vin.emplace_back(COutPoint(uint256S("02"), height * 10 + i));
+            tx.vout.emplace_back(0, CScript() << OP_TRUE);
+            owned.emplace_back(MakeTransactionRef(tx), PQ_FEE, height * 16, height, false, 4, LockPoints(), true);
+            ::feeEstimator.processTransaction(owned.back(), true);
+        }
+        for (const CTxMemPoolEntry& entry : owned) entries.push_back(&entry);
+        ::feeEstimator.processBlock(height + 1, entries);
+    }
+
+    m_wallet.m_discard_rate = CFeeRate(COIN);
+    const CFeeRate classical_discard = GetDiscardRate(m_wallet, false);
+    const CFeeRate pq_discard = GetDiscardRate(m_wallet, true);
+    BOOST_TEST_MESSAGE("classical discard " << classical_discard.ToString() << ", PQ discard " << pq_discard.ToString());
+    BOOST_REQUIRE(pq_discard < classical_discard);
+
+    CoinSelectionParams params(true, 34, 2000, CFeeRate(5000), 10);
+    params.m_pq_spend = false;
+    const CAmount classical_cost = m_wallet.GetCostOfChange(params);
+    params.m_pq_spend = true;
+    const CAmount pq_cost = m_wallet.GetCostOfChange(params);
+    BOOST_CHECK_EQUAL(classical_cost, classical_discard.GetFee(2000) + CFeeRate(5000).GetFee(34));
+    BOOST_CHECK_EQUAL(pq_cost, pq_discard.GetFee(2000) + CFeeRate(5000).GetFee(34));
+    BOOST_CHECK(pq_cost < classical_cost);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

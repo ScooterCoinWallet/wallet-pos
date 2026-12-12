@@ -245,6 +245,30 @@ def main():
             sum(out["scriptPubKey"]["hex"].startswith("5120") for out in bumped_decoded["vout"]) == 1)
     tip = confirm(tip, bumped_txid, "spend-bumped")
 
+    # The fee class follows the PQ inputs, not whether change was needed: a
+    # changeless PQ spend still reports and pays the PQ lane.
+    exact_coin = coins.pop(0)
+    exact_value = next(Decimal(str(item["amount"])) for item in rpc("P", "listunspent", 1)
+                       if item["txid"] == exact_coin[0] and item["vout"] == exact_coin[1])
+    destination = rpc("U", "getnewaddress", "pq-spend-no-change", "legacy")
+    raw = rpc("P", "createrawtransaction", [{"txid": exact_coin[0], "vout": exact_coin[1]}],
+              {destination: str(exact_value)})
+    exact = rpc("P", "fundrawtransaction", raw,
+                {"pq_inputs": "only", "subtractFeeFromOutputs": [0], "feeRate": str(FEE_RATE)})
+    exact_decoded = rpc("P", "decoderawtransaction", exact["hex"])
+    require("changeless PQ spend has no change output",
+            exact["changepos"] == -1 and len(exact_decoded["vout"]) == 1, repr(exact_decoded["vout"]))
+    require("changeless PQ spend reports the PQ fee lane and PQ class",
+            exact["fee_lane"] == "pq" and exact["pq_class"] is True, repr(exact))
+    exact_signed = rpc("P", "signrawtransactionwithwallet", exact["hex"])
+    exact_txid = rpc("P", "sendrawtransaction", exact_signed["hex"])
+    exact_entry = rpc("P", "getmempoolentry", exact_txid)
+    require("changeless PQ spend is PQ-classed in the mempool and pays the requested PQ rate",
+            exact_entry["pqclass"] is True and
+            int(Decimal(str(exact_entry["fees"]["base"])) * COIN * 1000 / exact_entry["vsize"]) >= FEE_RATE_SAT_KVB,
+            repr(exact_entry))
+    tip = confirm(tip, exact_txid, "spend-no-change")
+
     rpc("P", "encryptwallet", PASSPHRASE)
     rpc_error("P", -13, "sendtoaddress", destination, 0.01, "", "", False, True, 2, "UNSET", True, "only")
     rpc("P", "walletpassphrase", PASSPHRASE, 60, True)

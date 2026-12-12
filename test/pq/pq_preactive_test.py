@@ -342,6 +342,17 @@ def main():
     tip = pq.extend(tip, 112, "P", "pq-funding-112", (funding,), signal=True)
     wallet_outputs = [(funding.hash, 0), (funding.hash, 1)]
     wallet_marks("P", wallet_outputs, "unprotected", "STARTED")
+
+    # The raw wallet signers produce no PQ signature before ACTIVE, even for a
+    # wallet-owned PQ input paying a classical output.
+    pq_input = [{"txid": funding.hash, "vout": 1}]
+    pq_input_raw = rpc("P", "createrawtransaction", pq_input, {plain: 2.99})
+    pq_input_psbt = rpc("P", "createpsbt", pq_input, {plain: 2.99})
+    refuses("P", "PQ input signer", "signrawtransactionwithwallet", pq_input_raw, code=RPC_WALLET_ERROR, exact=True)
+    refuses("P", "PQ input signer", "walletprocesspsbt", pq_input_psbt, code=RPC_WALLET_ERROR, exact=True)
+    unsigned_psbt = succeeds("P", "PQ input fill without signing", "walletprocesspsbt", pq_input_psbt, False)
+    check("P pre-ACTIVE walletprocesspsbt sign=false leaves the PQ input unsigned",
+          unsigned_psbt is not None and unsigned_psbt["complete"] is False, repr(unsigned_psbt)[:160])
     wallet_summary("P", "unprotected", 2, 5 * COIN, "STARTED")
     help_info = rpc("P", "help", "getwalletinfo")
     help_unspent = rpc("P", "help", "listunspent")
@@ -373,6 +384,16 @@ def main():
     wallet_summary("P", "active", 0, 0, "ACTIVE")
     succeeds("P", "ACTIVE builder", "createrawtransaction", [{"txid": "11" * 32, "vout": 0}], {external: 1})
     succeeds("P", "ACTIVE signer", "walletprocesspsbt", psbt_u, False)
+    # Should-accept direction of the PQ input signer gate.
+    signed_raw = succeeds("P", "ACTIVE PQ input signer", "signrawtransactionwithwallet", pq_input_raw)
+    check("P ACTIVE signrawtransactionwithwallet completes the PQ input",
+          signed_raw is not None and signed_raw["complete"] is True, repr(signed_raw)[:160])
+    if signed_raw is not None:
+        accepted = rpc("P", "testmempoolaccept", [signed_raw["hex"]])[0]
+        check("P ACTIVE wallet-signed PQ input is valid for the mempool", accepted.get("allowed") is True, repr(accepted))
+    signed_psbt = succeeds("P", "ACTIVE PQ input signer", "walletprocesspsbt", pq_input_psbt)
+    check("P ACTIVE walletprocesspsbt completes the PQ input",
+          signed_psbt is not None and signed_psbt["complete"] is True, repr(signed_psbt)[:160])
     active_coin = base.stake_pool.pop(0)
     active_funding = base.make_tx([(active_coin[0], active_coin[1], P2PK)],
                                   [(COIN, script), (active_coin[2] - COIN - FEE, P2PK)])

@@ -328,7 +328,7 @@ def node_measurements(node, confirmed_ids):
 
 def template_pq_weight():
     ok, template = base.rpc_try("S", "getblocktemplate", {"rules": ["segwit", "pqmldsa"]})
-    require("real staker produces a cap-valid PoS template", ok, str(template))
+    require("real staker produces a cap-valid PoS template", ok, "" if ok else str(template))
     ids = {entry["txid"] for entry in template["transactions"]}
     weight = sum(ALL_PQ.get(txid, 0) for txid in ids)
     require("real staker's PoS template respects the default PQ weight cap", weight <= PQ_CAP_WEIGHT,

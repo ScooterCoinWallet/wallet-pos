@@ -247,9 +247,9 @@ def main():
 
     wrong_transaction = bytes.fromhex(rpc("P", "gettransaction", automatic["txid"])["hex"])
     wrong_non_witness = replace_psbt_utxo(psbt["psbt"], 0, wrong_transaction)
-    message = rpc_error("P", -8, "walletprocesspsbt", wrong_non_witness, True)
+    message = rpc_error("P", -22, "walletprocesspsbt", wrong_non_witness, True)
     require("PQ PSBT rejects a non_witness_utxo with the wrong outpoint hash",
-            "non_witness_utxo does not match its outpoint hash" in message, message)
+            "Non-witness UTXO does not match outpoint hash" in message, message)
     wrong_decoded = rpc("P", "decodepsbt", wrong_non_witness)
     require("rejected wrong-hash PSBT has no final PQ witness",
             "final_scriptwitness" not in wrong_decoded["inputs"][0], repr(wrong_decoded["inputs"][0]))

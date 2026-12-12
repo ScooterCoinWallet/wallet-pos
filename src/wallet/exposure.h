@@ -5,13 +5,16 @@
 #ifndef BITCOIN_WALLET_EXPOSURE_H
 #define BITCOIN_WALLET_EXPOSURE_H
 
+#include <amount.h>
 #include <key.h>
 #include <primitives/transaction.h>
 #include <script/standard.h>
 #include <uint256.h>
+#include <validation.h>
 
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 class CWallet;
@@ -83,5 +86,28 @@ bool IsClassicalSingleKeyScript(const CWallet& wallet, const CScript& script);
 
 bool HasExposureWarning(const CWallet& wallet, const ExposureHistory& history, const CScript& script);
 std::vector<unsigned int> GetExposureWarningOutputs(const CWallet& wallet, const CWalletTx& wtx);
+
+/** True for a native PQ program or a P2SH output whose redeemscript this wallet knows to be one. */
+bool IsWalletPqOutput(const CWallet& wallet, const CScript& script);
+
+/**
+ * The "pq_protection" value shown on PQ outputs: the shared policy predicate
+ * GetPqProtection() at the active tip. Takes cs_main, so call it with cs_main
+ * already held or before taking cs_wallet.
+ */
+PqProtection GetWalletPqProtection();
+
+struct PqProtectionSummary
+{
+    PqProtection protection{PqProtection::UNPROTECTED};
+    int unprotected_outputs{0};
+    CAmount unprotected_amount{0};
+};
+/** Count this wallet's unspent PQ outputs (confirmed or in the mempool) that are not protected. */
+PqProtectionSummary SummarizePqProtection(const CWallet& wallet, PqProtection protection);
+/** The planning study's explicit consensus warning before ACTIVE, for RPC help texts. */
+const char* PqConsensusWarning();
+/** getwalletinfo "warnings" text for unprotected PQ outputs, or "" when there are none. */
+std::string PqUnprotectedWarning(const PqProtectionSummary& summary);
 
 #endif // BITCOIN_WALLET_EXPOSURE_H

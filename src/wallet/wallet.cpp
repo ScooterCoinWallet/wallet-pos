@@ -3070,12 +3070,15 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
     }
     // This recipient policy deliberately does not apply to CreateCoinStake: the
     // current PoS consensus path requires its separate P2PK stake output.
-    if (Params().NetworkIDString() == CBaseChainParams::REGTEST &&
-        (std::any_of(vecSend.begin(), vecSend.end(), [](const CRecipient& recipient) {
-            return IsPqWitnessScript(recipient.scriptPubKey);
-        }) || IsPqWitnessScript(GetScriptForDestination(coin_control.destChange))) &&
-        !IsPqMldsaActive()) {
-        strFailReason = "PQ wallet payments require ACTIVE";
+    // Every network: a recognized PQ recipient or change output is refused
+    // until the PQ deployment is ACTIVE (undefined and FAILED never are). All
+    // wallet builders (sendtoaddress, sendmany, fundrawtransaction,
+    // walletcreatefundedpsbt, bumpfee, sweepkeyoutputs) reach this check.
+    std::vector<CTxOut> pq_candidates;
+    for (const auto& recipient : vecSend) pq_candidates.emplace_back(recipient.nAmount, recipient.scriptPubKey);
+    pq_candidates.emplace_back(0, GetScriptForDestination(coin_control.destChange));
+    if (!ArePqOutputsAllowed(pq_candidates)) {
+        strFailReason = PQ_PREACTIVE_OUTPUT_ERROR;
         return false;
     }
     for (const auto& recipient : vecSend)

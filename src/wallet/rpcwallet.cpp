@@ -139,7 +139,13 @@ LegacyScriptPubKeyMan& EnsureLegacyScriptPubKeyMan(CWallet& wallet, bool also_cr
     return *spk_man;
 }
 
-static UniValue ExposureOutputToJSON(const ExposureOutput& output)
+/** Wallet RPC gate before ACTIVE; call before taking cs_wallet. */
+static void EnsureWalletPqOutputsAllowed(const std::vector<CTxOut>& outputs)
+{
+    if (!ArePqOutputsAllowed(outputs)) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
+}
+
+static UniValue ExposureOutputToJSON(const ExposureOutput& output, PqProtection pq_protection)
 {
     UniValue entry(UniValue::VOBJ);
     entry.pushKV("txid", output.outpoint.hash.GetHex());
@@ -154,6 +160,7 @@ static UniValue ExposureOutputToJSON(const ExposureOutput& output)
     UniValue classes(UniValue::VARR);
     for (const ExposureClass exposure_class : output.classes) classes.push_back(ExposureClassName(exposure_class));
     entry.pushKV("classes", classes);
+    if (output.classes.count(ExposureClass::PQ)) entry.pushKV("pq_protection", PqProtectionName(pq_protection));
     if (!output.revealed_by.IsNull()) entry.pushKV("revealed_by", output.revealed_by.GetHex());
     return entry;
 }
@@ -167,7 +174,8 @@ static UniValue listexposure(const JSONRPCRequest& request)
     RPCHelpMan{
         "listexposure",
         "\nReport classical public-key exposure for this wallet's own unspent outputs only.\n"
-        "A revealed key can never become hidden again; moving funds does not undo publication.\n",
+        "A revealed key can never become hidden again; moving funds does not undo publication.\n"
+        "Outputs of class pq carry \"pq_protection\": \"active\", \"unprotected\" or \"unprotected_permanent\".\n",
         {
             {"include_outputs", RPCArg::Type::BOOL, /* default */ "true", "Include output details in every class"},
             {"minconf", RPCArg::Type::NUM, /* default */ "1", "Minimum confirmations"},
@@ -184,6 +192,7 @@ static UniValue listexposure(const JSONRPCRequest& request)
 
     pwallet->BlockUntilSyncedToCurrentChain();
     auto locked_chain = pwallet->chain().lock();
+    const PqProtection pq_protection = GetWalletPqProtection();
     LOCK(pwallet->cs_wallet);
     const std::vector<ExposureOutput> outputs = ListWalletExposure(*pwallet, min_conf);
 
@@ -201,7 +210,7 @@ static UniValue listexposure(const JSONRPCRequest& request)
             if (!output.classes.count(exposure_class)) continue;
             ++count;
             amount += output.txout.nValue;
-            if (include_outputs) output_list.push_back(ExposureOutputToJSON(output));
+            if (include_outputs) output_list.push_back(ExposureOutputToJSON(output, pq_protection));
         }
         UniValue summary(UniValue::VOBJ);
         summary.pushKV("count", count);
@@ -1674,6 +1683,9 @@ static void ListTransactions(interfaces::Chain::Lock& locked_chain, const CWalle
                 entry.pushKV("label", address_book_entry->GetLabel());
             }
             entry.pushKV("vout", s.vout);
+            if (IsWalletPqOutput(*pwallet, wtx.tx->vout[s.vout].scriptPubKey)) {
+                entry.pushKV("pq_protection", PqProtectionName(GetWalletPqProtection()));
+            }
             entry.pushKV("fee", ValueFromAmount(-nFee));
             if (fLong)
                 WalletTxToJSON(pwallet->chain(), locked_chain, wtx, entry);
@@ -1717,6 +1729,9 @@ static void ListTransactions(interfaces::Chain::Lock& locked_chain, const CWalle
                 entry.pushKV("label", label);
             }
             entry.pushKV("vout", r.vout);
+            if (IsWalletPqOutput(*pwallet, wtx.tx->vout[r.vout].scriptPubKey)) {
+                entry.pushKV("pq_protection", PqProtectionName(GetWalletPqProtection()));
+            }
             if (HasExposureWarning(*pwallet, exposure_history, wtx.tx->vout[r.vout].scriptPubKey)) {
                 entry.pushKV("exposure_warning", ExposureWarningMessage());
             }
@@ -2052,6 +2067,7 @@ static UniValue gettransaction(const JSONRPCRequest& request)
                                 {RPCResult::Type::STR, "label", "A comment for the address/transaction, if any"},
                                 {RPCResult::Type::NUM, "vout", "the vout value"},
                             {RPCResult::Type::STR, "exposure_warning", "Present on received outputs whose public key is already revealed"},
+                                {RPCResult::Type::STR, "pq_protection", /* optional */ true, "Only for PQ outputs: \"active\" (PQ deployment ACTIVE), \"unprotected\" (defined but not ACTIVE: anyone-can-spend at consensus level) or \"unprotected_permanent\" (deployment FAILED or not defined on this chain)"},
                                 {RPCResult::Type::STR_AMOUNT, "fee", "The amount of the fee in " + CURRENCY_UNIT + ". This is negative and only available for the \n"
                                     "'send' category of transactions."},
                                 {RPCResult::Type::BOOL, "abandoned", "'true' if the transaction has been abandoned (inputs are respendable). Only available for the \n"
@@ -2875,7 +2891,9 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
     }
 
     RPCHelpMan{"getwalletinfo",
-                "Returns an object containing various wallet state info.\n",
+                "Returns an object containing various wallet state info.\n"
+                "PQ outputs held while the PQ deployment is not ACTIVE are counted in pq_unprotected_outputs.\n" +
+                std::string(PqConsensusWarning()) + "\n",
                 {},
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -2902,6 +2920,10 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
                             {RPCResult::Type::NUM, "duration", "elapsed seconds since scan start"},
                             {RPCResult::Type::NUM, "progress", "scanning progress percentage [0.0, 1.0]"},
                         }},
+                        {RPCResult::Type::STR, "pq_protection", "PQ deployment state for PQ outputs: \"active\", \"unprotected\" or \"unprotected_permanent\""},
+                        {RPCResult::Type::NUM, "pq_unprotected_outputs", "number of unspent PQ outputs in this wallet that are anyone-can-spend at consensus level (0 once ACTIVE)"},
+                        {RPCResult::Type::STR_AMOUNT, "pq_unprotected_amount", "total amount of those outputs in " + CURRENCY_UNIT},
+                        {RPCResult::Type::STR, "warnings", /* optional */ true, "present when pq_unprotected_outputs > 0: the outputs are anyone-can-spend at consensus level until ACTIVE, and permanently if the deployment fails or times out"},
                     }},
                 },
                 RPCExamples{
@@ -2915,6 +2937,7 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
     pwallet->BlockUntilSyncedToCurrentChain();
 
     auto locked_chain = pwallet->chain().lock();
+    const PqProtection pq_protection = GetWalletPqProtection();
     LOCK(pwallet->cs_wallet);
 
     UniValue obj(UniValue::VOBJ);
@@ -2959,6 +2982,12 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
     } else {
         obj.pushKV("scanning", false);
     }
+    const PqProtectionSummary pq_summary = SummarizePqProtection(*pwallet, pq_protection);
+    obj.pushKV("pq_protection", PqProtectionName(pq_summary.protection));
+    obj.pushKV("pq_unprotected_outputs", pq_summary.unprotected_outputs);
+    obj.pushKV("pq_unprotected_amount", ValueFromAmount(pq_summary.unprotected_amount));
+    const std::string pq_warning = PqUnprotectedWarning(pq_summary);
+    if (!pq_warning.empty()) obj.pushKV("warnings", pq_warning);
     return obj;
 }
 
@@ -3298,6 +3327,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
                             {RPCResult::Type::STR, "label", "The associated label, or \"\" for the default label"},
                             {RPCResult::Type::STR, "scriptPubKey", "the script key"},
                             {RPCResult::Type::STR, "pq_profile", "the stored PQ key profile, only present for wallet-owned PQ outputs"},
+                            {RPCResult::Type::STR, "pq_protection", /* optional */ true, "Only for PQ outputs: \"active\" (PQ deployment ACTIVE), \"unprotected\" (defined but not ACTIVE) or \"unprotected_permanent\" (deployment FAILED or not defined on this chain).\n" + std::string(PqConsensusWarning())},
                             {RPCResult::Type::STR_AMOUNT, "amount", "the transaction output amount in " + CURRENCY_UNIT},
                             {RPCResult::Type::NUM, "confirmations", "The number of confirmations"},
                             {RPCResult::Type::STR_HEX, "redeemScript", "The redeemScript if scriptPubKey is P2SH"},
@@ -3392,6 +3422,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
         pwallet->AvailableCoins(*locked_chain, vecOutputs, !include_unsafe, &cctl, nMinimumAmount, nMaximumAmount, nMinimumSumAmount, nMaximumCount);
     }
 
+    const PqProtection pq_protection = GetWalletPqProtection();
     LOCK(pwallet->cs_wallet);
 
     const bool avoid_reuse = pwallet->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
@@ -3457,6 +3488,7 @@ static UniValue listunspent(const JSONRPCRequest& request)
             const PqProfile* profile = GetPqProfile(key->profile);
             if (profile) entry.pushKV("pq_profile", profile->name);
         }
+        if (IsWalletPqOutput(*pwallet, scriptPubKey)) entry.pushKV("pq_protection", PqProtectionName(pq_protection));
         entry.pushKV("amount", ValueFromAmount(out.tx->tx->vout[out.i].nValue));
         entry.pushKV("confirmations", out.nDepth);
         entry.pushKV("spendable", out.fSpendable);
@@ -3772,6 +3804,7 @@ UniValue signrawtransactionwithwallet(const JSONRPCRequest& request)
     if (!DecodeHexTx(mtx, request.params[0].get_str(), true)) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
     }
+    EnsureWalletPqOutputsAllowed(mtx.vout);
 
     // Sign the transaction
     auto locked_chain = pwallet->chain().lock();
@@ -4573,6 +4606,7 @@ UniValue walletprocesspsbt(const JSONRPCRequest& request)
     if (!DecodeBase64PSBT(psbtx, request.params[0].get_str(), error)) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
+    EnsureWalletPqOutputsAllowed(psbtx.tx->vout);
 
     // Get the sighash type
     int nHashType = ParseSighashString(request.params[2]);

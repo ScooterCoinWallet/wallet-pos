@@ -72,6 +72,12 @@ static void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& 
     }
 }
 
+/** Raw-transaction builder/signer gate before ACTIVE (agreed text, RPC_INVALID_PARAMETER). */
+static void EnsureRawPqOutputsAllowed(const std::vector<CTxOut>& outputs)
+{
+    if (!ArePqOutputsAllowed(outputs)) throw JSONRPCError(RPC_INVALID_PARAMETER, PQ_PREACTIVE_OUTPUT_ERROR);
+}
+
 static UniValue getrawtransaction(const JSONRPCRequest& request)
 {
     RPCHelpMan{
@@ -425,6 +431,7 @@ static UniValue createrawtransaction(const JSONRPCRequest& request)
         rbf = request.params[3].isTrue();
     }
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf);
+    EnsureRawPqOutputsAllowed(rawTx.vout);
 
     return EncodeHexTx(CTransaction(rawTx));
 }
@@ -645,6 +652,7 @@ static UniValue combinerawtransaction(const JSONRPCRequest& request)
         if (!DecodeHexTx(txVariants[idx], txs[idx].get_str(), true)) {
             throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed for tx %d", idx));
         }
+        EnsureRawPqOutputsAllowed(txVariants[idx].vout);
     }
 
     if (txVariants.empty()) {
@@ -767,6 +775,7 @@ static UniValue signrawtransactionwithkey(const JSONRPCRequest& request)
     if (!DecodeHexTx(mtx, request.params[0].get_str(), true)) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
     }
+    EnsureRawPqOutputsAllowed(mtx.vout);
 
     FillableSigningProvider keystore;
     const UniValue& keys = request.params[1].get_array();
@@ -1308,6 +1317,7 @@ UniValue combinepsbt(const JSONRPCRequest& request)
         if (!DecodeBase64PSBT(psbtx, txs[i].get_str(), error)) {
             throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
         }
+        EnsureRawPqOutputsAllowed(psbtx.tx->vout);
         psbtxs.push_back(psbtx);
     }
 
@@ -1355,6 +1365,7 @@ UniValue finalizepsbt(const JSONRPCRequest& request)
     if (!DecodeBase64PSBT(psbtx, request.params[0].get_str(), error)) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
+    EnsureRawPqOutputsAllowed(psbtx.tx->vout);
 
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
@@ -1439,6 +1450,7 @@ UniValue createpsbt(const JSONRPCRequest& request)
         rbf = request.params[3].isTrue();
     }
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf);
+    EnsureRawPqOutputsAllowed(rawTx.vout);
 
     // Make a blank psbt
     PartiallySignedTransaction psbtx;
@@ -1497,6 +1509,7 @@ UniValue converttopsbt(const JSONRPCRequest& request)
     if (!DecodeHexTx(tx, request.params[0].get_str(), try_no_witness, try_witness)) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
     }
+    EnsureRawPqOutputsAllowed(tx.vout);
 
     // Remove all scriptSigs and scriptWitnesses from inputs
     for (CTxIn& input : tx.vin) {
@@ -1553,6 +1566,7 @@ UniValue utxoupdatepsbt(const JSONRPCRequest& request)
     if (!DecodeBase64PSBT(psbtx, request.params[0].get_str(), error)) {
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
+    EnsureRawPqOutputsAllowed(psbtx.tx->vout);
 
     // Parse descriptors, if any.
     FlatSigningProvider provider;
@@ -1648,6 +1662,7 @@ UniValue joinpsbts(const JSONRPCRequest& request)
         if (!DecodeBase64PSBT(psbtx, txs[i].get_str(), error)) {
             throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
         }
+        EnsureRawPqOutputsAllowed(psbtx.tx->vout);
         psbtxs.push_back(psbtx);
         // Choose the highest version number
         if (psbtx.tx->nVersion > best_version) {

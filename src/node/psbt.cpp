@@ -9,6 +9,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <tinyformat.h>
+#include <validation.h>
 
 #include <numeric>
 
@@ -16,6 +17,12 @@ PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx)
 {
     // Go through each input and build status
     PSBTAnalysis result;
+
+    // Before ACTIVE a PSBT that creates a recognized PQ output must not progress.
+    if (!ArePqOutputsAllowed(psbtx.tx->vout)) {
+        result.SetInvalid(PQ_PREACTIVE_OUTPUT_ERROR);
+        return result;
+    }
 
     bool calc_fee = true;
 

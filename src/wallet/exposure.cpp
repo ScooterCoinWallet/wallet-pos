@@ -5,6 +5,7 @@
 #include <wallet/exposure.h>
 
 #include <script/sign.h>
+#include <tinyformat.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/wallet.h>
 
@@ -85,6 +86,54 @@ const std::vector<ExposureClass>& AllExposureClasses()
 const char* ExposureWarningMessage()
 {
     return "received to an address whose public key is already revealed";
+}
+
+bool IsWalletPqOutput(const CWallet& wallet, const CScript& script)
+{
+    return IsPqOutput(wallet, script);
+}
+
+PqProtection GetWalletPqProtection()
+{
+    return GetPqProtection();
+}
+
+PqProtectionSummary SummarizePqProtection(const CWallet& wallet, PqProtection protection)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    PqProtectionSummary summary;
+    summary.protection = protection;
+    if (protection == PqProtection::ACTIVE) return summary;
+    for (const ExposureOutput& output : ListWalletExposure(wallet, 0)) {
+        if (!output.classes.count(ExposureClass::PQ)) continue;
+        ++summary.unprotected_outputs;
+        summary.unprotected_amount += output.txout.nValue;
+    }
+    return summary;
+}
+
+const char* PqConsensusWarning()
+{
+    return "Explicit consensus warning before ACTIVE: a PQ output created before the PQ deployment is ACTIVE is "
+           "anyone-can-spend at consensus level, even on a patched node, because the PQ rule is not yet active. "
+           "Unpatched nodes relay the creation of such outputs, so the wallet and mempool refusals are not a "
+           "network-wide protection. If someone creates the output anyway, anyone can spend it without an ML-DSA "
+           "signature for as long as the rule is not active; the wallet marks the output as unprotected and the "
+           "owner must assume the funds may be lost. If the deployment fails or times out without reaching ACTIVE, "
+           "such outputs remain permanently without PQ protection. A rollback or a failed activation does not make "
+           "an already created output safe.";
+}
+
+std::string PqUnprotectedWarning(const PqProtectionSummary& summary)
+{
+    if (summary.unprotected_outputs <= 0) return "";
+    std::string warning = strprintf("This wallet holds %d unprotected PQ output(s): a PQ output is anyone-can-spend at "
+                                    "consensus level until the PQ deployment is ACTIVE, and permanently if the "
+                                    "deployment fails or times out.", summary.unprotected_outputs);
+    if (summary.protection == PqProtection::UNPROTECTED_PERMANENT) {
+        warning += " The PQ deployment has failed or is not defined on this chain, so these outputs are permanently unprotected.";
+    }
+    return warning;
 }
 
 std::set<CKeyID> WalletOutputKeys(const CWallet& wallet, const CScript& script)

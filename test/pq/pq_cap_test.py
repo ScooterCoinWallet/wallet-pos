@@ -56,6 +56,7 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False,
     port = 29300 + ordinal
     datadir = base.RUN / node
     datadir.mkdir(mode=0o700, exist_ok=restart)
+    previous = NODES.get(node, {}) if restart else {}
     cfg = {"bin": pq.daemon_for(kind), "cli": pq.cli_for(kind), "p2p": port,
            "rpc": port + 20, "password": secrets.token_hex(24),
            "now": base.last_time, "label": kind}
@@ -81,8 +82,13 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False,
                      f"-pqcap={selected['mode']}", f"-pqcapweight={selected['weight_limit']}",
                      f"-pqcapcount={selected['count_limit']}", f"-pqcapwindow={selected['window']}",
                      f"-pqcapwindowmax={selected['window_max']}"])
+        # Changing any cap consensus parameter requires the documented rebuild.
+        # Ordinary restarts with the same marker remain ordinary restarts.
+        if restart and previous.get("cap_settings") != selected and "-reindex=1" not in extra_args:
+            args.append("-reindex=1")
+        cfg["cap_settings"] = dict(selected)
     shown_mode = selected["mode"] if kind == "P" else "unsupported"
-    log(f"START {node} kind={kind} loopback p2p={port} rpc={cfg['rpc']} cap={shown_mode} staking={int(staking)}")
+    log(f"START {node} kind={kind} loopback p2p={port} rpc={cfg['rpc']} cap={shown_mode} staking={int(staking)} reindex={int('-reindex=1' in args)}")
     with (datadir / "console.log").open("ab") as output:
         base.procs[node] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
 
@@ -96,6 +102,12 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False,
             return False
 
     require(f"{node} RPC ready", base.wait_for(f"{node} RPC", ready, laps=120, pause=0.25))
+    if "-reindex=1" in args:
+        previous_height = previous.get("height_before_stop", 0)
+        require(f"{node} reindex restores the pre-restart height",
+                base.wait_for(f"{node} reindex",
+                              lambda: rpc(node, "getblockcount", quiet=True) >= previous_height,
+                              laps=1200, pause=0.25))
     if kind == "P":
         info = rpc(node, "getblockchaininfo")["softforks"].get("pqmldsa")
         if info is None:
@@ -109,6 +121,7 @@ def start(node, kind, ordinal, settings=None, staking=False, restart=False,
 
 def stop(node):
     process = base.procs[node]
+    NODES[node]["height_before_stop"] = rpc(node, "getblockcount")
     stopped = False
     if process.poll() is None:
         rpc(node, "stop")
@@ -332,6 +345,66 @@ def reject_pruned_count_start():
             f"exit={process.returncode} timeout={timed_out}")
 
 
+def expect_cap_start_failure(node, settings, expected_parts):
+    """Start an existing node in the foreground and require a consensus-marker refusal."""
+    cfg = NODES[node]
+    args = [str(cfg["bin"]), f"-datadir={base.RUN / node}", "-regtest", "-server=1",
+            "-listen=0", "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4",
+            "-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", f"-rpcport={cfg['rpc']}",
+            "-printtoconsole=1", "-logtimestamps=0", "-vbparams=pqmldsa:-1:-1",
+            f"-pqprofile={pq.PROFILE_NAME}", f"-pqcap={settings['mode']}",
+            f"-pqcapweight={settings['weight_limit']}", f"-pqcapcount={settings['count_limit']}",
+            f"-pqcapwindow={settings['window']}", f"-pqcapwindowmax={settings['window_max']}"]
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+    base.procs[node] = process
+    timed_out = False
+    try:
+        output, _ = process.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            rpc(node, "stop", quiet=True)
+            output, _ = process.communicate(timeout=20)
+        except (OSError, base.RPCError, subprocess.TimeoutExpired):
+            process.terminate()
+            output, _ = process.communicate(timeout=20)
+    del base.procs[node]
+    require(f"{node} refuses the changed or incomplete PQ consensus marker",
+            not timed_out and process.returncode != 0 and all(part in output for part in expected_parts),
+            f"exit={process.returncode} timeout={timed_out}")
+
+
+def cap_marker_case():
+    """Cap consensus is locked per datadir; legacy markers require explicit rebuild."""
+    node = "marker-P"
+    initial = cap_spec("weight", weight=SMALL_WEIGHT)
+    changed = cap_spec("weight", weight=SMALL_WEIGHT + 1)
+    start(node, "P", 11, initial, vbparams="pqmldsa:-1:-1")
+    stop(node)
+    expect_cap_start_failure(node, changed, (
+        "Regtest PQ cap mismatch:", f"weight={SMALL_WEIGHT}", f"weight={SMALL_WEIGHT + 1}", "-reindex"))
+
+    # The shared restart helper adds -reindex only because the cap changed.
+    start(node, "P", 11, changed, restart=True, vbparams="pqmldsa:-1:-1")
+    marker = base.RUN / node / "regtest/pq_profile"
+    lines = marker.read_text().splitlines()
+    require("PQ marker records every cap consensus parameter", len(lines) == 6 and lines[1:] == [
+        "pq_cap_mode=weight", f"pq_cap_weight={SMALL_WEIGHT + 1}", "pq_cap_count=4",
+        "pq_cap_window=24", "pq_cap_window_max=48"], repr(lines))
+    stop(node)
+
+    # A one-line marker from an older build has unknown cap history. Fail closed
+    # rather than silently adopting the currently requested values.
+    marker.write_text(lines[0] + "\n")
+    expect_cap_start_failure(node, changed, ("Invalid PQ profile marker", "-reindex"))
+    start(node, "P", 11, changed, restart=True, vbparams="pqmldsa:-1:-1", extra_args=("-reindex=1",))
+    require("reindex restores a complete marker after legacy-marker recovery",
+            len(marker.read_text().splitlines()) == 6)
+    stop(node)
+    NODES.pop(node)
+
+
 def make_pow_block(node, prev_hash, coinbase_script):
     """Build and solve a minimal PoW-era block with an explicit coinbase output."""
     previous = rpc(node, "getblockheader", prev_hash)
@@ -518,13 +591,15 @@ def weight_suite(blocks):
     tip = accept(tip, "weight-funding-only-beyond-cap-accepted", funding).hash
     tip = output_and_stake_bans(tip)
 
+    # Keep all active history valid under every later cap. The small-cap
+    # assembler runs before the exact 400,000-WU fixtures; changing to a smaller
+    # cap after those fixtures would correctly invalidate them during reindex.
+    tip = assembler_case(tip, cap_spec("weight", weight=SMALL_WEIGHT), 5)
     restart_p(cap_spec("weight"))
     exact = take_target("native", DEFAULT_WEIGHT)
     tip = accept(tip, "weight-default-exactly-400000", (exact,)).hash
     too_heavy = take_target("native", DEFAULT_WEIGHT + 1)
     tip = reject_and_repair(tip, "weight-default-400001-rejected", (too_heavy,), "bad-pqcap-weight")
-    tip = assembler_case(tip, cap_spec("weight", weight=SMALL_WEIGHT), 5)
-    restart_p(cap_spec("weight"))
     return tip
 
 
@@ -782,6 +857,7 @@ def main():
                        window_max=int(os.environ.get("PQ_CAP_WINDOW_MAX") or "4"))
     if MODE == "count":
         reject_pruned_count_start()
+    cap_marker_case()
     start("U", "U", 1)
     start("P", "P", 2, CAP)
     pq.add_peer("P", "U")

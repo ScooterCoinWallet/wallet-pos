@@ -2162,6 +2162,13 @@ bool ArePqOutputsAllowed(const std::vector<CTxOut>& outputs)
     return !HasPqWitnessOutput(outputs) || IsPqPolicyAllowed();
 }
 
+/** Only vtx[1] of a PoS block is the coinstake for PQ accounting. The broad
+ * CTransaction::IsCoinStake() shape is valid in an ordinary PoW transaction. */
+static bool IsPqCapCoinstake(const CBlock& block, size_t tx_index)
+{
+    return tx_index == 1 && block.IsProofOfStake();
+}
+
 bool RecomputePqTxCount(const CBlock& block, const CBlockUndo& undo, uint32_t& count)
 {
     count = 0;
@@ -2175,7 +2182,7 @@ bool RecomputePqTxCount(const CBlock& block, const CBlockUndo& undo, uint32_t& c
         if (i == 0 && !tx.IsCoinBase()) return false;
         if (!tx.IsCoinBase() && undo.vtxundo[i - 1].vprevout.size() != tx.vin.size()) return false;
         bool is_pq = false;
-        if (!tx.IsCoinBase() && !tx.IsCoinStake()) {
+        if (!tx.IsCoinBase() && !IsPqCapCoinstake(block, i)) {
             for (size_t input_index = 0; input_index < tx.vin.size(); ++input_index) {
                 const CTxIn& input = tx.vin[input_index];
                 const auto created = earlier.find(input.prevout.hash);
@@ -2255,10 +2262,10 @@ bool CheckPqCapBlock(const CBlock& block, CBlockIndex* pindex, CCoinsViewCache& 
     uint64_t pq_weight = 0;
     uint32_t pq_count = 0;
     std::map<uint256, const CTransaction*> earlier;
-    for (const CTransactionRef& tx_ref : block.vtx) {
-        const CTransaction& tx = *tx_ref;
+    for (size_t i = 0; i < block.vtx.size(); ++i) {
+        const CTransaction& tx = *block.vtx[i];
         bool is_pq = false;
-        if (!tx.IsCoinBase() && !tx.IsCoinStake()) {
+        if (!tx.IsCoinBase() && !IsPqCapCoinstake(block, i)) {
             for (const CTxIn& input : tx.vin) {
                 const auto created = earlier.find(input.prevout.hash);
                 if (created != earlier.end()) {

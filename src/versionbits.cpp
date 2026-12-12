@@ -172,11 +172,11 @@ protected:
     int64_t EndTime(const Consensus::Params& params) const override { return params.vDeployments[id].nTimeout; }
     int Period(const Consensus::Params& params) const override
     {
-        return id == Consensus::DEPLOYMENT_PQ_MLDSA ? 4 : params.nMinerConfirmationWindow;
+        return id == Consensus::DEPLOYMENT_PQ_MLDSA ? params.nPqMldsaConfirmationWindow : params.nMinerConfirmationWindow;
     }
     int Threshold(const Consensus::Params& params) const override
     {
-        return id == Consensus::DEPLOYMENT_PQ_MLDSA ? 3 : params.nRuleChangeActivationThreshold;
+        return id == Consensus::DEPLOYMENT_PQ_MLDSA ? params.nPqMldsaActivationThreshold : params.nRuleChangeActivationThreshold;
     }
 
     bool Condition(const CBlockIndex* pindex, const Consensus::Params& params) const override

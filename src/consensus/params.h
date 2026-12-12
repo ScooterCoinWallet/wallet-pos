@@ -93,6 +93,9 @@ struct Params {
      */
     uint32_t nRuleChangeActivationThreshold;
     uint32_t nMinerConfirmationWindow;
+    /** PQ deployment window and threshold, explicit for each network. */
+    uint32_t nPqMldsaConfirmationWindow{0};
+    uint32_t nPqMldsaActivationThreshold{0};
     BIP9Deployment vDeployments[MAX_VERSION_BITS_DEPLOYMENTS];
     /**
      * PQ witness profiles accepted once DEPLOYMENT_PQ_MLDSA is ACTIVE, as a set:

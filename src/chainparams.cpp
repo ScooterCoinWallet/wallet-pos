@@ -76,6 +76,10 @@ public:
         consensus.fPoSNoRetargeting = false;
         consensus.nRuleChangeActivationThreshold = 432; // 75% of 576
         consensus.nMinerConfirmationWindow = 576; // 24*60/2,5
+        // Placeholder only: the production PQ window/threshold remains an open
+        // operator decision, and this deployment stays unscheduled below.
+        consensus.nPqMldsaConfirmationWindow = consensus.nMinerConfirmationWindow;
+        consensus.nPqMldsaActivationThreshold = consensus.nRuleChangeActivationThreshold;
         consensus.MinBIP9WarningHeight = consensus.SegwitHeight + consensus.nMinerConfirmationWindow;
         consensus.nLastPOWBlock = 385021;
         consensus.nMPoSRewardRecipients = 10;
@@ -210,6 +214,10 @@ public:
         consensus.fPoSNoRetargeting = false;
         consensus.nRuleChangeActivationThreshold = 1512; // 75% for testchains
         consensus.nMinerConfirmationWindow = 2016; // nPowTargetTimespan / nPowTargetSpacing
+        // Placeholder only: the production PQ window/threshold remains an open
+        // operator decision, and this deployment stays unscheduled below.
+        consensus.nPqMldsaConfirmationWindow = consensus.nMinerConfirmationWindow;
+        consensus.nPqMldsaActivationThreshold = consensus.nRuleChangeActivationThreshold;
         consensus.MinBIP9WarningHeight = consensus.SegwitHeight + consensus.nMinerConfirmationWindow;
         consensus.nLastPOWBlock = 501;
         consensus.nMPoSRewardRecipients = 10;
@@ -314,6 +322,8 @@ public:
         consensus.fPoSNoRetargeting = true;
         consensus.nRuleChangeActivationThreshold = 108; // 75% for testchains
         consensus.nMinerConfirmationWindow = 144; // Faster than normal for regtest (144 instead of 2016)
+        consensus.nPqMldsaConfirmationWindow = 4;
+        consensus.nPqMldsaActivationThreshold = 3;
         consensus.nLastPOWBlock = 110; // PQ soft-fork PoC: real PoS from height 111 on the isolated regtest chain
         consensus.nMPoSRewardRecipients = 10;
         consensus.nFirstMPoSBlock = 5000;

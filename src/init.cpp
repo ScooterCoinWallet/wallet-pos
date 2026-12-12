@@ -1230,13 +1230,34 @@ static std::string PqProfileSetDescription(uint32_t enabled_profiles)
     return description.empty() ? "none" : description;
 }
 
-static bool WritePqProfileDatadirMarker(const fs::path& marker, uint32_t enabled_profiles, std::string& error)
+static std::string PqCapDescription(const Consensus::Params& params)
+{
+    return strprintf("mode=%s,weight=%llu,count=%u,window=%u,window_max=%llu",
+                     PqCapModeName(params.pqCapMode),
+                     static_cast<unsigned long long>(params.pqCapWeight), params.pqCapCount,
+                     params.pqCapWindow, static_cast<unsigned long long>(params.pqCapWindowMax));
+}
+
+static bool SamePqCap(const Consensus::Params& left, const Consensus::Params& right)
+{
+    return left.pqCapMode == right.pqCapMode && left.pqCapWeight == right.pqCapWeight &&
+           left.pqCapCount == right.pqCapCount && left.pqCapWindow == right.pqCapWindow &&
+           left.pqCapWindowMax == right.pqCapWindowMax;
+}
+
+static bool WritePqProfileDatadirMarker(const fs::path& marker, uint32_t enabled_profiles,
+                                        const Consensus::Params& params, std::string& error)
 {
     fs::path temporary = marker;
     temporary += ".tmp";
     {
         fsbridge::ofstream file(temporary, std::ios::out | std::ios::trunc);
         file << "pq_enabled_profiles=" << enabled_profiles << "\n";
+        file << "pq_cap_mode=" << PqCapModeName(params.pqCapMode) << "\n";
+        file << "pq_cap_weight=" << params.pqCapWeight << "\n";
+        file << "pq_cap_count=" << params.pqCapCount << "\n";
+        file << "pq_cap_window=" << params.pqCapWindow << "\n";
+        file << "pq_cap_window_max=" << params.pqCapWindowMax << "\n";
         file.close();
         if (!file) {
             fs::remove(temporary);
@@ -1255,26 +1276,61 @@ static bool WritePqProfileDatadirMarker(const fs::path& marker, uint32_t enabled
 bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, bool reindex, std::string& error)
 {
     error.clear();
+    const Consensus::Params& requested_params = Params().GetConsensus();
     const fs::path marker = datadir / PQ_PROFILE_DATADIR_FILENAME;
     if (!fs::exists(marker)) {
-        return WritePqProfileDatadirMarker(marker, enabled_profiles, error);
+        return WritePqProfileDatadirMarker(marker, enabled_profiles, requested_params, error);
     }
 
     fsbridge::ifstream file(marker);
-    std::string line;
+    std::string lines[6];
     std::string extra;
+    bool valid = file.is_open();
+    for (std::string& line : lines) {
+        valid = valid && static_cast<bool>(std::getline(file, line));
+    }
+    valid = valid && !std::getline(file, extra);
+
+    const auto marker_value = [](const std::string& line, const char* key, std::string& value) {
+        const std::string prefix = strprintf("%s=", key);
+        if (line.compare(0, prefix.size(), prefix) != 0) return false;
+        value = line.substr(prefix.size());
+        return !value.empty();
+    };
+    std::string profile_value;
+    std::string mode_value;
+    std::string weight_value;
+    std::string count_value;
+    std::string window_value;
+    std::string window_max_value;
     uint32_t stored_profiles = 0;
-    const std::string prefix = "pq_enabled_profiles=";
-    const bool valid = file.is_open() && std::getline(file, line) &&
-                       !std::getline(file, extra) &&
-                       line.compare(0, prefix.size(), prefix) == 0 &&
-                       ParseUInt32(line.substr(prefix.size()), &stored_profiles);
+    Consensus::Params stored_params = requested_params;
+    valid = valid && marker_value(lines[0], "pq_enabled_profiles", profile_value) &&
+            marker_value(lines[1], "pq_cap_mode", mode_value) &&
+            marker_value(lines[2], "pq_cap_weight", weight_value) &&
+            marker_value(lines[3], "pq_cap_count", count_value) &&
+            marker_value(lines[4], "pq_cap_window", window_value) &&
+            marker_value(lines[5], "pq_cap_window_max", window_max_value) &&
+            ParseUInt32(profile_value, &stored_profiles) &&
+            ParseUInt64(weight_value, &stored_params.pqCapWeight) &&
+            ParseUInt32(count_value, &stored_params.pqCapCount) &&
+            ParseUInt32(window_value, &stored_params.pqCapWindow) &&
+            ParseUInt64(window_max_value, &stored_params.pqCapWindowMax);
+    if (valid) {
+        if (mode_value == "weight") {
+            stored_params.pqCapMode = Consensus::PqCapMode::WEIGHT;
+        } else if (mode_value == "count") {
+            stored_params.pqCapMode = Consensus::PqCapMode::COUNT;
+        } else {
+            valid = false;
+        }
+    }
     if (!valid) {
         if (!reindex) {
             error = "Invalid PQ profile marker in this regtest datadir. Use a fresh datadir or restart with -reindex to rebuild the chain and marker.";
             return false;
         }
-        return WritePqProfileDatadirMarker(marker, enabled_profiles, error);
+        return WritePqProfileDatadirMarker(marker, enabled_profiles, requested_params, error);
     }
 
     if (stored_profiles != enabled_profiles && !reindex) {
@@ -1282,8 +1338,13 @@ bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, b
                           PqProfileSetDescription(stored_profiles), PqProfileSetDescription(enabled_profiles));
         return false;
     }
-    if (stored_profiles != enabled_profiles) {
-        return WritePqProfileDatadirMarker(marker, enabled_profiles, error);
+    if (!SamePqCap(stored_params, requested_params) && !reindex) {
+        error = strprintf("Regtest PQ cap mismatch: this datadir uses %s, but the requested cap is %s. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested cap.",
+                          PqCapDescription(stored_params), PqCapDescription(requested_params));
+        return false;
+    }
+    if (stored_profiles != enabled_profiles || !SamePqCap(stored_params, requested_params)) {
+        return WritePqProfileDatadirMarker(marker, enabled_profiles, requested_params, error);
     }
     return true;
 }

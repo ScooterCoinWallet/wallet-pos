@@ -65,6 +65,16 @@ CMutableTransaction Spend(const COutPoint& outpoint, const CScript& script_sig =
     return tx;
 }
 
+CMutableTransaction CoinstakeShapedSpend(const COutPoint& outpoint)
+{
+    CMutableTransaction tx = Spend(outpoint);
+    tx.vout.clear();
+    tx.vout.emplace_back();
+    tx.vout[0].SetEmpty();
+    tx.vout.emplace_back(TEST_AMOUNT - 10000, CScript() << OP_TRUE);
+    return tx;
+}
+
 CBlock MakeBlock(const std::vector<CMutableTransaction>& transactions, const CScript& coinbase_output = CScript() << OP_TRUE)
 {
     CBlock block;
@@ -276,6 +286,29 @@ BOOST_AUTO_TEST_CASE(option_parsing)
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().pqCapWeight, 400000);
 }
 
+BOOST_AUTO_TEST_CASE(pq_deployment_window_is_per_network)
+{
+    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::TESTNET, CBaseChainParams::REGTEST}) {
+        const auto chainparams = CreateChainParams(chain);
+        const Consensus::Params& params = chainparams->GetConsensus();
+        const BIP9Stats stats = VersionBitsStatistics(nullptr, params, Consensus::DEPLOYMENT_PQ_MLDSA);
+        if (chain == CBaseChainParams::REGTEST) {
+            BOOST_CHECK_EQUAL(params.nPqMldsaConfirmationWindow, 4);
+            BOOST_CHECK_EQUAL(params.nPqMldsaActivationThreshold, 3);
+            BOOST_CHECK_EQUAL(stats.period, 4);
+            BOOST_CHECK_EQUAL(stats.threshold, 3);
+        } else {
+            BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+            BOOST_CHECK_EQUAL(params.nPqMldsaConfirmationWindow, params.nMinerConfirmationWindow);
+            BOOST_CHECK_EQUAL(params.nPqMldsaActivationThreshold, params.nRuleChangeActivationThreshold);
+            BOOST_CHECK_EQUAL(stats.period, params.nMinerConfirmationWindow);
+            BOOST_CHECK_EQUAL(stats.threshold, params.nRuleChangeActivationThreshold);
+            BOOST_CHECK(stats.period != 4);
+            BOOST_CHECK(stats.threshold != 3);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(weight_exact_boundary)
 {
     Consensus::Params params = ActiveParams();
@@ -455,6 +488,51 @@ BOOST_AUTO_TEST_CASE(coinbase_and_coinstake_output_bans)
     CBlock block = MakeBlock({coinstake});
     block.prevoutStake = classical;
     BOOST_CHECK(!CheckCap(block, index, view, params, "bad-pqmldsa-coinstake-output"));
+}
+
+BOOST_AUTO_TEST_CASE(pow_coinstake_shape_is_an_ordinary_pq_spend)
+{
+    Consensus::Params params = ActiveParams();
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint pq_outpoint(uint256S("23"), 0);
+    AddTestCoin(view, pq_outpoint, PqScript());
+    const CMutableTransaction pow_spend = CoinstakeShapedSpend(pq_outpoint);
+
+    CBlock pow_block = MakeBlock({pow_spend});
+    BOOST_REQUIRE(pow_block.vtx[1]->IsCoinStake());
+    BOOST_REQUIRE(pow_block.IsProofOfWork());
+    CBlockIndex pow_index = MakeIndex(::ChainActive().Tip());
+    params.pqCapWeight = GetTransactionWeight(*pow_block.vtx[1]) - 1;
+    BOOST_CHECK(!CheckCap(pow_block, pow_index, view, params, "bad-pqcap-weight"));
+    ++params.pqCapWeight;
+    BOOST_CHECK(CheckCap(pow_block, pow_index, view, params));
+    BOOST_CHECK_EQUAL(pow_index.nPqTxCount, 1);
+
+    CBlockUndo pow_undo;
+    pow_undo.vtxundo.resize(1);
+    pow_undo.vtxundo[0].vprevout.emplace_back(CTxOut(TEST_AMOUNT, PqScript()), 1, false, false);
+    uint32_t reconstructed = 0;
+    BOOST_CHECK(RecomputePqTxCount(pow_block, pow_undo, reconstructed));
+    BOOST_CHECK_EQUAL(reconstructed, 1);
+
+    // The actual PoS coinstake remains excluded, including on disk rebuild.
+    const COutPoint classical_outpoint(uint256S("24"), 0);
+    AddTestCoin(view, classical_outpoint, CScript() << OP_TRUE);
+    CBlock pos_block = MakeBlock({CoinstakeShapedSpend(classical_outpoint)});
+    pos_block.prevoutStake = classical_outpoint;
+    BOOST_REQUIRE(pos_block.IsProofOfStake());
+    CBlockIndex pos_index = MakeIndex(::ChainActive().Tip());
+    params.pqCapWeight = 1;
+    BOOST_CHECK(CheckCap(pos_block, pos_index, view, params));
+    BOOST_CHECK_EQUAL(pos_index.nPqTxCount, 0);
+
+    CBlockUndo pos_undo;
+    pos_undo.vtxundo.resize(1);
+    pos_undo.vtxundo[0].vprevout.emplace_back(CTxOut(TEST_AMOUNT, CScript() << OP_TRUE), 1, false, false);
+    reconstructed = 100;
+    BOOST_CHECK(RecomputePqTxCount(pos_block, pos_undo, reconstructed));
+    BOOST_CHECK_EQUAL(reconstructed, 0);
 }
 
 BOOST_AUTO_TEST_CASE(post_signing_coinstake_output_guard)

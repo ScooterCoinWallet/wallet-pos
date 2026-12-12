@@ -44,17 +44,19 @@ For every candidate, including an RBF replacement, the cheap PQ work precedes
 `PrecomputedTransactionData` and all script verification:
 
 1. classify against prevouts;
-2. check the PQ entry allocation and the package's PQ weight or count;
-3. check the applicable global, rolling PQ and static PQ fee floors;
-4. for a network-received transaction, acquire its per-peer PQ relay slot and
+2. check the PQ entry allocation and the applicable global, rolling PQ and
+   static PQ fee floors;
+3. for a network-received transaction, acquire its per-peer PQ relay slot and
    charge its serialized bytes;
+4. after RBF conflicts and their descendants are known, recheck the package's
+   PQ weight or count and the fee floors, excluding conflicting entries from
+   the replacement's ancestor totals;
 5. only then run policy and consensus script checks.
 
-The package totals and fee check are repeated after RBF conflicts and their
-descendants are known. Conflicting entries are excluded from the replacement's
-ancestor totals. The relay charge is made at most once even though the lane
-check runs twice. Transactions restored from disconnected blocks have no relay
-callback and are not charged.
+The relay charge is made at most once even though the lane check runs twice. A
+package rejected by the second pass can therefore already carry that single
+first-pass charge, but it reaches no ML-DSA verification. Transactions restored
+from disconnected blocks have no relay callback and are not charged.
 
 The `pq_mempool_tests` C++ cases use the process-wide ML-DSA verification counter
 to prove zero library calls for rejected low-fee, over-cap and relay-budget

@@ -45,9 +45,9 @@ def start_receiver(ordinal, burst, rate):
     conf.chmod(0o600)
     selected = dict(lane.DEFAULT_CAP)
     if selected["mode"] == "weight":
-        # Keep ordinary one-input spends admissible while allowing a small
-        # multi-input invalid-signature transaction to exercise the package cap.
-        selected["weight_limit"] = 5_900 if pq.PROFILE_NAME == "mldsa65" else 4_200
+        # Keep a one-input parent and its one-input orphan child admissible as
+        # a package while a three-input invalid-signature spend exercises the cap.
+        selected["weight_limit"] = 12_000 if pq.PROFILE_NAME == "mldsa65" else 9_000
     args = [
         str(cfg["bin"]), f"-datadir={datadir}", "-regtest", "-server=1", "-listen=1",
         "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4", "-keypool=6",
@@ -238,18 +238,18 @@ def announcement_setup():
         observer.close()
 
 
-def require_rejection_before_scripts(debug, reason, label):
+def require_rejection_before_scripts(debug, reason, label, expected_relay_charges=0):
     require(f"{label} reports {reason}", reason in debug, debug)
     require(f"{label} never reaches the ML-DSA policy-script boundary",
             "PQ relay policy passed:" not in debug, debug)
-    require(f"{label} is rejected before a peer relay charge",
-            "PQ relay bytes charged:" not in debug, debug)
+    require(f"{label} has the expected peer relay charge count",
+            debug.count("PQ relay bytes charged:") == expected_relay_charges, debug)
 
 
 def precheck_ordering_case(sender, receiver_cap):
     """Raw-peer proof for fee and package ordering in both cap modes."""
-    # Refill enough for two count-mode parents and the final valid probe. The
-    # rejected transactions themselves must not consume any of those tokens.
+    # Refill enough for two count-mode parents, the final valid probe and the
+    # single first-pass relay charge made before an over-cap package rejection.
     time.sleep(3.2)
 
     low_fee = lane.lane_tx([cap.NATIVE.pop(0)], fee=0, valid=False, output=pq.P2PK)
@@ -262,9 +262,9 @@ def precheck_ordering_case(sender, receiver_cap):
 
     accepted = 0
     if receiver_cap["mode"] == "weight":
-        over_cap = lane.lane_tx([cap.NATIVE.pop(0), cap.NATIVE.pop(0)],
+        over_cap = lane.lane_tx([cap.NATIVE.pop(0), cap.NATIVE.pop(0), cap.NATIVE.pop(0)],
                                 fee=20_000, valid=False, output=pq.P2PK)
-        require("two-input invalid PQ spend exceeds the receiver's small weight cap",
+        require("three-input invalid PQ spend exceeds the receiver's small weight cap",
                 cap.weight(over_cap) > receiver_cap["weight_limit"],
                 f"weight={cap.weight(over_cap)} cap={receiver_cap['weight_limit']}")
         debug_start = (base.RUN / "Q/regtest/debug.log").stat().st_size
@@ -272,7 +272,8 @@ def precheck_ordering_case(sender, receiver_cap):
         ping(sender)
         debug = base.debug_tail("Q", debug_start)[1]
         require_rejection_before_scripts(debug, "pq-lane-package-too-large",
-                                         "over-cap invalid-signature PQ spend")
+                                         "over-cap invalid-signature PQ spend",
+                                         expected_relay_charges=1)
     else:
         parent = lane.lane_tx([cap.NATIVE.pop(0)], fee=20_000)
         sender.send("tx", parent.serialize_with_witness())
@@ -290,7 +291,8 @@ def precheck_ordering_case(sender, receiver_cap):
         ping(sender)
         debug = base.debug_tail("Q", debug_start)[1]
         require_rejection_before_scripts(debug, "pq-lane-package-too-large",
-                                         "third invalid-signature PQ package member")
+                                         "third invalid-signature PQ package member",
+                                         expected_relay_charges=1)
 
     # This accepted transaction closes the counter interval across both rejected
     # cases: any hidden verification by either rejection would make a delta > 2.

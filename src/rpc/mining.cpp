@@ -109,6 +109,10 @@ static UniValue getnetworkhashps(const JSONRPCRequest& request)
 
 static UniValue generateBlocks(const CTxMemPool& mempool, const CScript& coinbase_script, int nGenerate, uint64_t nMaxTries)
 {
+    if (!ArePqOutputsAllowed({CTxOut(0, coinbase_script)})) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, PQ_PREACTIVE_OUTPUT_ERROR);
+    }
+
     int nHeightEnd = 0;
     int nHeight = 0;
 

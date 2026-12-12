@@ -121,15 +121,16 @@ def stop(node):
     check(f"{node} stopped by RPC and exited", stopped and code == 0, f"process exit={code}")
 
 
-def refuses(node, label, method, *params, code, text=REFUSAL):
+def refuses(node, label, method, *params, code, text=REFUSAL, exact=False):
     """One independent CHECK per path: the call fails with the agreed code and text."""
     try:
         result = rpc(node, method, *params, quiet=True)
         check(f"{node} {label}: {method} refuses before ACTIVE", False, f"unexpected success {str(result)[:120]}")
     except base.RPCError as error:
         log(f"  rpc {node} {method} -> error code={error.code} message={error.message!r}")
+        message_matches = error.message == text if exact else text in error.message
         check(f"{node} {label}: {method} refuses before ACTIVE (code {code})",
-              error.code == code and text in error.message, f"code={error.code} message={error.message!r}")
+              error.code == code and message_matches, f"code={error.code} message={error.message!r}")
 
 
 def succeeds(node, label, method, *params):
@@ -223,6 +224,15 @@ def main():
     rpc("P", "backupwallet", str(key_backup))
     check("P always-active: getwalletinfo pq_protection=active", rpc("P", "getwalletinfo")["pq_protection"] == "active")
 
+    # The pre-ACTIVE RPC gate opens after ACTIVE. Zero blocks isolate that gate
+    # from the separate, unchanged consensus ban on native PQ PoW coinbases.
+    external_script = CScript(bytes.fromhex(rpc("P", "getaddressinfo", external)["scriptPubKey"]))
+    active_address = succeeds("P", "ACTIVE coinbase recipient gate", "generatetoaddress", 0, external)
+    active_descriptor = succeeds("P", "ACTIVE coinbase descriptor gate", "generatetodescriptor", 0,
+                                 descriptor("P", f"raw({bytes(external_script).hex()})"))
+    check("ACTIVE generatetoaddress passes the pre-ACTIVE gate", active_address == [])
+    check("ACTIVE generatetodescriptor passes the pre-ACTIVE gate", active_descriptor == [])
+
     legacy = rpc("P", "getnewaddress", "", "legacy")
     rpc("P", "generatetoaddress", 5, legacy)
     pow_hashes = rpc("P", "generatetodescriptor", 105, descriptor("P", f"pk({base.PUB.hex()})"))
@@ -247,6 +257,13 @@ def main():
     require("U has no PQ deployment", "pqmldsa" not in rpc("U", "getblockchaininfo")["softforks"])
     pq.deployment("started")
     wallet_summary("P", "unprotected", 0, 0, "defined, no PQ output yet")
+
+    preactive_tip = rpc("P", "getbestblockhash")
+    refuses("P", "coinbase recipient", "generatetoaddress", 1, address,
+            code=RPC_INVALID_PARAMETER, exact=True)
+    refuses("P", "coinbase descriptor", "generatetodescriptor", 1,
+            descriptor("P", f"raw({bytes(script).hex()})"), code=RPC_INVALID_PARAMETER, exact=True)
+    check("refused PQ generate RPCs did not extend the chain", rpc("P", "getbestblockhash") == preactive_tip)
 
     # Wallet broadcast and the senders: the reloaded payment is refused by policy.
     check("P wallet reload did not re-admit its pre-ACTIVE PQ payment",
@@ -378,10 +395,26 @@ def main():
     for node, port, vbparams in (("failed", 29303, VB_FAILED), ("undefined", 29304, VB_UNDEFINED)):
         base.last_time += 16
         start(node, "P", port, vbparams, backup=key_backup)
-        native_hash, = rpc(node, "generatetoaddress", 1, address)
+        refuses(node, "coinbase recipient", "generatetoaddress", 1, address,
+                code=RPC_INVALID_PARAMETER, exact=True)
+        refuses(node, "coinbase descriptor", "generatetodescriptor", 1,
+                descriptor(node, f"raw({bytes(script).hex()})"), code=RPC_INVALID_PARAMETER, exact=True)
+        check(f"{node}: refused PQ generate RPCs left the genesis tip", rpc(node, "getblockcount") == 0)
+
+        # Consensus still accepts a pre-ACTIVE PQ coinbase. The unpatched node
+        # supplies it over loopback P2P, rather than P's now-refused generate RPC.
+        builder = f"{node}-U"
+        start(builder, "U", port + 100)
+        pq.add_peer(node, builder)
+        pq.peers("phase 2", (node, builder))
+        native_hash, = rpc(builder, "generatetoaddress", 1, address)
+        pq.agree(native_hash, nodes=(node, builder))
         wrapped_hash, = rpc(node, "generatetodescriptor", 1, descriptor(node, f"raw({bytes(wrapped).hex()})"))
         classical_hash, = rpc(node, "generatetodescriptor", 1, descriptor(node, f"pk({base.PUB.hex()})"))
         rpc(node, "generatetodescriptor", 105, descriptor(node, f"pk({base.PUB.hex()})"))
+        pq.agree(rpc(node, "getbestblockhash"), nodes=(node, builder))
+        pq.drop_peer(node, builder)
+        stop(builder)
         status = rpc(node, "getblockchaininfo")["softforks"].get("pqmldsa", {}).get("bip9", {}).get("status")
         log(f"{node}: pqmldsa bip9 status={status}")
         if node == "failed":

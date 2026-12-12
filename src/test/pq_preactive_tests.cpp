@@ -9,11 +9,15 @@
 #include <coins.h>
 #include <consensus/validation.h>
 #include <key.h>
+#include <key_io.h>
 #include <policy/policy.h>
+#include <rpc/protocol.h>
+#include <rpc/server.h>
 #include <script/interpreter.h>
 #include <script/standard.h>
 #include <test/util/setup_common.h>
 #include <txmempool.h>
+#include <univalue.h>
 #include <util/rbf.h>
 #include <util/strencodings.h>
 #include <util/system.h>
@@ -152,6 +156,24 @@ PqProtection ProtectionAt(const CBlockIndex* prev, const Consensus::Params& para
     return protection;
 }
 
+void CheckGenerateRefusal(const std::string& method, const std::string& destination)
+{
+    JSONRPCRequest request;
+    request.strMethod = method;
+    request.fHelp = false;
+    request.params = UniValue(UniValue::VARR);
+    request.params.push_back(1);
+    request.params.push_back(destination);
+    if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    try {
+        tableRPC.execute(request);
+        BOOST_FAIL(method + " unexpectedly created a block");
+    } catch (const UniValue& error) {
+        BOOST_CHECK_EQUAL(find_value(error, "code").get_int(), RPC_INVALID_PARAMETER);
+        BOOST_CHECK_EQUAL(find_value(error, "message").get_str(), PQ_PREACTIVE_OUTPUT_ERROR);
+    }
+}
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(pq_preactive_tests, PqPreactiveTestingSetup)
@@ -243,6 +265,20 @@ BOOST_AUTO_TEST_CASE(builder_gate_uses_native_recognition)
     BOOST_CHECK(GetPqProtection() == PqProtection::ACTIVE);
     BOOST_CHECK(IsPqPolicyAllowed());
     BOOST_CHECK(ArePqOutputsAllowed(pq));
+}
+
+BOOST_AUTO_TEST_CASE(generate_rpcs_refuse_native_pq_coinbase_before_active)
+{
+    SelectDeployment("pqmldsa:0:9223372036854775807");
+    const CScript pq_script = PqScript();
+    CTxDestination destination;
+    BOOST_REQUIRE(ExtractDestination(pq_script, destination));
+    const int initial_height = WITH_LOCK(cs_main, return ::ChainActive().Height());
+
+    CheckGenerateRefusal("generatetoaddress", EncodeDestination(destination));
+    CheckGenerateRefusal("generatetodescriptor", "raw(" + HexStr(pq_script) + ")");
+
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return ::ChainActive().Height()), initial_height);
 }
 
 BOOST_AUTO_TEST_CASE(mempool_refuses_before_active_for_every_reason)

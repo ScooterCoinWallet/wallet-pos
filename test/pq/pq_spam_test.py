@@ -401,7 +401,7 @@ def stake_one_block(round_number):
 
 def write_measurements():
     path = base.RUN / "measurements.csv"
-    if not METRICS:
+    if not METRICS or path.exists():
         return
     with path.open("x", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=list(METRICS[0]))

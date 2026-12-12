@@ -238,7 +238,7 @@ def main():
         psbt["psbt"], 1, witness_utxo_value(psbt_coin["txid"], psbt_coin["vout"]))
     lying_witness = replace_psbt_utxo(
         psbt["psbt"], 1, witness_utxo_value(psbt_coin["txid"], psbt_coin["vout"], Decimal("0.00000001")))
-    message = rpc_error("P", -22, "walletprocesspsbt", lying_witness, True)
+    message = rpc_error("P", -8, "walletprocesspsbt", lying_witness, True)
     require("PQ PSBT rejects a witness_utxo amount that disagrees with mapWallet",
             "witness_utxo disagrees with the wallet's prevout" in message, message)
     lying_decoded = rpc("P", "decodepsbt", lying_witness)
@@ -247,7 +247,7 @@ def main():
 
     wrong_transaction = bytes.fromhex(rpc("P", "getrawtransaction", automatic["txid"]))
     wrong_non_witness = replace_psbt_utxo(psbt["psbt"], 0, wrong_transaction)
-    message = rpc_error("P", -22, "walletprocesspsbt", wrong_non_witness, True)
+    message = rpc_error("P", -8, "walletprocesspsbt", wrong_non_witness, True)
     require("PQ PSBT rejects a non_witness_utxo with the wrong outpoint hash",
             "non_witness_utxo does not match its outpoint hash" in message, message)
     wrong_decoded = rpc("P", "decodepsbt", wrong_non_witness)

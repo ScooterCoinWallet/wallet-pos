@@ -256,9 +256,14 @@ def main():
     pq.agree(tip, ("R", "P"))
     pq.peers("foreign", ("R",))
     foreign_address = rpc("R", "getnewpqaddress")["address"]
-    foreign_txid = rpc("U", "sendtoaddress", foreign_address, 2)
-    foreign_vout = output_for_address("R", foreign_txid, foreign_address)
-    foreign_tx = wallet.tx_from_pool("U", foreign_txid)
+    foreign_script = base.CScript(bytes.fromhex(rpc("R", "getaddressinfo", foreign_address)["scriptPubKey"]))
+    foreign_source = base.stake_pool.pop(0)
+    foreign_tx = base.make_tx(
+        [(foreign_source[0], foreign_source[1], base.P2PK)],
+        [(2 * COIN, foreign_script), (foreign_source[2] - 2 * COIN - 100_000, base.P2PK)])
+    foreign_tx.rehash()
+    foreign_txid = rpc("U", "sendrawtransaction", base.ToHex(foreign_tx))
+    foreign_vout = 0
     tip = keystore.confirm(tip, (foreign_tx,), "spend-foreign-pq-funding")
     pq.agree(tip, ("U", "P", "R"))
     rpc_error("P", -5, "gettransaction", foreign_txid)
@@ -272,6 +277,7 @@ def main():
             "No usable key for this PQ output" in message, message)
     pq.peers("foreign end", ("R",))
     wallet.stop("R")
+    pq.NODES.pop("R")
 
     processed_witness = rpc("P", "walletprocesspsbt", honest_witness, True)
     require("honest witness-only PQ PSBT still signs against the wallet's own coin",

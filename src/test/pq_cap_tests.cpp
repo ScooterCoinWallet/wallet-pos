@@ -7,6 +7,7 @@
 #include <coins.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <init.h>
 #include <miner.h>
 #include <pow.h>
 #include <script/interpreter.h>
@@ -307,6 +308,62 @@ BOOST_AUTO_TEST_CASE(pq_deployment_window_is_per_network)
             BOOST_CHECK(stats.threshold != 3);
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(pq_deployment_marker_locks_window_and_threshold)
+{
+    const fs::path datadir = GetDataDir() / "pq-deployment-marker";
+    BOOST_REQUIRE(fs::create_directories(datadir));
+    const fs::path marker = datadir / PQ_PROFILE_DATADIR_FILENAME;
+    const uint32_t bit65 = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA65);
+    std::string error;
+    BOOST_REQUIRE(CheckPqProfileDatadir(datadir, bit65, false, error));
+
+    const auto read_marker = [&marker]() {
+        fsbridge::ifstream file(marker);
+        BOOST_REQUIRE(file.is_open());
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(file, line)) lines.push_back(line);
+        return lines;
+    };
+    const auto write_marker = [&marker](const std::vector<std::string>& lines) {
+        fsbridge::ofstream file(marker, std::ios::out | std::ios::trunc);
+        for (const std::string& line : lines) file << line << "\n";
+        file.close();
+        BOOST_REQUIRE(static_cast<bool>(file));
+    };
+
+    const std::vector<std::string> original = read_marker();
+    BOOST_REQUIRE_EQUAL(original.size(), 8U);
+    BOOST_CHECK_EQUAL(original[6], "pq_mldsa_confirmation_window=4");
+    BOOST_CHECK_EQUAL(original[7], "pq_mldsa_activation_threshold=3");
+
+    auto changed = original;
+    changed[6] = "pq_mldsa_confirmation_window=5";
+    write_marker(changed);
+    BOOST_CHECK(!CheckPqProfileDatadir(datadir, bit65, false, error));
+    BOOST_CHECK(error.find("Regtest PQ deployment mismatch:") != std::string::npos);
+    BOOST_CHECK(error.find("window=5,threshold=3") != std::string::npos);
+    BOOST_CHECK(error.find("window=4,threshold=3") != std::string::npos);
+    BOOST_CHECK(error.find("-reindex") != std::string::npos);
+
+    changed = original;
+    changed[7] = "pq_mldsa_activation_threshold=2";
+    write_marker(changed);
+    BOOST_CHECK(!CheckPqProfileDatadir(datadir, bit65, false, error));
+    BOOST_CHECK(error.find("window=4,threshold=2") != std::string::npos);
+    BOOST_CHECK(error.find("window=4,threshold=3") != std::string::npos);
+
+    // The six-line marker from an older build has unknown deployment history
+    // and fails closed.
+    write_marker(std::vector<std::string>(original.begin(), original.begin() + 6));
+    BOOST_CHECK(!CheckPqProfileDatadir(datadir, bit65, false, error));
+    BOOST_CHECK(error.find("Invalid PQ profile marker") != std::string::npos);
+    BOOST_CHECK(error.find("-reindex") != std::string::npos);
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, true, error));
+    BOOST_CHECK_EQUAL(read_marker().size(), 8U);
+    BOOST_CHECK(CheckPqProfileDatadir(datadir, bit65, false, error));
 }
 
 BOOST_AUTO_TEST_CASE(weight_exact_boundary)

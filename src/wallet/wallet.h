@@ -1357,6 +1357,8 @@ public:
 
 //! Number of bytes requested through the node's liboqs RNG callback (test instrumentation).
 uint64_t PqWalletStrongRandomBytesForTesting();
+//! Invoke the same bounded callback registered with liboqs (test instrumentation).
+void PqWalletStrongRandomBytesCallbackForTesting(uint8_t* output, size_t size);
 
 // Calculate the size of the transaction assuming all signatures are max size
 // Use DummySignatureCreator, which inserts 71 byte signatures everywhere.

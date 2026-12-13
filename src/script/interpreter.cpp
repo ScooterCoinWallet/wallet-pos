@@ -15,9 +15,16 @@
 #include <atomic>
 
 extern "C" {
+#include <oqs/oqsconfig.h>
 #include <oqs/sig.h>
 #include <oqs/sig_ml_dsa.h>
 }
+
+static_assert(OQS_VERSION_MAJOR == 0 && OQS_VERSION_MINOR == 14 && OQS_VERSION_PATCH == 0,
+              "PQ sources must compile against exactly liboqs 0.14.0");
+#if defined(OQS_VERSION_PRE_RELEASE)
+#error "PQ sources require a liboqs 0.14.0 release, not a pre-release"
+#endif
 
 namespace {
 

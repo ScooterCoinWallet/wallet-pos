@@ -3964,7 +3964,8 @@ static void PqWalletStrongRandomBytes(uint8_t* output, size_t size) noexcept
 {
     size_t offset = 0;
     while (offset < size) {
-        const int chunk = static_cast<int>(std::min<size_t>(size - offset, std::numeric_limits<int>::max()));
+        // GetStrongRandBytes accepts at most 32 bytes per invocation.
+        const int chunk = static_cast<int>(std::min<size_t>(size - offset, 32));
         GetStrongRandBytes(output + offset, chunk);
         offset += chunk;
     }
@@ -3974,6 +3975,11 @@ static void PqWalletStrongRandomBytes(uint8_t* output, size_t size) noexcept
 uint64_t PqWalletStrongRandomBytesForTesting()
 {
     return g_pq_wallet_strong_random_bytes.load(std::memory_order_relaxed);
+}
+
+void PqWalletStrongRandomBytesCallbackForTesting(uint8_t* output, size_t size)
+{
+    PqWalletStrongRandomBytes(output, size);
 }
 
 static void EnsurePqWalletRandomness()

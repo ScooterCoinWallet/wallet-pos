@@ -241,18 +241,37 @@ def main():
     message = rpc_error("P", -8, "walletprocesspsbt", lying_witness, True)
     require("PQ PSBT rejects a witness_utxo amount that disagrees with mapWallet",
             "witness_utxo disagrees with the wallet's prevout" in message, message)
-    lying_decoded = rpc("P", "decodepsbt", lying_witness)
-    require("rejected lying witness PSBT has no final PQ witness",
-            "final_scriptwitness" not in lying_decoded["inputs"][0], repr(lying_decoded["inputs"][0]))
 
     wrong_transaction = bytes.fromhex(rpc("P", "gettransaction", automatic["txid"])["hex"])
     wrong_non_witness = replace_psbt_utxo(psbt["psbt"], 0, wrong_transaction)
     message = rpc_error("P", -22, "walletprocesspsbt", wrong_non_witness, True)
     require("PQ PSBT rejects a non_witness_utxo with the wrong outpoint hash",
             "Non-witness UTXO does not match outpoint hash" in message, message)
-    original_decoded = rpc("P", "decodepsbt", psbt["psbt"])
-    require("rejected wrong-hash attempt leaves the original PSBT without a final PQ witness",
-            "final_scriptwitness" not in original_decoded["inputs"][0], repr(original_decoded["inputs"][0]))
+
+    # A hash-matching full transaction passes PSBT parsing but cannot make P
+    # sign another wallet's PQ coin. This exercises FillPSBT, not decodepsbt on
+    # the caller's unchanged input string.
+    wallet.start("R", "P", 29503)
+    pq.add_peer("R", "P")
+    pq.agree(tip, ("R", "P"))
+    pq.peers("foreign", ("R",))
+    foreign_address = rpc("R", "getnewpqaddress")["address"]
+    foreign_txid = rpc("U", "sendtoaddress", foreign_address, 2)
+    foreign_vout = output_for_address("R", foreign_txid, foreign_address)
+    foreign_tx = wallet.tx_from_pool("U", foreign_txid)
+    tip = keystore.confirm(tip, (foreign_tx,), "spend-foreign-pq-funding")
+    pq.agree(tip, ("U", "P", "R"))
+    rpc_error("P", -5, "gettransaction", foreign_txid)
+    foreign_raw = rpc("P", "createrawtransaction",
+                      [{"txid": foreign_txid, "vout": foreign_vout}], {destination: "1"})
+    foreign_psbt = replace_psbt_utxo(
+        rpc("P", "converttopsbt", foreign_raw), 0,
+        bytes.fromhex(rpc("R", "gettransaction", foreign_txid)["hex"]))
+    message = rpc_error("P", -8, "walletprocesspsbt", foreign_psbt, True)
+    require("FillPSBT refuses a hash-matching non_witness_utxo without a usable PQ key",
+            "No usable key for this PQ output" in message, message)
+    pq.peers("foreign end", ("R",))
+    wallet.stop("R")
 
     processed_witness = rpc("P", "walletprocesspsbt", honest_witness, True)
     require("honest witness-only PQ PSBT still signs against the wallet's own coin",

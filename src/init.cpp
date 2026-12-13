@@ -1245,6 +1245,18 @@ static bool SamePqCap(const Consensus::Params& left, const Consensus::Params& ri
            left.pqCapWindowMax == right.pqCapWindowMax;
 }
 
+static std::string PqDeploymentDescription(const Consensus::Params& params)
+{
+    return strprintf("window=%u,threshold=%u", params.nPqMldsaConfirmationWindow,
+                     params.nPqMldsaActivationThreshold);
+}
+
+static bool SamePqDeployment(const Consensus::Params& left, const Consensus::Params& right)
+{
+    return left.nPqMldsaConfirmationWindow == right.nPqMldsaConfirmationWindow &&
+           left.nPqMldsaActivationThreshold == right.nPqMldsaActivationThreshold;
+}
+
 static bool WritePqProfileDatadirMarker(const fs::path& marker, uint32_t enabled_profiles,
                                         const Consensus::Params& params, std::string& error)
 {
@@ -1258,6 +1270,8 @@ static bool WritePqProfileDatadirMarker(const fs::path& marker, uint32_t enabled
         file << "pq_cap_count=" << params.pqCapCount << "\n";
         file << "pq_cap_window=" << params.pqCapWindow << "\n";
         file << "pq_cap_window_max=" << params.pqCapWindowMax << "\n";
+        file << "pq_mldsa_confirmation_window=" << params.nPqMldsaConfirmationWindow << "\n";
+        file << "pq_mldsa_activation_threshold=" << params.nPqMldsaActivationThreshold << "\n";
         file.close();
         if (!file) {
             fs::remove(temporary);
@@ -1283,7 +1297,7 @@ bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, b
     }
 
     fsbridge::ifstream file(marker);
-    std::string lines[6];
+    std::string lines[8];
     std::string extra;
     bool valid = file.is_open();
     for (std::string& line : lines) {
@@ -1303,6 +1317,8 @@ bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, b
     std::string count_value;
     std::string window_value;
     std::string window_max_value;
+    std::string deployment_window_value;
+    std::string deployment_threshold_value;
     uint32_t stored_profiles = 0;
     Consensus::Params stored_params = requested_params;
     valid = valid && marker_value(lines[0], "pq_enabled_profiles", profile_value) &&
@@ -1311,11 +1327,15 @@ bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, b
             marker_value(lines[3], "pq_cap_count", count_value) &&
             marker_value(lines[4], "pq_cap_window", window_value) &&
             marker_value(lines[5], "pq_cap_window_max", window_max_value) &&
+            marker_value(lines[6], "pq_mldsa_confirmation_window", deployment_window_value) &&
+            marker_value(lines[7], "pq_mldsa_activation_threshold", deployment_threshold_value) &&
             ParseUInt32(profile_value, &stored_profiles) &&
             ParseUInt64(weight_value, &stored_params.pqCapWeight) &&
             ParseUInt32(count_value, &stored_params.pqCapCount) &&
             ParseUInt32(window_value, &stored_params.pqCapWindow) &&
-            ParseUInt64(window_max_value, &stored_params.pqCapWindowMax);
+            ParseUInt64(window_max_value, &stored_params.pqCapWindowMax) &&
+            ParseUInt32(deployment_window_value, &stored_params.nPqMldsaConfirmationWindow) &&
+            ParseUInt32(deployment_threshold_value, &stored_params.nPqMldsaActivationThreshold);
     if (valid) {
         if (mode_value == "weight") {
             stored_params.pqCapMode = Consensus::PqCapMode::WEIGHT;
@@ -1343,7 +1363,13 @@ bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, b
                           PqCapDescription(stored_params), PqCapDescription(requested_params));
         return false;
     }
-    if (stored_profiles != enabled_profiles || !SamePqCap(stored_params, requested_params)) {
+    if (!SamePqDeployment(stored_params, requested_params) && !reindex) {
+        error = strprintf("Regtest PQ deployment mismatch: this datadir uses %s, but the requested deployment is %s. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested deployment.",
+                          PqDeploymentDescription(stored_params), PqDeploymentDescription(requested_params));
+        return false;
+    }
+    if (stored_profiles != enabled_profiles || !SamePqCap(stored_params, requested_params) ||
+        !SamePqDeployment(stored_params, requested_params)) {
         return WritePqProfileDatadirMarker(marker, enabled_profiles, requested_params, error);
     }
     return true;

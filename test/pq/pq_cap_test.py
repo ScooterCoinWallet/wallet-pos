@@ -389,18 +389,19 @@ def cap_marker_case():
     start(node, "P", 11, changed, restart=True, vbparams="pqmldsa:-1:-1")
     marker = base.RUN / node / "regtest/pq_profile"
     lines = marker.read_text().splitlines()
-    require("PQ marker records every cap consensus parameter", len(lines) == 6 and lines[1:] == [
+    require("PQ marker records every cap and deployment consensus parameter", len(lines) == 8 and lines[1:] == [
         "pq_cap_mode=weight", f"pq_cap_weight={SMALL_WEIGHT + 1}", "pq_cap_count=4",
-        "pq_cap_window=24", "pq_cap_window_max=48"], repr(lines))
+        "pq_cap_window=24", "pq_cap_window_max=48", "pq_mldsa_confirmation_window=4",
+        "pq_mldsa_activation_threshold=3"], repr(lines))
     stop(node)
 
-    # A one-line marker from an older build has unknown cap history. Fail closed
-    # rather than silently adopting the currently requested values.
-    marker.write_text(lines[0] + "\n")
+    # A six-line marker from an older build has unknown deployment history.
+    # Fail closed rather than silently adopting the currently requested values.
+    marker.write_text("\n".join(lines[:6]) + "\n")
     expect_cap_start_failure(node, changed, ("Invalid PQ profile marker", "-reindex"))
     start(node, "P", 11, changed, restart=True, vbparams="pqmldsa:-1:-1", extra_args=("-reindex=1",))
     require("reindex restores a complete marker after legacy-marker recovery",
-            len(marker.read_text().splitlines()) == 6)
+            len(marker.read_text().splitlines()) == 8)
     stop(node)
     NODES.pop(node)
 

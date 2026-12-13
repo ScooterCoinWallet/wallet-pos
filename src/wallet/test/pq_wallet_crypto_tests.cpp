@@ -94,6 +94,15 @@ static CScript GenerateWalletPqKey(CWallet& wallet, CPrivKey& plaintext)
     return GetScriptForDestination(destination);
 }
 
+BOOST_AUTO_TEST_CASE(pq_rng_callback_chunks_large_requests)
+{
+    std::vector<unsigned char> output(97, 0xa5);
+    const uint64_t before = PqWalletStrongRandomBytesForTesting();
+    BOOST_REQUIRE_NO_THROW(PqWalletStrongRandomBytesCallbackForTesting(output.data(), output.size()));
+    BOOST_CHECK_EQUAL(PqWalletStrongRandomBytesForTesting(), before + output.size());
+    BOOST_CHECK(std::any_of(output.begin(), output.end(), [](unsigned char byte) { return byte != 0xa5; }));
+}
+
 BOOST_AUTO_TEST_CASE(pq_keygen_and_validation_use_node_rng)
 {
     const uint64_t before = PqWalletStrongRandomBytesForTesting();

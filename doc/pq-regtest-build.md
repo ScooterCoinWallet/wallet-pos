@@ -99,6 +99,26 @@ do not set `LIBS` or `CXXFLAGS` manually. `--with-liboqs` requires an absolute
 install prefix produced by the helper. Linking fails if the required static
 library is absent.
 
+### Configure-time liboqs validation
+
+`--with-liboqs=PREFIX` prepends `PREFIX/include` to the compiler include path so
+an earlier system or caller-supplied `oqs/` directory cannot override the
+explicit pinned installation.
+
+Configure compiles a check against `oqs/oqsconfig.h` and fails unless the
+version macros identify exactly liboqs 0.14.0, no pre-release marker is defined,
+and both `OQS_ENABLE_SIG_ml_dsa_44` and `OQS_ENABLE_SIG_ml_dsa_65` are enabled.
+The failure is:
+
+    --with-liboqs requires exactly liboqs 0.14.0 with ML-DSA-44 and ML-DSA-65 enabled
+
+The static library is still linked by its absolute path under the same prefix.
+Configure also runs a linked-library check that requires `OQS_version()` to
+return exactly `0.14.0`; a mismatch fails with `the linked liboqs library must
+report exactly version 0.14.0`. These configure checks complement, but do not
+replace, the pinned ZIP SHA-256, archive-commit, minimal-build, KAT and ACVP
+provenance checks.
+
 ## Witness profiles
 
 A PQ spend of an `OP_1 <32-byte program>` output carries exactly three witness
@@ -149,17 +169,41 @@ keep the deployment unscheduled with `{ML-DSA-65}` as the set.
 `getblockchaininfo` reports the enabled profiles as
 `softforks.pqmldsa.pq_profiles`. The option is listed under `-help-debug`.
 
-The first start writes the selected set to the network-specific marker
-`regtest/pq_profile`. A later ordinary start with a different profile fails
-with this error (with the stored and requested profile names substituted):
+The first start writes the selected profile set and every PQ cap and deployment
+consensus parameter to the network-specific marker `regtest/pq_profile`. The
+marker contains `pq_enabled_profiles`, `pq_cap_mode`, `pq_cap_weight`,
+`pq_cap_count`, `pq_cap_window`, `pq_cap_window_max`,
+`pq_mldsa_confirmation_window`, and `pq_mldsa_activation_threshold`.
+
+A later ordinary start must select exactly the same profile set, cap parameters,
+and deployment window/threshold. A profile change fails with:
 
 ```text
 Regtest PQ profile mismatch: this datadir uses <stored>, but -pqprofile selects <requested>. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested profile.
 ```
 
-To change profiles, either use a fresh datadir or restart with `-reindex`, which
-rebuilds the chain and rewrites the marker. An invalid marker also fails closed;
-`-reindex` is the explicit recovery path.
+A cap change fails with an error of this form:
+
+```text
+Regtest PQ cap mismatch: this datadir uses <stored-cap>, but the requested cap is <requested-cap>. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested cap.
+```
+
+A deployment window or threshold change fails with an error of this form:
+
+```text
+Regtest PQ deployment mismatch: this datadir uses <stored-deployment>, but the requested deployment is <requested-deployment>. Use a fresh datadir or restart with -reindex to rebuild the chain with the requested deployment.
+```
+
+To change the profile, cap, or deployment parameters, use a fresh datadir or
+restart with `-reindex`. Reindexing rewrites the marker and revalidates the chain
+under the requested consensus parameters. A block valid under the old cap but
+invalid under the new cap is rejected during this rebuild; operators must not
+assume that a cap change preserves the previous active chain.
+
+An invalid or incomplete marker fails closed. In particular, a one-line marker
+written by an older build lacks the cap and deployment fields, and a six-line
+marker lacks the deployment fields; either requires `-reindex`. The new build
+does not silently adopt the currently requested cap or deployment values.
 
 ### PQ transaction caps
 
@@ -288,9 +332,11 @@ wallet and phase-0 groups. See `test/pq/README.md` for counts and logs.
 - The marker is written in text mode and the temporary file is not fsynced
   before rename. A marker created by a Windows build may be rejected as invalid
   by a Linux build because of its CRLF line ending; use `-reindex` to rewrite it.
-- A datadir created before the marker existed adopts the selected profile on its
-  first start with the new binary, without revalidating already-connected
-  blocks. Use a fresh datadir when switching such a datadir to another profile.
+- A datadir created before any marker existed adopts the selected profile, cap,
+  and deployment parameters on its first start with the new binary, without
+  revalidating already-connected blocks. Use a fresh datadir when changing such
+  a datadir's consensus selection. A legacy one-line or six-line profile marker
+  is instead incomplete and fails closed until `-reindex` rewrites it.
 
 Run regtest nodes only with loopback binding, DNS seeding and discovery
 disabled, and explicit loopback-only peers inside `unshare -Urn`. Stop them via

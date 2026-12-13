@@ -119,14 +119,15 @@ The explicit `--oqs-harness` and `--verify-bench` options, and the equivalent
 `PQ_*` environment variables shown in `run.sh`, support other build layouts.
 `PQ_FUNCTIONAL_FRAMEWORK` overrides the default in-repo functional framework.
 
-Expected successful output includes the 821-check consensus summary for the
+Expected successful output includes the 873-check consensus summary for the
 selected profile, a successful wallet summary from the profile-aware wallet
-suite, and zero leftover daemons after each suite and at exit:
+suite, and zero leftover daemons after each suite and at exit. This example uses
+`mldsa65` and weight mode:
 
 ```text
-SUMMARY 821/821 checks passed; exit=0
+SUMMARY 873/873 checks passed; exit=0
 pgrep: 0 daemons after consensus
-SUMMARY 252/252 checks passed; exit=0
+SUMMARY 265/265 checks passed; exit=0
 pgrep: 0 daemons after cap
 pgrep: 0 daemons after wallet
 SUMMARY 47/47 checks passed; exit=0
@@ -135,9 +136,9 @@ SUMMARY 52/52 checks passed; exit=0
 SUMMARY 45/45 checks passed; exit=0
 SUMMARY 56/56 checks passed; exit=0
 SUMMARY 524/524 checks passed; exit=0
-SUMMARY 112/112 checks passed; exit=0
+SUMMARY 114/114 checks passed; exit=0
 SUMMARY 176/176 checks passed; exit=0
-SUMMARY 490/490 checks passed; exit=0
+SUMMARY 507/507 checks passed; exit=0
 SUMMARY 364/364 checks passed; exit=0
 pgrep: 0 daemons at run.sh exit
 run.sh suite=all profile=mldsa65 exit=0
@@ -245,8 +246,8 @@ Expected cap summaries are:
 
 | Mode | ML-DSA-65 | ML-DSA-44 |
 |---|---:|---:|
-| `weight` | 252/252 | 245/245 |
-| `count` | 300/300 | 300/300 |
+| `weight` | 265/265 | 258/258 |
+| `count` | 316/316 | 316/316 |
 
 These rows are for `pq_cap_test.py`; the separate count-only staker-retry run
 has 51/51 checks. The ML-DSA-44 weight run has fewer later confirmation checks
@@ -339,14 +340,14 @@ wallet-only and do not change the consensus matrix.
 
 The `pqwallet` group contains, in order:
 
-1. `pq_wallet_keystore_test.py` (112 checks): encrypted `cpqkey` conversion and
+1. `pq_wallet_keystore_test.py` (114 checks): encrypted `cpqkey` conversion and
    storage, full/staking-only unlock, passphrase changes, mandatory backup
    warnings, database and dump restore on separate nodes, and spends after
    restore.
 2. `pq_preactive_test.py` (176 checks): every wallet/raw/PSBT/mining refusal,
    mempool rejection, unprotected output marking and FAILED/undefined
    deployments.
-3. `pq_wallet_spend_test.py` (490 checks): `pq_inputs`, exact multi-input
+3. `pq_wallet_spend_test.py` (507 checks): `pq_inputs`, exact multi-input
    sizing, mixed-input classification, PQ change, lane fees and fallback, PSBT
    signing, fee bumping and backup metadata.
 4. `pq_migration_test.py` (364 checks): priority order, key-complete groups and

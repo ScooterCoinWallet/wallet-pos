@@ -11,11 +11,11 @@ $(package)_build_opts+=CFLAGS="$($(package)_cflags) $($(package)_cppflags)" GITH
 endef
 
 define $(package)_build_cmds
-  $(MAKE) $($(package)_build_opts) libminiupnpc.a
+  $(MAKE) $($(package)_build_opts) build/libminiupnpc.a
 endef
 
 define $(package)_stage_cmds
   mkdir -p $($(package)_staging_prefix_dir)/include/miniupnpc $($(package)_staging_prefix_dir)/lib && \
   install include/*.h $($(package)_staging_prefix_dir)/include/miniupnpc && \
-  install libminiupnpc.a $($(package)_staging_prefix_dir)/lib
+  install build/libminiupnpc.a $($(package)_staging_prefix_dir)/lib
 endef

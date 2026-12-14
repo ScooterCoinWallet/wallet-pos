@@ -900,6 +900,10 @@ Försök igen.</translation>
         <source>Command-line options</source>
         <translation>Kommandoradsalternativ</translation>
     </message>
+    <message>
+        <source>BETA TEST BUILD: This is beta 1 of the post-quantum wallet, not a stable release. Post-quantum (PQ) features are OFF by default.</source>
+        <translation>BETATESTBYGGE: Detta är beta 1 av postkvantplånboken, inte en stabil version. Postkvantfunktioner (PQ) är AVAKTIVERADE som standard.</translation>
+    </message>
 </context>
 <context>
     <name>Intro</name>

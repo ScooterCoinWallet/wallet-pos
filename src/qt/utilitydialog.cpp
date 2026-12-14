@@ -36,6 +36,10 @@ HelpMessageDialog::HelpMessageDialog(interfaces::Node& node, QWidget *parent, bo
 
     if (about)
     {
+        // The full CLI version text also carries the beta warning. Keep the
+        // translated About warning separate so it is shown only once here.
+        version = QString{PACKAGE_NAME} + " " + tr("version") + " " + QString::fromStdString(CLIENT_BUILD);
+        const QString betaWarning = tr("BETA TEST BUILD: This is beta 1 of the post-quantum wallet, not a stable release. Post-quantum (PQ) features are OFF by default.");
         setWindowTitle(tr("About %1").arg(PACKAGE_NAME));
 
         std::string licenseInfo = LicenseInfo();
@@ -55,8 +59,8 @@ HelpMessageDialog::HelpMessageDialog(interfaces::Node& node, QWidget *parent, bo
 
         ui->aboutMessage->setTextFormat(Qt::RichText);
         ui->scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        text = version + "\n" + QString::fromStdString(FormatParagraph(licenseInfo));
-        ui->aboutMessage->setText(version + "<br><br>" + licenseInfoHTML);
+        text = version + "\n\n" + betaWarning + "\n\n" + QString::fromStdString(FormatParagraph(licenseInfo));
+        ui->aboutMessage->setText(version + "<br><br>" + betaWarning + "<br><br>" + licenseInfoHTML);
         ui->aboutMessage->setWordWrap(true);
         ui->helpMessage->setVisible(false);
     } else {

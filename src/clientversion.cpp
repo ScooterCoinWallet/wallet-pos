@@ -56,6 +56,9 @@ const std::string CLIENT_NAME("Scootercoin");
 #define BUILD_DESC_FROM_UNKNOWN(maj, min, rev, build) \
     "v" DO_STRINGIZE(maj) "." DO_STRINGIZE(min) "." DO_STRINGIZE(rev) "." DO_STRINGIZE(build) "-unk"
 
+#define BUILD_DESC_BETA1(maj, min, rev) \
+    "v" DO_STRINGIZE(maj) "." DO_STRINGIZE(min) "." DO_STRINGIZE(rev) "-beta1"
+
 #ifndef BUILD_DESC
 #ifdef BUILD_SUFFIX
 #define BUILD_DESC BUILD_DESC_WITH_SUFFIX(CLIENT_VERSION_MAJOR, CLIENT_VERSION_MINOR, CLIENT_VERSION_REVISION, CLIENT_VERSION_BUILD, BUILD_SUFFIX)
@@ -66,7 +69,15 @@ const std::string CLIENT_NAME("Scootercoin");
 #endif
 #endif
 
-const std::string CLIENT_BUILD(BUILD_DESC CLIENT_VERSION_SUFFIX);
+const std::string CLIENT_BUILD(
+#if CLIENT_VERSION_IS_RELEASE
+    BUILD_DESC CLIENT_VERSION_SUFFIX
+#else
+    // A beta must not acquire a commit, timestamp or host-dependent suffix.
+    // This is identical in a checkout and in a git archive export.
+    BUILD_DESC_BETA1(CLIENT_VERSION_MAJOR, CLIENT_VERSION_MINOR, CLIENT_VERSION_REVISION)
+#endif
+);
 
 static std::string FormatVersion(int nVersion)
 {
@@ -76,9 +87,18 @@ static std::string FormatVersion(int nVersion)
         return strprintf("%d.%d.%d.%d", nVersion / 1000000, (nVersion / 10000) % 100, (nVersion / 100) % 100, nVersion % 100);
 }
 
+std::string BetaWarning()
+{
+    return "BETA TEST BUILD: This is beta 1 of the post-quantum wallet, not a stable release. Post-quantum (PQ) features are OFF by default.";
+}
+
 std::string FormatFullVersion()
 {
+#if CLIENT_VERSION_IS_RELEASE
     return CLIENT_BUILD;
+#else
+    return CLIENT_BUILD + "\n\n" + BetaWarning();
+#endif
 }
 
 /**
@@ -86,14 +106,20 @@ std::string FormatFullVersion()
  */
 std::string FormatSubVersion(const std::string& name, int nClientVersion, const std::vector<std::string>& comments)
 {
+    std::vector<std::string> all_comments(comments);
+#if !CLIENT_VERSION_IS_RELEASE
+    if (nClientVersion == CLIENT_VERSION) {
+        all_comments.insert(all_comments.begin(), "beta1");
+    }
+#endif
     std::ostringstream ss;
     ss << "/";
     ss << name << ":" << FormatVersion(nClientVersion);
-    if (!comments.empty())
+    if (!all_comments.empty())
     {
-        std::vector<std::string>::const_iterator it(comments.begin());
+        std::vector<std::string>::const_iterator it(all_comments.begin());
         ss << "(" << *it;
-        for(++it; it != comments.end(); ++it)
+        for(++it; it != all_comments.end(); ++it)
             ss << "; " << *it;
         ss << ")";
     }

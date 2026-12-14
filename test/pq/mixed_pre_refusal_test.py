@@ -30,6 +30,12 @@ def main():
     mixed.start("P", "P", 2, vbparams=mixed.VB_DEFINED, restart=True)
     mixed.connect("R", "P")
     mixed.agree(mixed.rpc("R", "getbestblockhash"), ("R", "P"))
+    # The old node may accept the temporary wallet broadcast. Keep it out of
+    # the setup block so bumpfee still sees an unconfirmed wallet transaction.
+    if txid in mixed.rpc("R", "getrawmempool"):
+        mixed.rpc("R", "removemempool", txid)
+    mixed.require("temporary bump fixture is absent before R mines its setup block",
+                  txid not in mixed.rpc("R", "getrawmempool"))
 
     coin, _ = mixed.fund_wallet_pq("R", "R", 7, own, "R-produced unprotected PQ output")
     mixed.extend_pow_to_cutoff("P")

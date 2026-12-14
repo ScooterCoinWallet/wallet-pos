@@ -70,8 +70,17 @@ def main():
 
     if common.selected("stake-input"):
         coin = cap.NATIVE.pop(0)
+
+        def sign_extra_pq_input(block):
+            # With the ban removed, this block must pass every remaining script
+            # check rather than fail later for an unrelated missing signature.
+            coinstake = block.vtx[1]
+            witness = cap.KEY.witness(coinstake, 1, cap.PQ_SCRIPT, coin[2])
+            pq.set_witness(coinstake, 1, witness)
+
         tip, bad = common.reject_and_repair(
-            tip, "pq-stake-input", (), "bad-pqmldsa-coinstake-input", extra=coin)
+            tip, "pq-stake-input", (), "bad-pqmldsa-coinstake-input", extra=coin,
+            input_overrides={1: (None, [b"placeholder"])}, bad_prepare=sign_extra_pq_input)
         for node in ("P", "U"):
             require(f"{node} restores the PQ stake input after repair",
                     base.gettxout(node, coin[0], coin[1]) is not None)

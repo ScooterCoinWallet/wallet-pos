@@ -150,11 +150,13 @@ def record_tips(row, moment, nodes=("P", "U")):
     return item
 
 
-def reject_and_repair(prev, tag, txs, reason, mandatory=False, **block_kwargs):
+def reject_and_repair(prev, tag, txs, reason, mandatory=False, bad_prepare=None, **block_kwargs):
     """P rejects a hand-built block; U accepts it and then reorgs to valid P stake."""
     record_tips(tag, "before-invalid")
     bad_stake = base.stake_pool.pop(0)
     bad = cap.make_block(prev, tag, txs, kernel=bad_stake, **block_kwargs)
+    if bad_prepare is not None:
+        bad_prepare(bad)
     pq.send_block("P", bad, "invalid", reason, mandatory=mandatory)
     require(f"{tag}: P retains the last valid tip", rpc("P", "getbestblockhash") == prev)
     pq.send_block("U", bad)

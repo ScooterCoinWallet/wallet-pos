@@ -25,9 +25,6 @@ $(package)_toolset_darwin=clang-darwin
 $(package)_config_libraries=chrono,filesystem,system,thread,test
 $(package)_cxxflags=-std=c++11 -fvisibility=hidden
 $(package)_cxxflags_linux=-fPIC
-# glibc 2.34 and later expose PTHREAD_STACK_MIN as a runtime expression,
-# while Boost 1.70 uses it in a preprocessor expression.
-$(package)_cppflags_linux=-DPTHREAD_STACK_MIN=16384
 $(package)_cxxflags_android=-fPIC
 endef
 

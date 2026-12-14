@@ -1,0 +1,60 @@
+# Mixed-node matrix before PQ activation
+
+This matrix covers only isolated regtest while `pqmldsa` is DEFINED, STARTED or
+LOCKED_IN. No row reaches ACTIVE. Every run uses synthetic keys and values,
+loopback-only peers and one network namespace. Run both profiles with
+`test/pq/run.sh --suite mixed-pre --old <R-wrapper> --u <U> --p <P> --profile
+mldsa65|mldsa44 ...`.
+
+## Roles and receipts
+
+- **R** is the released v0.20.1 Windows daemon under the headless Wine wrapper.
+  Its receipt records the release ZIP SHA-256, daemon and CLI EXE SHA-256 values,
+  release source commit, wrapper SHA-256 and Wine version. The suite rejects a
+  launcher that is the P binary or has the same hash as P.
+- **U** is the v0.20.1 source plus only the isolated-regtest PoW cutoff change.
+  Its receipt records the ELF SHA-256 and source commit and cites WP1's
+  byte-level provenance. U is used only where a row needs PoS or height above
+  110, which released R cannot validate on regtest.
+- **P** is the PQ node. Its receipt records the ELF SHA-256, full source commit,
+  selected profile and weight-cap mode.
+
+Receipt IDs below are stable identifiers within each suite run. Their JSON
+records are written to `receipts.jsonl`; row outcomes and state snapshots are in
+`matrix-rows.jsonl` and `deployment-states.json` under the suite's run directory.
+
+## Matrix
+
+| Row | Deployment state | Roles | Check | Outcome | Receipt IDs |
+|---|---|---|---|---|---|
+| 1a | DEFINED, heights <= 110 | **R, P** | R wallet to P wallet; R-first relay reaches P; R's PoW block includes it and P accepts | Required pass | `tx-R-R`, `tx-P-P` |
+| 1b | DEFINED, heights <= 110 | **R, P** | P wallet to R wallet; P-first relay reaches R; P's PoW block includes it and R accepts | Required pass | `tx-R-R`, `tx-P-P` |
+| 1c | DEFINED, heights <= 110 | **R, P** | R wallet to R wallet; relay reaches P; R's PoW block includes it and both converge | Required pass | `tx-R-R`, `tx-P-P` |
+| 1a-pos | STARTED | **U, P** | U wallet to P wallet; U-first relay reaches P; U's real staker includes it and P accepts | Required pass; U is required above R's cutoff | `stake-U-U`, `stake-P-P` |
+| 1b-pos | STARTED | **U, P** | P wallet to U wallet; P-first relay reaches U; P's real staker includes it and U accepts | Required pass | `stake-U-U`, `stake-P-P` |
+| 1c-pos | STARTED | **U, P** | U wallet to U wallet; relay reaches P; U's real staker includes it and both converge | Required pass | `stake-U-U`, `stake-P-P` |
+| 1d | DEFINED, height 110 | **R, P** | Best block, chainwork, serialized UTXO hash and amount agree at the cutoff | Required pass | `tx-R-R`, `tx-P-P` |
+| 2a | DEFINED -> STARTED -> LOCKED_IN | **U, P** | Real U and P wallet stakers alternate. U blocks 111/113 do not signal bit 3; P blocks 112/114/115 do. Every node accepts every block and reaches LOCKED_IN | Required pass; U is required for PoS | `stake-U-U`, `stake-P-P` |
+| 2b | LOCKED_IN, height 118 | **U, P** | Further old/new-produced non-signalling blocks converge; tip is still not ACTIVE | Required pass | `stake-U-U`, `stake-P-P` |
+| 3a | DEFINED, height 110 | **R, P** | Fresh R syncs from P only; fresh P syncs from R only over a chain made by both; best block, chainwork and UTXO sets agree | Required pass | `sync-r-R1-R`, `sync-r-R2-R`, `sync-r-P1-P`, `sync-r-P2-P` |
+| 3b | DEFINED, height 110 | **R, P** | R and P restart with `-reindex-chainstate` and retain identical chain and UTXO snapshots | Required pass | `sync-r-R2-R`, `sync-r-P2-P` |
+| 3c | First PoS block 111 | **R, P** | R stops at 110 and rejects block 111 as `bad-proof-of-stake`; P accepts it | Required pass; known regtest-parameter limitation, **not** a PQ incompatibility | `sync-r-R1-R`, `sync-r-P2-P` |
+| 3d | LOCKED_IN, height 118 | **U, P** | Fresh U syncs the full chain from P only; fresh P syncs it from U only; all chain and UTXO snapshots agree | Required pass; U is required for the full PoS chain | `sync-u-U1-U`, `sync-u-U2-U`, `sync-u-P2-P`, `sync-u-P3-P` |
+| 3e | LOCKED_IN, height 118 | **U, P** | Fresh U and P restart with `-reindex-chainstate` and retain identical snapshots | Required pass | `sync-u-U2-U`, `sync-u-P3-P` |
+| 4a | DEFINED, height 110 | **R, P** | All documented PQ key, send, migration, raw transaction, PSBT, signing, generation and mempool paths refuse before ACTIVE. R's balance, mempool and tip are unchanged | Required pass | `refusal-r-R-R`, `refusal-r-P-P` |
+| 4b | STARTED | **U, P** | Same complete refusal set, including hand-built PQ output and spend; U's view is unchanged | Required pass | `refusal-u-U-U`, `refusal-u-P-P` |
+| 4c | LOCKED_IN, height 115 | **U, P** | Repeat the complete refusal set and compare U/P snapshots; never ACTIVE | Required pass | `refusal-u-U-U`, `refusal-u-P-P` |
+| 4d | LOCKED_IN, height 116 | **U, P** | A block spending an unprotected PQ output without ML-DSA is accepted by both and both retain the same tip. This is the pre-ACTIVE consensus boundary, not a wallet safety claim | Required pass; early-activation mutation must split the tips and fail | `boundary-U-U`, `boundary-P-P` |
+
+## Mutation carriers
+
+| Rule | Build-copy-only mutation | Required red check |
+|---|---|---|
+| Pre-ACTIVE wallet key-creation refusal | Remove the `getnewpqaddress` activation guard | Row 4a/4b/4c reports unexpected RPC success |
+| Pre-ACTIVE mempool output refusal | Disable the `HasPqOutput` pre-ACTIVE rejection | Rows 4a/4b/4c report `accepted` instead of `pqmldsa-not-active` |
+| Exact activation boundary | Treat LOCKED_IN as ACTIVE in P's PQ script/policy activation helper | Row 4d: U accepts the unsigned-spend block, P rejects it, and the common-tip check fails |
+| R receipt provenance | Supply P as the R launcher | The receipt check rejects the substituted launcher before the transaction row can run |
+
+Mutations are never committed. Each source mutation requires a green control,
+a touched fresh-object rebuild, a red result, then source restoration, rebuild
+and a green rerun. The harness-only R substitution likewise uses a fresh run.

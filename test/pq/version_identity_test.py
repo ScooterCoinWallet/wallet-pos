@@ -35,10 +35,11 @@ def interfaces():
 
 def enter_isolated_namespace():
     if interfaces() != ["lo"]:
-        os.execvp("unshare", [
+        result = subprocess.run([
             "unshare", "-Urnpf", "--mount-proc", sys.executable,
             str(Path(__file__).resolve()), *sys.argv[1:],
-        ])
+        ], check=False)
+        sys.exit(result.returncode)
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     assert_equal(interfaces(), ["lo"])
     print("network namespace interfaces: [lo]; loopback is UP", flush=True)

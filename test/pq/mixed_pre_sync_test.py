@@ -13,15 +13,18 @@ def main():
     mixed.build_pow("R1", "P1")
     mixed.deployment("R/P DEFINED at 110", "defined", ("R1", "P1"))
 
-    mixed.start("R2", "R", 8)
-    mixed.start("P2", "P", 3, vbparams=mixed.VB_STARTED)
-    mixed.connect("R2", "P1")
-    mixed.connect("P2", "R1")
-    mixed.pq.peers("fresh R sees only P; fresh P sees only R", ("R2", "P2"))
     tip = mixed.rpc("P1", "getbestblockhash")
-    mixed.agree(tip, ("R1", "R2", "P1", "P2"))
+    # Only one released Windows node may use this job's Wine prefix at a time.
+    mixed.stop("R1")
+    mixed.start("R2", "R", 8)
+    mixed.connect("R2", "P1")
+    mixed.agree(tip, ("R2", "P1"))
+    mixed.start("P2", "P", 3, vbparams=mixed.VB_STARTED)
+    mixed.connect("P2", "R2")
+    mixed.pq.peers("fresh R saw only P; fresh P sees only R", ("R2", "P2"))
+    mixed.agree(tip, ("R2", "P1", "P2"))
     mixed.receipts("sync-r", {"R1": "R", "R2": "R", "P1": "P", "P2": "P"})
-    mixed.compare_snapshots("P1", ("R1", "R2", "P2"), "fresh-r-p-110")
+    mixed.compare_snapshots("P1", ("R2", "P2"), "fresh-r-p-110")
     mixed.record_row("3a-fresh-r-from-new-and-p-from-r", "DEFINED", ["R", "P"],
                      ["sync-r-R1-R", "sync-r-R2-R", "sync-r-P1-P", "sync-r-P2-P"],
                      height=110, fresh_r_peer="P only", fresh_p_peer="R only")
@@ -32,27 +35,26 @@ def main():
     mixed.start("P2", "P", 3, vbparams=mixed.VB_STARTED, restart=True,
                 extra_args=("-reindex-chainstate",))
     mixed.connect("R2", "P1")
-    mixed.connect("P2", "R1")
-    mixed.agree(tip, ("R1", "R2", "P1", "P2"))
-    mixed.compare_snapshots("P1", ("R1", "R2", "P2"), "reindexed-r-p-110")
+    mixed.connect("P2", "R2")
+    mixed.agree(tip, ("R2", "P1", "P2"))
+    mixed.compare_snapshots("P1", ("R2", "P2"), "reindexed-r-p-110")
     mixed.record_row("3b-r-p-reindex", "DEFINED", ["R", "P"],
                      ["sync-r-R2-R", "sync-r-P2-P"], method="reindex-chainstate")
 
     # The released binary rejects every PoS block on regtest. This is the known
     # cutoff mismatch, not a PQ incompatibility; U carries the full-chain rows.
-    offset = (mixed.base.RUN / "R1/regtest/debug.log").stat().st_size
+    offset = (mixed.base.RUN / "R2/regtest/debug.log").stat().st_size
     first = mixed.cap.make_block(tip, "R-rejects-first-PoS-111")
     mixed.pq.send_block("P2", first)
     mixed.agree(first.hash, ("P2",))
-    mixed.base.deliver_block("R1", first)
-    _, r_lines = mixed.base.debug_tail("R1", offset)
+    mixed.base.deliver_block("R2", first)
+    _, r_lines = mixed.base.debug_tail("R2", offset)
     mixed.require("released R rejects P's first PoS block at the known regtest cutoff",
-                  mixed.rpc("R1", "getbestblockhash") == tip and "bad-proof-of-stake" in r_lines,
+                  mixed.rpc("R2", "getbestblockhash") == tip and "bad-proof-of-stake" in r_lines,
                   r_lines[-2000:])
     mixed.record_row("3c-release-cutoff-limitation", "DEFINED to first PoS", ["R", "P"],
-                     ["sync-r-R1-R", "sync-r-P2-P"], r_tip=110,
+                     ["sync-r-R2-R", "sync-r-P2-P"], r_tip=110,
                      rejection="bad-proof-of-stake", classification="regtest parameter limitation, not PQ")
-    mixed.stop("R1")
     mixed.stop("R2")
     mixed.stop("P1")
 

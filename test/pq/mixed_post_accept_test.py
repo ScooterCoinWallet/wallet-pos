@@ -211,6 +211,7 @@ def main():
     pq.peers("start", ("U", "P"))
     fund_pow_and_wallets()
     activate()
+    rpc("U", "walletpassphrase", PASSPHRASE, 3600)
 
     native = native_wallet_spend()
     wrapped = wrapped_spend()

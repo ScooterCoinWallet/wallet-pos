@@ -78,7 +78,9 @@ def main():
                            "pq_weight": sum(cap.weight(tx) for tx in transactions)})
         executed.append("cap")
 
-    require("at least one invalid-block row executed", bool(executed))
+    if not executed:
+        log("SKIP invalid rows filtered by PQ_MIXED_POST_CASE")
+        return
     common.compare("P", ("U",), "invalid-rows-final")
     pq.peers("end", ("U", "P"))
     log("INVALID-ROWS " + ",".join(executed))

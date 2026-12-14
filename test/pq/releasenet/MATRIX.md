@@ -147,8 +147,14 @@ WP1b added the opt-in `--enable-pq-testnet-schedule` configure flag and the
 remains unscheduled. The two final binary identities are listed above.
 
 The default and scheduled `pq_testnet_schedule_tests` runs passed 150/150 and
-149/149 assertions respectively. `versionbits_tests`,
-`pq_version_identity_tests` and `pq_cap_tests` also passed. The functional
+149/149 assertions respectively. `versionbits_tests` passed in both builds, and
+`pq_version_identity_tests` passed 49/49 assertions in both builds.
+`pq_cap_tests` passed 35/35 cases in the default build; in the
+`--enable-pq-testnet-schedule` build,
+`pq_cap_tests/pq_deployment_window_is_per_network` failed its old
+unscheduled-testnet timeout expectation (34/35 cases passed). The full scheduled
+`test_bitcoin` run also failed `pq_mldsa_tests/pqprofile_option` for that same
+pre-existing expectation. The functional
 `test/pq/pq_testnet_schedule_test.py` exited 0 for both builds: it passed
 mainnet/regtest runtime checks and version checks on all three chains, while
 recording an explicit testnet-runtime SKIP that names this genesis defect.

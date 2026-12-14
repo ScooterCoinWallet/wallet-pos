@@ -51,6 +51,15 @@ BOOST_AUTO_TEST_CASE(beta_version_and_user_agent)
     BOOST_CHECK_EQUAL(CLIENT_VERSION_BUILD, 0);
     BOOST_CHECK_EQUAL(CLIENT_VERSION, 210000);
     BOOST_CHECK_EQUAL(CLIENT_NAME, "Scootercoin");
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+    BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1-pqtestnetsched");
+    BOOST_CHECK_EQUAL(BetaWarning(), BETA_WARNING);
+    BOOST_CHECK_EQUAL(FormatFullVersion(), CLIENT_BUILD + "\n\n" + BETA_WARNING);
+    BOOST_CHECK_EQUAL(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {}),
+                      "/Scootercoin:0.21.0(beta1; pqtestnetsched)/");
+    BOOST_CHECK_EQUAL(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {"synthetic"}),
+                      "/Scootercoin:0.21.0(beta1; pqtestnetsched; synthetic)/");
+#else
     BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1");
     BOOST_CHECK_EQUAL(BetaWarning(), BETA_WARNING);
     BOOST_CHECK_EQUAL(FormatFullVersion(), CLIENT_BUILD + "\n\n" + BETA_WARNING);
@@ -58,6 +67,7 @@ BOOST_AUTO_TEST_CASE(beta_version_and_user_agent)
                       "/Scootercoin:0.21.0(beta1)/");
     BOOST_CHECK_EQUAL(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {"synthetic"}),
                       "/Scootercoin:0.21.0(beta1; synthetic)/");
+#endif
     BOOST_CHECK_LE(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {}).size(), MAX_SUBVERSION_LENGTH);
 }
 
@@ -108,7 +118,7 @@ BOOST_AUTO_TEST_CASE(chain_identity_and_pq_deployments_are_unchanged)
     BOOST_CHECK_EQUAL(test_pq.bit, 3);
 #ifdef ENABLE_PQ_TESTNET_SCHEDULE
     BOOST_CHECK_EQUAL(test_pq.nStartTime, 1596107187);
-    BOOST_CHECK_EQUAL(test_pq.nTimeout, Consensus::BIP9Deployment::NO_TIMEOUT);
+    BOOST_CHECK(test_pq.nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
 #else
     BOOST_CHECK_EQUAL(test_pq.nStartTime, 0);
     BOOST_CHECK_EQUAL(test_pq.nTimeout, 0);

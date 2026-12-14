@@ -57,6 +57,27 @@ const std::map<uint64_t,std::string> WALLET_FLAG_CAVEATS{
     },
 };
 
+const char* const PQ_WALLET_DISABLED_ERROR =
+    "PQ is not enabled for this wallet. PQ is opt-in per wallet and off by default: enable it explicitly with "
+    "enablepqwallet (read \"help enablepqwallet\" for the consequences first), or create a new wallet with "
+    "createwallet pq_enabled=true. Nothing was created or sent.";
+
+const char* const PQ_WALLET_CHAIN_ERROR =
+    "PQ wallet functions are only available on regtest in this beta";
+
+const char* const PQ_WALLET_ENABLE_CONFIRMATION = "enable-pq-wallet";
+
+const char* const PQ_WALLET_ENABLE_WARNING =
+    "Enabling PQ marks this wallet file with a mandatory flag: Scootercoin Core 0.20.1 and older versions refuse to "
+    "open it. Going back to an older version is not safe for funds moved to the new PQ format, because older "
+    "versions cannot see or spend PQ outputs. PQ keys are not derived from the HD seed, so back up the wallet again "
+    "after creating any PQ key. Enabling cannot be undone, but it creates no key or transaction and moves no funds.";
+
+bool PqWalletOptInAvailable()
+{
+    return Params().NetworkIDString() == CBaseChainParams::REGTEST;
+}
+
 static const size_t OUTPUT_GROUP_MAX_ENTRIES = 10;
 
 static RecursiveMutex cs_wallets;
@@ -211,6 +232,19 @@ WalletCreationStatus CreateWallet(interfaces::Chain& chain, const SecureString& 
     if (!CWallet::Verify(chain, location, false, error, warnings)) {
         error = "Wallet file verification failed: " + error;
         return WalletCreationStatus::CREATION_FAILED;
+    }
+
+    // PQ is an explicit per-wallet choice. It needs private keys and is only
+    // offered where this beta supports PQ wallet functions.
+    if (wallet_creation_flags & WALLET_FLAG_PQ_ENABLED) {
+        if (!PqWalletOptInAvailable()) {
+            error = PQ_WALLET_CHAIN_ERROR;
+            return WalletCreationStatus::CREATION_FAILED;
+        }
+        if (wallet_creation_flags & WALLET_FLAG_DISABLE_PRIVATE_KEYS) {
+            error = "PQ cannot be enabled for a wallet with private keys disabled";
+            return WalletCreationStatus::CREATION_FAILED;
+        }
     }
 
     // Do not allow a passphrase when private keys are disabled
@@ -2277,24 +2311,65 @@ CWallet::Balance CWallet::GetBalance(const int min_depth, bool avoid_reuse) cons
     isminefilter reuse_filter = avoid_reuse ? ISMINE_NO : ISMINE_USED;
     {
         auto locked_chain = chain().lock();
+        // The protection state is global for the tip; read it before cs_wallet.
+        ret.m_pq_active = GetWalletPqProtection() == PqProtection::ACTIVE;
         LOCK(cs_wallet);
+        // PQ outputs need wallet PQ keys, so a wallet without them skips the
+        // per-output PQ split.
+        const bool has_pq_keys = !m_pq_keys.empty();
+        const bool allow_used = (reuse_filter & ISMINE_USED) || !IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
         std::set<uint256> trusted_parents;
         for (const auto& entry : mapWallet)
         {
             const CWalletTx& wtx = entry.second;
             const bool is_trusted{wtx.IsTrusted(*locked_chain, trusted_parents)};
             const int tx_depth{wtx.GetDepthInMainChain()};
-            const CAmount tx_credit_mine{wtx.GetAvailableCredit(/* fUseCache */ true, ISMINE_SPENDABLE | reuse_filter)};
+            CAmount tx_credit_mine{wtx.GetAvailableCredit(/* fUseCache */ true, ISMINE_SPENDABLE | reuse_filter)};
             const CAmount tx_credit_watchonly{wtx.GetAvailableCredit(/* fUseCache */ true, ISMINE_WATCH_ONLY | reuse_filter)};
+            CAmount tx_immature_mine{wtx.GetImmatureCredit()};
+            CAmount tx_pq_available{0};
+            CAmount tx_pq_immature{0};
+            if (has_pq_keys) {
+                // Mirror GetAvailableCredit() and GetImmatureCredit() for PQ outputs only.
+                const bool immature_coinbase = wtx.IsImmatureCoinBase() && wtx.IsInMainChain();
+                const uint256& hash = wtx.GetHash();
+                for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
+                    const CTxOut& txout = wtx.tx->vout[i];
+                    if (!IsWalletPqOutput(*this, txout.scriptPubKey)) continue;
+                    const CAmount credit = GetCredit(txout, ISMINE_SPENDABLE);
+                    if (credit == 0) continue;
+                    if (immature_coinbase) {
+                        tx_pq_immature += credit;
+                        ++ret.m_pq_outputs;
+                    } else if (!wtx.IsImmature() && !IsSpent(hash, i) && (allow_used || !IsSpentKey(hash, i))) {
+                        tx_pq_available += credit;
+                        ++ret.m_pq_outputs;
+                    }
+                }
+            }
+            CAmount* pq_trusted = &ret.m_pq_protected_trusted;
+            CAmount* pq_pending = &ret.m_pq_protected_untrusted_pending;
+            CAmount* pq_immature = &ret.m_pq_protected_immature;
+            if (!ret.m_pq_active) {
+                // Anyone-can-spend at consensus level: never part of the ordinary total.
+                tx_credit_mine -= tx_pq_available;
+                tx_immature_mine -= tx_pq_immature;
+                pq_trusted = &ret.m_pq_unprotected_trusted;
+                pq_pending = &ret.m_pq_unprotected_untrusted_pending;
+                pq_immature = &ret.m_pq_unprotected_immature;
+            }
             if (is_trusted && tx_depth >= min_depth) {
                 ret.m_mine_trusted += tx_credit_mine;
                 ret.m_watchonly_trusted += tx_credit_watchonly;
+                *pq_trusted += tx_pq_available;
             }
             if (!is_trusted && tx_depth == 0 && wtx.InMempool()) {
                 ret.m_mine_untrusted_pending += tx_credit_mine;
                 ret.m_watchonly_untrusted_pending += tx_credit_watchonly;
+                *pq_pending += tx_pq_available;
             }
-            ret.m_mine_immature += wtx.GetImmatureCredit();
+            *pq_immature += tx_pq_immature;
+            ret.m_mine_immature += tx_immature_mine;
             ret.m_watchonly_immature += wtx.GetImmatureWatchOnlyCredit();
             ret.m_mine_stake += wtx.GetStakeCredit();
             const CAmount stakeableCredit{wtx.GetStakeableCredit(/* fUseCache */ false, ISMINE_SPENDABLE | reuse_filter)};
@@ -3298,6 +3373,14 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
                     return false;
                 }
             }
+            // Opt-in guard: spending PQ inputs (automatic PQ-only selection or an
+            // explicitly selected PQ input) needs PQ enabled for this wallet.
+            // Classical-only requests in "allow" mode, such as migration
+            // templates, are not PQ spends.
+            if ((coin_control.m_pq_inputs == PqInputSelection::ONLY || explicit_pq_input) && !IsPqEnabled()) {
+                strFailReason = PQ_WALLET_DISABLED_ERROR;
+                return false;
+            }
             if (explicit_pq_input && !IsPqPolicyAllowed()) {
                 strFailReason = "PQ wallet payments require ACTIVE";
                 return false;
@@ -3465,7 +3548,14 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
                             coin_selection_params.use_bnb = false;
                             continue;
                         }
-                        else {
+                        else if (coin_control.m_pq_inputs == PqInputSelection::ONLY) {
+                            // Never fall back to classical inputs or signatures for a PQ-only spend.
+                            strFailReason = "Insufficient spendable PQ funds for a PQ-only spend (pq_inputs=only). "
+                                            "Classical inputs are never used as a fallback, and PQ outputs that are locked, "
+                                            "unconfirmed or not protected by active PQ consensus rules cannot be spent. "
+                                            "Nothing was sent.";
+                            return false;
+                        } else {
                             strFailReason = _("Insufficient funds").translated;
                             return false;
                         }
@@ -4061,9 +4151,35 @@ bool CWallet::LoadCryptedPqKey(PqWalletKey key)
     return m_pq_keys.emplace(std::move(script), std::move(key)).second;
 }
 
+bool CWallet::IsPqEnabled() const
+{
+    if (IsWalletFlagSet(WALLET_FLAG_PQ_ENABLED)) return true;
+    LOCK(cs_wallet);
+    return !m_pq_keys.empty();
+}
+
+bool CWallet::EnablePq(std::string& error)
+{
+    if (!PqWalletOptInAvailable()) {
+        error = PQ_WALLET_CHAIN_ERROR;
+        return false;
+    }
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        error = "PQ cannot be enabled for a wallet with private keys disabled";
+        return false;
+    }
+    if (IsWalletFlagSet(WALLET_FLAG_PQ_ENABLED)) return true;
+    // Only the flag record is written: no key, address, keypool entry or transaction.
+    SetWalletFlag(WALLET_FLAG_PQ_ENABLED);
+    WalletLogPrintf("PQ wallet functions enabled by explicit request\n");
+    return true;
+}
+
 bool CWallet::AddPqKey(PqWalletKey key)
 {
     AssertLockHeld(cs_wallet);
+    // Opt-in guard: no PQ key enters a wallet that did not enable PQ.
+    if (!IsPqEnabled()) return false;
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || !ValidPqWalletKey(key)) return false;
     auto script = PqWalletScript(key.profile, key.pubkey);

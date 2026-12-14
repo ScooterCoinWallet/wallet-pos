@@ -4,6 +4,10 @@
 
 #include <wallet/exposure.h>
 
+#include <chainparams.h>
+#include <validation.h>
+#include <versionbits.h>
+
 #include <script/sign.h>
 #include <tinyformat.h>
 #include <wallet/scriptpubkeyman.h>
@@ -96,6 +100,20 @@ bool IsWalletPqOutput(const CWallet& wallet, const CScript& script)
 PqProtection GetWalletPqProtection()
 {
     return GetPqProtection();
+}
+
+std::string PqDeploymentStateName()
+{
+    const Consensus::Params& params = Params().GetConsensus();
+    if (params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == 0) return "not defined on this chain";
+    switch (VersionBitsTipState(params, Consensus::DEPLOYMENT_PQ_MLDSA)) {
+    case ThresholdState::DEFINED: return "defined";
+    case ThresholdState::STARTED: return "started";
+    case ThresholdState::LOCKED_IN: return "locked_in";
+    case ThresholdState::ACTIVE: return "active";
+    case ThresholdState::FAILED: return "failed";
+    } // no default case, so the compiler can warn about missing cases
+    return "unknown";
 }
 
 PqProtectionSummary SummarizePqProtection(const CWallet& wallet, PqProtection protection)

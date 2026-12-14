@@ -146,6 +146,24 @@ static void EnsureWalletPqOutputsAllowed(const std::vector<CTxOut>& outputs)
     if (!ArePqOutputsAllowed(outputs)) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
 }
 
+/** Opt-in gate for every PQ wallet function: PQ is off by default for each wallet. */
+static void EnsureWalletPqEnabled(const CWallet* pwallet)
+{
+    if (!pwallet->IsPqEnabled()) throw JSONRPCError(RPC_WALLET_ERROR, PQ_WALLET_DISABLED_ERROR);
+}
+
+/**
+ * Error text for a failed wallet send. The shared pre-ACTIVE refusal is
+ * extended with the current deployment state and the fact that nothing was
+ * created or sent; other reasons are returned unchanged.
+ */
+static std::string WalletSendFailure(const std::string& reason)
+{
+    if (reason != PQ_PREACTIVE_OUTPUT_ERROR) return reason;
+    return reason + strprintf(". The PQ deployment state is %s (pq_protection=%s), so no transaction was created "
+                              "or sent.", PqDeploymentStateName(), PqProtectionName(GetWalletPqProtection()));
+}
+
 static UniValue ExposureOutputToJSON(const ExposureOutput& output, PqProtection pq_protection)
 {
     UniValue entry(UniValue::VOBJ);
@@ -387,7 +405,8 @@ static UniValue migratetopq(const JSONRPCRequest& request)
         "\nMigrate selected planpqmigration groups to fresh wallet PQ addresses with no classical change.\n"
         "Every remaining UTXO of each selected key is spent in one transaction, or in standard-weight batches that collectively remain key-complete.\n"
         "Omitted group_ids selects every group marked selected by the plan. Stake migration requires both include_stake=true and confirm_stake=true.\n"
-        "dry_run returns unsigned transactions with a discarded same-sized PQ destination and has no wallet or mempool side effects.\n" +
+        "dry_run returns unsigned transactions with a discarded same-sized PQ destination and has no wallet or mempool side effects.\n"
+        "Requires PQ to be enabled for this wallet (enablepqwallet or createwallet pq_enabled=true).\n" +
         HELP_REQUIRING_PASSPHRASE,
         {{"options", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "Migration options",
             {
@@ -441,6 +460,7 @@ static UniValue migratetopq(const JSONRPCRequest& request)
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST || pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ migration requires a private-key regtest wallet");
     }
+    EnsureWalletPqEnabled(pwallet);
     if (!IsPqPolicyAllowed()) throw JSONRPCError(RPC_WALLET_ERROR, PQ_PREACTIVE_OUTPUT_ERROR);
     if (!pwallet->GetBroadcastTransactions() && !dry_run) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ migration requires a regtest wallet with broadcasting enabled");
@@ -964,7 +984,7 @@ static UniValue setlabel(const JSONRPCRequest& request)
 }
 
 
-static bool ParsePqInputsOption(const UniValue& value, CCoinControl& coin_control)
+static bool ParsePqInputsOption(const UniValue& value, CCoinControl& coin_control, const CWallet* pwallet)
 {
     if (value.isNull()) return true;
     const std::string mode = value.get_str();
@@ -972,11 +992,18 @@ static bool ParsePqInputsOption(const UniValue& value, CCoinControl& coin_contro
     else if (mode == "only") coin_control.m_pq_inputs = PqInputSelection::ONLY;
     else if (mode == "allow") coin_control.m_pq_inputs = PqInputSelection::ALLOW;
     else throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid pq_inputs parameter: must be exclude, only or allow");
+    if (coin_control.m_pq_inputs != PqInputSelection::EXCLUDE) EnsureWalletPqEnabled(pwallet);
     return true;
 }
 
 static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet * const pwallet, const CTxDestination &address, CAmount nValue, bool fSubtractFeeFromAmount, const CCoinControl& coin_control, mapValue_t mapValue, FeeCalculation* fee_calc_out = nullptr, bool* backup_required = nullptr, CAmount* fee_out = nullptr, int* estimated_vsize_out = nullptr, bool* pq_spend_out = nullptr)
 {
+    // A PQ recipient before ACTIVE is refused before any funding check, so the
+    // reason is the activation state even when the wallet lacks spendable funds.
+    if (!ArePqOutputsAllowed({CTxOut(nValue, GetScriptForDestination(address))})) {
+        throw JSONRPCError(RPC_WALLET_ERROR, WalletSendFailure(PQ_PREACTIVE_OUTPUT_ERROR));
+    }
+
     CAmount curBalance = pwallet->GetBalance(0, coin_control.m_avoid_address_reuse).m_mine_trusted;
 
     // Check amount
@@ -1003,7 +1030,7 @@ static CTransactionRef SendMoney(interfaces::Chain::Lock& locked_chain, CWallet 
     if (!pwallet->CreateTransaction(locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strError, coin_control, true, fee_calc_out, backup_required, estimated_vsize_out, pq_spend_out)) {
         if (!fSubtractFeeFromAmount && nValue + nFeeRequired > curBalance)
             strError = strprintf("Error: This transaction requires a transaction fee of at least %s", FormatMoney(nFeeRequired));
-        throw JSONRPCError(RPC_WALLET_ERROR, strError);
+        throw JSONRPCError(RPC_WALLET_ERROR, WalletSendFailure(strError));
     }
     std::string broadcast_error;
     if (fee_out) *fee_out = nFeeRequired;
@@ -1017,7 +1044,8 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
 {
     const auto wallet = GetWalletForJSONRPCRequest(request);
     if (!EnsureWalletIsAvailable(wallet.get(), request.fHelp)) return NullUniValue;
-    RPCHelpMan{"getnewpqaddress", "\nCreate a synthetic address for the chain's enabled PQ witness profile on isolated regtest.", {},
+    RPCHelpMan{"getnewpqaddress", "\nCreate a synthetic address for the chain's enabled PQ witness profile on isolated regtest.\n"
+        "Requires PQ to be enabled for this wallet (enablepqwallet or createwallet pq_enabled=true).", {},
         RPCResult{RPCResult::Type::OBJ, "", "",
             {{RPCResult::Type::STR, "address", "The new witness v1 address."},
              {RPCResult::Type::STR, "pq_profile", "The enabled profile used for the key and program."},
@@ -1033,6 +1061,7 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
         wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ keys require a private-key regtest wallet");
     }
+    EnsureWalletPqEnabled(wallet.get());
     if (!IsPqMldsaActive()) {
         throw JSONRPCError(RPC_WALLET_ERROR,
             "Refusing to create a PQ output before the PQ deployment is ACTIVE: such an output is anyone-can-spend at consensus level");
@@ -1054,6 +1083,39 @@ static UniValue getnewpqaddress(const JSONRPCRequest& request)
     return result;
 }
 
+static UniValue enablepqwallet(const JSONRPCRequest& request)
+{
+    const auto wallet = GetWalletForJSONRPCRequest(request);
+    CWallet* const pwallet = wallet.get();
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    RPCHelpMan{"enablepqwallet",
+        "\nExplicitly enable PQ (post-quantum witness) wallet functions for this wallet. PQ is off by default for every wallet.\n"
+        "Until it is enabled, getnewpqaddress, migratetopq, spendpqoutput, importing PQ keys and pq_inputs other than \"exclude\" are refused.\n"
+        "Enabling creates no key, address or transaction, spends nothing and changes no existing output or balance.\n"
+        "Consequences: " + std::string(PQ_WALLET_ENABLE_WARNING) + "\n"
+        "Back up the wallet before enabling. Available on regtest only in this beta.\n",
+        {{"confirm", RPCArg::Type::STR, RPCArg::Optional::NO, "Must be exactly \"" + std::string(PQ_WALLET_ENABLE_CONFIRMATION) + "\" to confirm that you understand the consequences"}},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {{RPCResult::Type::BOOL, "pq_enabled", "Always true on success."},
+             {RPCResult::Type::BOOL, "already_enabled", "True when PQ had already been enabled for this wallet."},
+             {RPCResult::Type::STR, "warning", "The consequences of enabling PQ for this wallet."}}},
+        RPCExamples{HelpExampleCli("enablepqwallet", std::string("\"") + PQ_WALLET_ENABLE_CONFIRMATION + "\"")}}.Check(request);
+
+    if (!request.params[0].isStr() || request.params[0].get_str() != PQ_WALLET_ENABLE_CONFIRMATION) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
+            "PQ was not enabled. To enable it, confirm explicitly with enablepqwallet \"%s\". %s",
+            PQ_WALLET_ENABLE_CONFIRMATION, PQ_WALLET_ENABLE_WARNING));
+    }
+    const bool already_enabled = pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_ENABLED);
+    std::string error;
+    if (!pwallet->EnablePq(error)) throw JSONRPCError(RPC_WALLET_ERROR, error);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("pq_enabled", true);
+    result.pushKV("already_enabled", already_enabled);
+    result.pushKV("warning", PQ_WALLET_ENABLE_WARNING);
+    return result;
+}
+
 static UniValue spendpqoutput(const JSONRPCRequest& request)
 {
     const auto wallet = GetWalletForJSONRPCRequest(request);
@@ -1071,6 +1133,7 @@ static UniValue spendpqoutput(const JSONRPCRequest& request)
     if (Params().NetworkIDString() != CBaseChainParams::REGTEST || !IsPqMldsaActive()) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet payments require ACTIVE");
     }
+    EnsureWalletPqEnabled(wallet.get());
     if (!wallet->GetBroadcastTransactions()) {
         throw JSONRPCError(RPC_WALLET_ERROR, "PQ spending requires a regtest wallet with broadcasting enabled");
     }
@@ -1231,7 +1294,7 @@ static UniValue sendtoaddress(const JSONRPCRequest& request)
     coin_control.m_avoid_address_reuse = GetAvoidReuseFlag(pwallet, request.params[8]);
     // We also enable partial spend avoidance if reuse avoidance is set.
     coin_control.m_avoid_partial_spends |= coin_control.m_avoid_address_reuse;
-    ParsePqInputsOption(request.params[9], coin_control);
+    ParsePqInputsOption(request.params[9], coin_control, pwallet);
 
     EnsureWalletIsUnlocked(pwallet);
 
@@ -1726,7 +1789,7 @@ static UniValue sendmany(const JSONRPCRequest& request)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
         }
     }
-    ParsePqInputsOption(request.params[8], coin_control);
+    ParsePqInputsOption(request.params[8], coin_control, pwallet);
 
     std::set<CTxDestination> destinations;
     std::vector<CRecipient> vecSend;
@@ -1776,7 +1839,8 @@ static UniValue sendmany(const JSONRPCRequest& request)
     bool fCreated = pwallet->CreateTransaction(*locked_chain, vecSend, tx, nFeeRequired, nChangePosRet, strFailReason, coin_control, true, &fee_calc, &backup_required, &estimated_vsize, &pq_spend);
     if (!fCreated) {
         // The pre-ACTIVE PQ refusal is a wallet policy error, not a funding shortfall.
-        throw JSONRPCError(strFailReason == PQ_PREACTIVE_OUTPUT_ERROR ? RPC_WALLET_ERROR : RPC_WALLET_INSUFFICIENT_FUNDS, strFailReason);
+        throw JSONRPCError(strFailReason == PQ_PREACTIVE_OUTPUT_ERROR || strFailReason == PQ_WALLET_DISABLED_ERROR ?
+                           RPC_WALLET_ERROR : RPC_WALLET_INSUFFICIENT_FUNDS, WalletSendFailure(strFailReason));
     }
     std::string broadcast_error;
     if (!pwallet->CommitTransaction(tx, std::move(mapValue), {} /* orderForm */, &broadcast_error)) {
@@ -3323,7 +3387,9 @@ static UniValue getbalances(const JSONRPCRequest& request)
 
     RPCHelpMan{
         "getbalances",
-        "Returns an object with all balances in " + CURRENCY_UNIT + ".\n",
+        "Returns an object with all balances in " + CURRENCY_UNIT + ".\n"
+        "\"mine\" never includes PQ outputs that are not protected by active PQ consensus rules; those are reported\n"
+        "separately in \"pq_unprotected\". mine = classical + pq_protected.\n",
         {},
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -3341,6 +3407,21 @@ static UniValue getbalances(const JSONRPCRequest& request)
                     {RPCResult::Type::STR_AMOUNT, "untrusted_pending", "untrusted pending balance (outputs created by others that are in the mempool)"},
                     {RPCResult::Type::STR_AMOUNT, "immature", "balance from immature coinbase outputs"},
                 }},
+                {RPCResult::Type::BOOL, "pq_enabled", "whether PQ was explicitly enabled for this wallet"},
+                {RPCResult::Type::STR, "pq_protection", "PQ deployment state for PQ outputs: \"active\", \"unprotected\" or \"unprotected_permanent\""},
+                {RPCResult::Type::OBJ, "classical", "classical outputs of mine (not PQ); same fields as mine",
+                {
+                    {RPCResult::Type::ELISION, "", "trusted, untrusted_pending, immature"},
+                }},
+                {RPCResult::Type::OBJ, "pq_protected", "PQ outputs of mine that are protected by active PQ consensus rules (pq_protection \"active\"); included in mine",
+                {
+                    {RPCResult::Type::ELISION, "", "trusted, untrusted_pending, immature"},
+                }},
+                {RPCResult::Type::OBJ, "pq_unprotected", "PQ outputs of mine that are NOT protected (pq_protection \"unprotected\" or \"unprotected_permanent\"): anyone-can-spend at consensus level and never included in mine",
+                {
+                    {RPCResult::Type::ELISION, "", "trusted, untrusted_pending, immature"},
+                }},
+                {RPCResult::Type::STR, "pq_warning", /* optional */ true, "present when pq_unprotected is nonzero: the anyone-can-spend warning"},
             }
             },
         RPCExamples{
@@ -3356,6 +3437,7 @@ static UniValue getbalances(const JSONRPCRequest& request)
     LOCK(wallet.cs_wallet);
 
     const auto bal = wallet.GetBalance();
+    const PqProtection pq_protection = GetWalletPqProtection();
     UniValue balances{UniValue::VOBJ};
     {
         UniValue balances_mine{UniValue::VOBJ};
@@ -3377,6 +3459,23 @@ static UniValue getbalances(const JSONRPCRequest& request)
         balances_watchonly.pushKV("untrusted_pending", ValueFromAmount(bal.m_watchonly_untrusted_pending));
         balances_watchonly.pushKV("immature", ValueFromAmount(bal.m_watchonly_immature));
         balances.pushKV("watchonly", balances_watchonly);
+    }
+    const auto figure = [](CAmount trusted, CAmount pending, CAmount immature) {
+        UniValue result{UniValue::VOBJ};
+        result.pushKV("trusted", ValueFromAmount(trusted));
+        result.pushKV("untrusted_pending", ValueFromAmount(pending));
+        result.pushKV("immature", ValueFromAmount(immature));
+        return result;
+    };
+    balances.pushKV("pq_enabled", wallet.IsPqEnabled());
+    balances.pushKV("pq_protection", PqProtectionName(pq_protection));
+    balances.pushKV("classical", figure(bal.m_mine_trusted - bal.m_pq_protected_trusted,
+                                         bal.m_mine_untrusted_pending - bal.m_pq_protected_untrusted_pending,
+                                         bal.m_mine_immature - bal.m_pq_protected_immature));
+    balances.pushKV("pq_protected", figure(bal.m_pq_protected_trusted, bal.m_pq_protected_untrusted_pending, bal.m_pq_protected_immature));
+    balances.pushKV("pq_unprotected", figure(bal.m_pq_unprotected_trusted, bal.m_pq_unprotected_untrusted_pending, bal.m_pq_unprotected_immature));
+    if (bal.m_pq_unprotected_trusted + bal.m_pq_unprotected_untrusted_pending + bal.m_pq_unprotected_immature > 0) {
+        balances.pushKV("pq_warning", PqConsensusWarning());
     }
     return balances;
 }
@@ -3420,6 +3519,9 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
                             {RPCResult::Type::NUM, "duration", "elapsed seconds since scan start"},
                             {RPCResult::Type::NUM, "progress", "scanning progress percentage [0.0, 1.0]"},
                         }},
+                        {RPCResult::Type::BOOL, "pq_enabled", "whether PQ was explicitly enabled for this wallet (PQ is off by default)"},
+                        {RPCResult::Type::STR_AMOUNT, "classical_balance", "trusted classical (non-PQ) balance; balance = classical_balance + pq_protected_balance"},
+                        {RPCResult::Type::STR_AMOUNT, "pq_protected_balance", "trusted PQ balance protected by active PQ consensus rules"},
                         {RPCResult::Type::STR, "pq_protection", "PQ deployment state for PQ outputs: \"active\", \"unprotected\" or \"unprotected_permanent\""},
                         {RPCResult::Type::NUM, "pq_unprotected_outputs", "number of unspent PQ outputs in this wallet that are anyone-can-spend at consensus level (0 once ACTIVE)"},
                         {RPCResult::Type::STR_AMOUNT, "pq_unprotected_amount", "total amount of those outputs in " + CURRENCY_UNIT},
@@ -3483,6 +3585,9 @@ static UniValue getwalletinfo(const JSONRPCRequest& request)
         obj.pushKV("scanning", false);
     }
     const PqProtectionSummary pq_summary = SummarizePqProtection(*pwallet, pq_protection);
+    obj.pushKV("pq_enabled", pwallet->IsPqEnabled());
+    obj.pushKV("classical_balance", ValueFromAmount(bal.m_mine_trusted - bal.m_pq_protected_trusted));
+    obj.pushKV("pq_protected_balance", ValueFromAmount(bal.m_pq_protected_trusted));
     obj.pushKV("pq_protection", PqProtectionName(pq_summary.protection));
     obj.pushKV("pq_unprotected_outputs", pq_summary.unprotected_outputs);
     obj.pushKV("pq_unprotected_amount", ValueFromAmount(pq_summary.unprotected_amount));
@@ -3684,6 +3789,7 @@ static UniValue createwallet(const JSONRPCRequest& request)
             {"blank", RPCArg::Type::BOOL, /* default */ "false", "Create a blank wallet. A blank wallet has no keys or HD seed. One can be set using sethdseed."},
             {"passphrase", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Encrypt the wallet with this passphrase."},
             {"avoid_reuse", RPCArg::Type::BOOL, /* default */ "true", "Keep track of coin reuse, and treat dirty and clean coins differently with privacy considerations in mind. Set to false to explicitly opt out for this new wallet."},
+            {"pq_enabled", RPCArg::Type::BOOL, /* default */ "false", "Explicitly enable PQ wallet functions for this new wallet (regtest only in this beta). PQ is off by default. " + std::string(PQ_WALLET_ENABLE_WARNING)},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -3721,6 +3827,21 @@ static UniValue createwallet(const JSONRPCRequest& request)
         flags &= ~WALLET_FLAG_AVOID_REUSE;
     }
 
+    if (!request.params[5].isNull()) {
+        // Accept the literal strings too, so the option also works from the
+        // command line without a client-side parameter conversion.
+        const UniValue& pq_value = request.params[5];
+        bool pq_enabled = false;
+        if (pq_value.isBool()) {
+            pq_enabled = pq_value.get_bool();
+        } else if (pq_value.isStr() && (pq_value.get_str() == "true" || pq_value.get_str() == "false")) {
+            pq_enabled = pq_value.get_str() == "true";
+        } else {
+            throw JSONRPCError(RPC_TYPE_ERROR, "pq_enabled must be a boolean");
+        }
+        if (pq_enabled) flags |= WALLET_FLAG_PQ_ENABLED;
+    }
+
     std::string error;
     std::shared_ptr<CWallet> wallet;
     WalletCreationStatus status = CreateWallet(*g_rpc_chain, passphrase, flags, request.params[0].get_str(), error, warnings, wallet);
@@ -3733,6 +3854,8 @@ static UniValue createwallet(const JSONRPCRequest& request)
             break;
         // no default case, so the compiler can warn about missing cases
     }
+
+    if (wallet->IsWalletFlagSet(WALLET_FLAG_PQ_ENABLED)) warnings.emplace_back(PQ_WALLET_ENABLE_WARNING);
 
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("name", wallet->GetName());
@@ -4106,7 +4229,7 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
             }
         }
-        ParsePqInputsOption(options["pq_inputs"], coinControl);
+        ParsePqInputsOption(options["pq_inputs"], coinControl, pwallet);
       }
     } else {
         // if options is null and not a bool
@@ -4137,7 +4260,7 @@ void FundTransaction(CWallet* const pwallet, CMutableTransaction& tx, CAmount& f
     bool pq_spend = false;
 
     if (!pwallet->FundTransaction(tx, fee_out, change_position, strFailReason, lockUnspents, setSubtractFeeFromOutputs, coinControl, &fee_calc, &pq_backup_required, &estimated_vsize, &pq_spend)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, strFailReason);
+        throw JSONRPCError(RPC_WALLET_ERROR, WalletSendFailure(strFailReason));
     }
     if (fee_calc_out) *fee_calc_out = fee_calc;
     if (backup_required) *backup_required = pq_backup_required;
@@ -5325,7 +5448,7 @@ static const CRPCCommand commands[] =
     { "wallet",             "addmultisigaddress",               &addmultisigaddress,            {"nrequired","keys","label","address_type"} },
     { "wallet",             "backupwallet",                     &backupwallet,                  {"destination"} },
     { "wallet",             "bumpfee",                          &bumpfee,                       {"txid", "options"} },
-    { "wallet",             "createwallet",                     &createwallet,                  {"wallet_name", "disable_private_keys", "blank", "passphrase", "avoid_reuse"} },
+    { "wallet",             "createwallet",                     &createwallet,                  {"wallet_name", "disable_private_keys", "blank", "passphrase", "avoid_reuse", "pq_enabled"} },
     { "wallet",             "dumpprivkey",                      &dumpprivkey,                   {"address"}  },
     { "wallet",             "dumpwallet",                       &dumpwallet,                    {"filename"} },
     { "wallet",             "encryptwallet",                    &encryptwallet,                 {"passphrase"} },
@@ -5366,6 +5489,7 @@ static const CRPCCommand commands[] =
     { "wallet",             "rescanblockchain",                 &rescanblockchain,              {"start_height", "stop_height"} },
     { "wallet",             "sendmany",                         &sendmany,                      {"dummy","amounts","minconf","comment","subtractfeefrom","replaceable","conf_target","estimate_mode","pq_inputs"} },
     { "wallet",             "getnewpqaddress",                    &getnewpqaddress,                {} },
+    { "wallet",             "enablepqwallet",                     &enablepqwallet,                 {"confirm"} },
     { "wallet",             "spendpqoutput",                      &spendpqoutput,                 {"txid","vout","address","fee"} },
     { "wallet",             "sweepkeyoutputs",                    &sweepkeyoutputs,               {"address","destination","options"} },
     { "wallet",             "sendtoaddress",                    &sendtoaddress,                 {"address","amount","comment","comment_to","subtractfeefromamount","replaceable","conf_target","estimate_mode","avoid_reuse","pq_inputs"} },

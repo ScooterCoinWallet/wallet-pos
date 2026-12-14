@@ -653,6 +653,11 @@ UniValue importwallet(const JSONRPCRequest& request)
             }
         }
         file.close();
+        if (!pq_keys.empty() && !pwallet->IsPqEnabled()) {
+            // Importing PQ keys would make this wallet a PQ wallet without the explicit opt-in.
+            pwallet->chain().showProgress("", 100, false);
+            throw JSONRPCError(RPC_WALLET_ERROR, PQ_WALLET_DISABLED_ERROR);
+        }
         if (!pq_keys.empty()) {
             for (auto& key : pq_keys) {
                 const PqProfile* profile = GetPqProfile(key.profile);

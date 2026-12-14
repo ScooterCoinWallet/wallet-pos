@@ -116,7 +116,8 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE
     |   WALLET_FLAG_BLANK_WALLET
     |   WALLET_FLAG_KEY_ORIGIN_METADATA
-    |   WALLET_FLAG_DISABLE_PRIVATE_KEYS;
+    |   WALLET_FLAG_DISABLE_PRIVATE_KEYS
+    |   WALLET_FLAG_PQ_ENABLED;
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -129,9 +130,21 @@ static const std::map<std::string,WalletFlags> WALLET_FLAG_MAP{
     {"blank", WALLET_FLAG_BLANK_WALLET},
     {"key_origin_metadata", WALLET_FLAG_KEY_ORIGIN_METADATA},
     {"disable_private_keys", WALLET_FLAG_DISABLE_PRIVATE_KEYS},
+    {"pq_enabled", WALLET_FLAG_PQ_ENABLED},
 };
 
 extern const std::map<uint64_t,std::string> WALLET_FLAG_CAVEATS;
+
+/** Error returned by PQ wallet functions while PQ is not enabled for the wallet. */
+extern const char* const PQ_WALLET_DISABLED_ERROR;
+/** Error returned when PQ is requested on a chain where this beta does not offer PQ wallet functions. */
+extern const char* const PQ_WALLET_CHAIN_ERROR;
+/** The exact confirmation argument enablepqwallet requires. */
+extern const char* const PQ_WALLET_ENABLE_CONFIRMATION;
+/** Consequences of enabling PQ for a wallet, shown by the RPC help, results and GUI. */
+extern const char* const PQ_WALLET_ENABLE_WARNING;
+/** True when this build offers per-wallet PQ opt-in on the selected chain (regtest only in this beta). */
+bool PqWalletOptInAvailable();
 
 /** A wrapper to reserve an address from a wallet
  *
@@ -960,6 +973,19 @@ public:
         CAmount m_watchonly_untrusted_pending{0};
         CAmount m_watchonly_immature{0};
         CAmount m_watchonly_stake{0};
+        //! PQ outputs, split by protection at the active tip. Outputs that are
+        //! not protected by active PQ consensus rules are anyone-can-spend and
+        //! are never part of the m_mine_* totals above. Protected PQ outputs are
+        //! part of m_mine_*; the classical figure is m_mine_* minus them.
+        bool m_pq_active{false};
+        CAmount m_pq_protected_trusted{0};
+        CAmount m_pq_protected_untrusted_pending{0};
+        CAmount m_pq_protected_immature{0};
+        CAmount m_pq_unprotected_trusted{0};
+        CAmount m_pq_unprotected_untrusted_pending{0};
+        CAmount m_pq_unprotected_immature{0};
+        //! Number of unspent PQ outputs (any protection) counted above.
+        int m_pq_outputs{0};
     };
     Balance GetBalance(int min_depth = 0, bool avoid_reuse = true) const;
     CAmount GetAvailableBalance(const CCoinControl* coinControl = nullptr) const;
@@ -1109,6 +1135,17 @@ public:
     CAmount GetChange(const CTransaction& tx) const;
     void chainStateFlushed(const CBlockLocator& loc) override;
 
+    /**
+     * True when PQ was explicitly enabled for this wallet (WALLET_FLAG_PQ_ENABLED),
+     * or when the wallet already holds PQ keys created by an earlier prototype
+     * build. PQ is off by default for every wallet.
+     */
+    bool IsPqEnabled() const;
+    /**
+     * Persistently enable PQ for this wallet by setting WALLET_FLAG_PQ_ENABLED.
+     * Creates no key, address or transaction and changes no existing output.
+     */
+    bool EnablePq(std::string& error);
     bool GeneratePqAddress(CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool AddPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPqKey(PqWalletKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

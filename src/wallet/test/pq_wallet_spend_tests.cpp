@@ -43,6 +43,9 @@ struct PqWalletSpendTestingSetup : TestingSetup {
     {
         bool first_run{false};
         BOOST_REQUIRE_EQUAL(m_wallet.LoadWallet(first_run), DBErrors::LOAD_OK);
+        // PQ is opt-in per wallet; these tests exercise an enabled wallet.
+        std::string pq_error;
+        BOOST_REQUIRE(m_wallet.EnablePq(pq_error));
         m_chain_notifications_handler = m_chain->handleNotifications({&m_wallet, [](CWallet*) {}});
         m_chain_client->registerRpcs();
     }

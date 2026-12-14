@@ -107,6 +107,11 @@ struct PqProtectionSummary
 };
 /** Count this wallet's unspent PQ outputs (confirmed or in the mempool) that are not protected. */
 PqProtectionSummary SummarizePqProtection(const CWallet& wallet, PqProtection protection);
+/**
+ * BIP9 state name of the PQ deployment at the active tip ("defined", "started",
+ * "locked_in", "active", "failed"), or "not defined on this chain". Takes cs_main.
+ */
+std::string PqDeploymentStateName();
 /** The planning study's explicit consensus warning before ACTIVE, for RPC help texts. */
 const char* PqConsensusWarning();
 /** getwalletinfo "warnings" text for unprotected PQ outputs, or "" when there are none. */

@@ -33,6 +33,9 @@ struct PqWalletTestingSetup : TestingSetup {
     {
         bool first_run{false};
         BOOST_REQUIRE_EQUAL(m_wallet.LoadWallet(first_run), DBErrors::LOAD_OK);
+        // PQ is opt-in per wallet; these tests exercise an enabled wallet.
+        std::string pq_error;
+        BOOST_REQUIRE(m_wallet.EnablePq(pq_error));
         m_chain_notifications_handler = m_chain->handleNotifications({&m_wallet, [](CWallet*) {}});
         m_chain_client->registerRpcs();
     }
@@ -286,6 +289,8 @@ BOOST_AUTO_TEST_CASE(corrupt_pq_record_does_not_leave_partial_dump)
         WalletDatabase::Create(GetDataDir() / "pq-dump-wallet"));
     bool first_run{false};
     BOOST_REQUIRE_EQUAL(wallet->LoadWallet(first_run), DBErrors::LOAD_OK);
+    std::string pq_error;
+    BOOST_REQUIRE(wallet->EnablePq(pq_error));
     AddWallet(wallet);
     struct RemoveOnExit {
         std::shared_ptr<CWallet> wallet;

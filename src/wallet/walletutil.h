@@ -55,6 +55,17 @@ enum WalletFlags : uint64_t {
     //! scootercoin from opening the wallet, thinking it was newly created, and
     //! then improperly reinitializing it.
     WALLET_FLAG_BLANK_WALLET = (1ULL << 33),
+
+    //! PQ (post-quantum witness) wallet functions were explicitly enabled for
+    //! this wallet. PQ is opt-in per wallet and off by default.
+    //!
+    //! This is deliberately a mandatory flag: earlier versions (0.20.1 and
+    //! older) do not know PQ keys and refuse to open a wallet carrying it,
+    //! instead of loading it while silently ignoring its PQ keys and outputs.
+    //! A wallet that never enabled PQ does not carry the flag and stays
+    //! loadable by those versions. A high bit is used to stay clear of flags
+    //! that may be added upstream.
+    WALLET_FLAG_PQ_ENABLED = (1ULL << 40),
 };
 
 //! Get the path of the wallet directory.

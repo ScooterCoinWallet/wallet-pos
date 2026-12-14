@@ -155,7 +155,8 @@ enum class BlockTemplateError {
 class StakerThreadPriorityGuard
 {
 public:
-    explicit StakerThreadPriorityGuard(std::function<void(int)> set_priority = SetThreadPriority);
+    explicit StakerThreadPriorityGuard(
+        std::function<void(int)> set_priority = static_cast<void (*)(int)>(SetThreadPriority));
     ~StakerThreadPriorityGuard();
 
     StakerThreadPriorityGuard(const StakerThreadPriorityGuard&) = delete;

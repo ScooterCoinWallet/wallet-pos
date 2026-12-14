@@ -17,7 +17,28 @@ mldsa65|mldsa44 ...`.
   byte-level provenance. U is used only where a row needs PoS or height above
   110, which released R cannot validate on regtest.
 - **P** is the PQ node. Its receipt records the ELF SHA-256, full source commit,
-  selected profile and weight-cap mode.
+  selected profile and weight-cap mode. The final WP3b binary is
+  `1ed29585869f13c6abbd5b62b9c0d68cb4936f0e9e9e75ae76b8b530607c077e` from
+  `2142459d2d9d1a40ef63f70708d453141b59fbbc`. Earlier pre-ACTIVE runs used
+  `916af36fb8bc4bc68647547e3af71cfe8e78d31cec2d31fd08a3feb35277855b` from
+  `2dd8a5a0b1f2058419bffe4935d3cf12993e900f` and remain history below.
+
+The exact 34-file `src/` delta from `2dd8a5a` to final P is: `Makefile.am`,
+`Makefile.qttest.include`, `Makefile.test.include`, `chainparams.cpp`,
+`clientversion.cpp`, `init.cpp`, `interfaces/wallet.{cpp,h}`, `miner.h`,
+`qt/createwalletdialog.{cpp,h}`, `qt/forms/createwalletdialog.ui`,
+`qt/locale/bitcoin_sv.ts`, `qt/overviewpage.{cpp,h}`,
+`qt/sendcoinsdialog.cpp`, `qt/test/pqoptintests.{cpp,h}`,
+`qt/test/test_main.cpp`, `qt/test/wallettests.cpp`, `qt/walletcontroller.cpp`,
+`qt/walletmodel.{cpp,h}`, `test/pq_testnet_schedule_tests.cpp`,
+`wallet/exposure.{cpp,h}`, `wallet/rpcdump.cpp`, `wallet/rpcwallet.cpp`,
+`wallet/test/pq_optin_tests.cpp`, `wallet/test/pq_wallet_crypto_tests.cpp`,
+`wallet/test/pq_wallet_spend_tests.cpp`, `wallet/wallet.{cpp,h}` and
+`wallet/walletutil.h` (1454 insertions, 28 deletions). Validation,
+`consensus/`, script, versionbits, PoW, PoS and transaction primitives are
+unchanged. The chain-parameters delta affects only private testnet when
+`ENABLE_PQ_TESTNET_SCHEDULE` is explicitly defined; final P does not define it,
+so its regtest behaviour is unchanged and public networks remain unscheduled.
 
 Receipt IDs below are stable identifiers within each suite run. Their JSON
 records are written to `receipts.jsonl`; row outcomes and state snapshots are in
@@ -58,3 +79,15 @@ records are written to `receipts.jsonl`; row outcomes and state snapshots are in
 Mutations are never committed. Each source mutation requires a green control,
 a touched fresh-object rebuild, a red result, then source restoration, rebuild
 and a green rerun. The harness-only R substitution likewise uses a fresh run.
+
+## WP3b final-P rerun
+
+With final P, the completed pre-ACTIVE suites were green in both profiles:
+boundary 51/51, stake 159/159, sync 134/134 and transactions 48/48. The two
+refusal suites each stopped at 4/4 when the new wallet correctly required its
+explicit `enablepqwallet` confirmation. Release smoke stopped at 56/56 and
+post-ACTIVE accept at 34/34 for the same fixture reason. The full `mixed`
+runner therefore exited 1 for each profile; these are not green replacements
+for the historical matrix above. No node disagreed on a valid chain before
+those RPC fixture stops. The final runner and count-cap results are recorded
+in [the post-ACTIVE matrix](mixed_post_MATRIX.md).

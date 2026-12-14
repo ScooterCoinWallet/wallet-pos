@@ -11,19 +11,44 @@ count mode with both profiles.
 |---|---|---|
 | R, released Windows daemon under headless Wine | `7250d76622fa7fad3fc1fac24acb1cde4933f3152a2d921ac78dc73cc60e5cbc` (`scootercoind.exe`) | Released commit `82ff8754c25d549ad866a3bcbe9116f93919ea76`; ZIP `scootercoin-0.20.1-win64.zip` SHA-256 `266ca41e262ae7929ec36eb7bf963071f606b775f1e1a0ca82d172cd23b65fd9`; CLI EXE `e6b991065109badffa8d23dda673251922a852e421939d69ce2a497c8d3d5344`. Used only through height 110. |
 | U | `36e10dfe3f60cb66d1d79b1131b0faf6fdcbdb1bc82ece61c80e01e814603038` | Commit `72f66387b9282aa4ef6c2e86eeeadcd1b2776445`: release plus the regtest PoW cutoff only, with source/archive/object provenance established by the old-binary work package. Used for every ACTIVE/PoS old-node row. |
-| P | `916af36fb8bc4bc68647547e3af71cfe8e78d31cec2d31fd08a3feb35277855b` | Commit `2dd8a5a0b1f2058419bffe4935d3cf12993e900f`. The later branch delta changed only `src/Makefile.am`, not chain parameters, validation, consensus or script code. |
+| P | `1ed29585869f13c6abbd5b62b9c0d68cb4936f0e9e9e75ae76b8b530607c077e` | Final WP3b binary, built from `2142459d2d9d1a40ef63f70708d453141b59fbbc` with the pinned liboqs/BDB inputs. The earlier WP1/WP3 runs used `916af36fb8bc4bc68647547e3af71cfe8e78d31cec2d31fd08a3feb35277855b` from `2dd8a5a0b1f2058419bffe4935d3cf12993e900f`; those results remain history below. |
+
+The exact `src/` delta from the earlier P at `2dd8a5a` to the final P is 34
+files (1454 insertions, 28 deletions): `Makefile.am`,
+`Makefile.qttest.include`, `Makefile.test.include`, `chainparams.cpp`,
+`clientversion.cpp`, `init.cpp`, `interfaces/wallet.{cpp,h}`, `miner.h`,
+`qt/createwalletdialog.{cpp,h}`, `qt/forms/createwalletdialog.ui`,
+`qt/locale/bitcoin_sv.ts`, `qt/overviewpage.{cpp,h}`,
+`qt/sendcoinsdialog.cpp`, `qt/test/pqoptintests.{cpp,h}`,
+`qt/test/test_main.cpp`, `qt/test/wallettests.cpp`, `qt/walletcontroller.cpp`,
+`qt/walletmodel.{cpp,h}`, `test/pq_testnet_schedule_tests.cpp`,
+`wallet/exposure.{cpp,h}`, `wallet/rpcdump.cpp`, `wallet/rpcwallet.cpp`,
+`wallet/test/pq_optin_tests.cpp`, `wallet/test/pq_wallet_crypto_tests.cpp`,
+`wallet/test/pq_wallet_spend_tests.cpp`, `wallet/wallet.{cpp,h}` and
+`wallet/walletutil.h`. No validation, `consensus/`, script, versionbits, PoW,
+PoS or transaction-primitive path changed. `chainparams.cpp` adds only an
+opt-in private-testnet schedule behind `ENABLE_PQ_TESTNET_SCHEDULE`; the final
+P does not define that macro, so regtest is unchanged and mainnet/testnet
+remain unscheduled. The other changes are wallet opt-in, interfaces, Qt,
+build and tests.
 
 The released R binary has the stock regtest PoW limit and cannot validate the
 PoS chain after height 110. Rows 1-5 therefore use U, not a purported ACTIVE R
 result. R performs the release-binary part of row 6 at heights 101-110 and is
 then stopped over RPC before U and P activate PoS. Each `receipts.jsonl` records
 these identities per matrix row, including the release ZIP and Wine version.
+The post-ACTIVE receipt helper imports U's commit and expected SHA-256 from the
+pre-ACTIVE helper and rejects any other U binary. For R it also records
+`launcher_sha256` and rejects a launcher that is P or has P's hash. U's cutoff
+change is a deliberate regtest-only loosening relative to released R, required
+to exercise old-line PoS above height 110; it is not evidence that R itself can
+cross that height.
 
 ## Matrix
 
 Receipt IDs below are the row keys in `mixed-post-rows.jsonl` and
-`receipts.jsonl`. Final weight-mode logs are `final-65-weight-03` and
-`final-44-weight-03`; final count-mode logs are `final-65-count-02` and
+`receipts.jsonl`. The earlier WP3 weight-mode logs are `final-65-weight-03` and
+`final-44-weight-03`; its count-mode logs are `final-65-count-02` and
 `final-44-count-02`.
 
 | Row | Named check and roles | Outcome | Receipt ID | Mutation proof |
@@ -41,11 +66,13 @@ Receipt IDs below are the row keys in `mixed-post-rows.jsonl` and
 
 **Risk statement:** a native or revealed wrapped v1/32 output created before
 ACTIVE is anyone-can-spend under the old consensus rules. Wallet and mempool
-refusals are not network-wide protection. After ACTIVE, the stricter rule
+refusals are not network-wide protection. A P2SH-wrapped PQ output cannot be
+recognised as PQ when it is created because its redeem script is still hidden;
+it is classified when revealed at spend. After ACTIVE, the stricter rule
 applies only on the ACTIVE branch and only while upgraded stake maintains the
 valid chain. This is a known soft-fork property, not a bug fixed by this matrix.
 
-## Check counts and commands
+## Earlier WP3 check counts and commands
 
 | Profile and mode | Suite results | Exit |
 |---|---|---:|
@@ -79,5 +106,30 @@ Wine processes. Every mutation used a green control in the same setup, a fresh
 `touch` plus `make -j2` build in the private copy, and a restore/rebuild/green
 run afterwards. No mutation is committed here.
 
-No valid chain failed on U in these rows, so the campaign stop rule did not
-trigger.
+## WP3b final-P rerun and receipt mutations
+
+The final-P runs are `origin-65-weight`, `origin-44-weight`,
+`origin-65-count` and `origin-44-count`. Their receipts name P commit
+`2142459d2d9d1a40ef63f70708d453141b59fbbc` and SHA-256
+`1ed29585869f13c6abbd5b62b9c0d68cb4936f0e9e9e75ae76b8b530607c077e`.
+The completed post-ACTIVE rows were green: invalid 99/99, reorg 106/106 and
+risk 82/82 in each weight-mode profile; count-cap was 57/57 in each profile.
+The accept row stopped at 34/34 with the new wallet's explicit
+`enablepqwallet` refusal, so neither full `mixed` runner is green yet. The same
+unrelated opt-in fixture gap stops release smoke and two pre-ACTIVE refusal
+cases. This is a test-fixture blocker, not a chain split or a hard-fork result;
+the historical green rows above are not represented as a green final-P rerun.
+
+| Receipt rule | Build-copy-only substitution | Measured red and restored-green result |
+|---|---|---|
+| U provenance hash | Execute the signature row with a byte-appended U copy (`4128901f59857365816ad2ee644f5579530298ff34d6bf13849c240844d569d3`) | Control 57/57; red 49/50 at `mixed-post U binary matches the WP1 provenance build`; restored 57/57 |
+| R launcher identity and hash | Call the shared post-ACTIVE receipt fixture with final P as the R launcher | Control 5/5; red 4/5 at `mixed-post R launcher cannot be silently replaced by the P daemon`; restored 5/5 |
+
+Using P as R in the whole risk row is not a valid receipt mutation because P's
+intentional pre-ACTIVE policy fails earlier. The isolated receipt call proves
+the new guard itself; the full risk row separately passed 82/82. An attempted
+R-src substitution for U likewise failed before its receipt and is not claimed
+as proof. No substitution or test-only probe is committed here.
+
+No valid chain failed on the provenance-matched U in the completed rows, so the
+campaign stop rule did not trigger.

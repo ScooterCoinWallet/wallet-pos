@@ -359,7 +359,7 @@ def refusal_paths(old, own_address, external_address, payment=None, pq_coin=None
     pre.refuses("P", "walletprocesspsbt", "walletprocesspsbt", psbt_u, code=-4)
     classical = next(item for item in rpc("P", "listunspent", 1)
                      if item.get("spendable") and not item.get("pq_protection")
-                     and item["confirmations"] >= 100)
+                     and item["confirmations"] >= 100 and item["scriptPubKey"] != pq.P2PK.hex())
     pre.refuses("P", "sweepkeyoutputs destination", "sweepkeyoutputs", classical["address"], external_address,
                 {"broadcast": False}, code=-4)
     pre.refuses("P", "migratetopq", "migratetopq", {"dry_run": True}, code=-4)

@@ -21,6 +21,9 @@ wallet_packages=bdb
 zmq_packages=zeromq
 
 upnp_packages=miniupnpc
+ifeq ($(host_os),linux)
+upnp_packages=miniupnpc_linux
+endif
 ifeq ($(host_os),mingw32)
 upnp_packages=miniupnpc_windows
 endif

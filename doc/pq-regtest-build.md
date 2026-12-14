@@ -143,9 +143,9 @@ The Linux `NO_QT=1` package set contains no Qt packages and generates a
 and CLI link libcrypto even without the GUI or BIP70. The Linux recipe uses the
 same verified OpenSSL 3.5.9 archive and SHA-256 as the Windows recipe, as a
 static, feature-minimized build. Linux also uses the verified libevent
-2.1.12 archive from the same local source directory. Its Boost 1.70 recipe
-defines `PTHREAD_STACK_MIN=16384` because glibc 2.34 and later no longer expose
-that value as a preprocessor constant.
+2.1.12 and miniupnpc 2.3.3 archives from the same local source directory. Its
+Boost 1.70 recipe defines `PTHREAD_STACK_MIN=16384` because glibc 2.34 and later
+no longer expose that value as a preprocessor constant.
 
 ### Configure-time liboqs validation
 

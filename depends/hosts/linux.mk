@@ -2,8 +2,11 @@ linux_CFLAGS=-pipe
 linux_CXXFLAGS=$(linux_CFLAGS)
 
 # glibc 2.34 and later expose PTHREAD_STACK_MIN as a runtime expression,
-# while Boost 1.70 uses it in a preprocessor expression.
-boost_cppflags_linux=-DPTHREAD_STACK_MIN=16384
+# while Boost 1.70 headers use it in a preprocessor expression.
+linux_CPPFLAGS=-DPTHREAD_STACK_MIN=16384
+
+# Do not add new libstdc++ or libgcc runtime requirements to released tools.
+linux_LDFLAGS=-static-libstdc++ -static-libgcc
 
 linux_release_CFLAGS=-O2
 linux_release_CXXFLAGS=$(linux_release_CFLAGS)

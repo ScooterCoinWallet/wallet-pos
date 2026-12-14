@@ -105,10 +105,9 @@ def wrapped_spend():
     funding_txid = rpc("U", "sendtoaddress", address, 2)
     funding_tx = e2e.tx_from_node("U", funding_txid)
     funding_block = mine("u-wallet-to-wrapped-pq", (funding_tx,))
-    raw_funding = rpc("P", "getrawtransaction", funding_txid, True)
-    output = next(out for out in raw_funding["vout"]
-                  if out["scriptPubKey"]["hex"] == cap.WRAPPED_SCRIPT.hex())
-    coin = (funding_txid, output["n"], round(output["value"] * base.COIN))
+    output_index = next(index for index, out in enumerate(funding_tx.vout)
+                        if out.scriptPubKey == cap.WRAPPED_SCRIPT)
+    coin = (funding_txid, output_index, funding_tx.vout[output_index].nValue)
     spend = cap.signed_spend(coin, "wrapped")
     block = mine("wrapped-pq-to-classical", (spend,))
     for node in ("U", "P"):

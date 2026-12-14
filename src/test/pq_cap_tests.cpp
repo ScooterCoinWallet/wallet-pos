@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <coins.h>
@@ -299,7 +303,16 @@ BOOST_AUTO_TEST_CASE(pq_deployment_window_is_per_network)
             BOOST_CHECK_EQUAL(stats.period, 4);
             BOOST_CHECK_EQUAL(stats.threshold, 3);
         } else {
-            BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+            if (chain == CBaseChainParams::TESTNET) {
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+                BOOST_CHECK(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
+                BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime, 1596107187);
+#else
+                BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+#endif
+            } else {
+                BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+            }
             BOOST_CHECK_EQUAL(params.nPqMldsaConfirmationWindow, params.nMinerConfirmationWindow);
             BOOST_CHECK_EQUAL(params.nPqMldsaActivationThreshold, params.nRuleChangeActivationThreshold);
             BOOST_CHECK_EQUAL(stats.period, params.nMinerConfirmationWindow);

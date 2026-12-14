@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <init.h>
@@ -519,9 +523,14 @@ BOOST_AUTO_TEST_CASE(pqprofile_option)
         BOOST_CHECK_EQUAL(params->GetConsensus().pqEnabledProfiles, bit65);
         BOOST_CHECK_EQUAL(PqProfileScriptFlags(params->GetConsensus().pqEnabledProfiles), (unsigned int)SCRIPT_VERIFY_PQ_PROFILE_MLDSA65);
     }
-    // Outside regtest the deployment stays unscheduled.
+    // Mainnet stays unscheduled; the testnet schedule depends on the build option.
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+    BOOST_CHECK(CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime, 1596107187);
+#else
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+#endif
 }
 
 BOOST_AUTO_TEST_CASE(pqprofile_datadir_guard)

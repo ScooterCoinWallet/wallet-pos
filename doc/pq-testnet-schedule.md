@@ -5,6 +5,11 @@ future isolated chain using the testnet parameters. It is **off by default** and
 must never be enabled for a release, beta, Gitian or Guix build. It does not
 schedule or approve activation on any public network.
 
+For a private chain with main-chain parameters, which avoids the testnet genesis
+limitation below, see the separate
+[private main-chain PQ schedule build option](pq-mainparams-schedule.md). The two
+options cannot be combined.
+
 ## Current testnet genesis limitation
 
 The option currently **cannot be exercised by a running testnet node**. The

@@ -767,8 +767,8 @@ SHA-256 `916af36fb8bc4bc68647547e3af71cfe8e78d31cec2d31fd08a3feb35277855b`.
 
 | Profile | Offered PQ tx | PQ usage before outer fill, bytes | PQ lane evictions before outer | PQ evicted by outer pressure | Classical offered / retained / evicted | Maximum outer usage, bytes | Serialized `bytes` before block | Usage before block, bytes | Fill time, s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ML-DSA-65 | 2,044 | 7,997,664 | 682 | 1,362 | 3,195 / 3,170 / 25 | **299,999,904** | 125,929,812 | 299,918,944 | 136.989 |
-| ML-DSA-44 | 2,758 | 7,998,976 | 920 | 1,838 | 3,195 / 3,170 / 25 | **299,999,984** | 125,929,791 | 299,918,944 | 144.057 |
+| ML-DSA-65 | 2,044 | 7,997,664 | 682 | 1,362 | 3,195 / 3,170 / 25 | **299,999,904** | 125,929,815 | 299,918,944 | 181.198 |
+| ML-DSA-44 | 2,758 | 7,998,976 | 920 | 1,838 | 3,195 / 3,170 / 25 | **299,999,984** | 125,929,810 | 299,918,944 | 158.203 |
 
 The dedicated-lane stage matches WP4: its usage stays below 8,000,000 bytes and
 its evictions do not raise the classical minimum. The shared-limit stage shows
@@ -781,7 +781,7 @@ do not claim that an 8 MB PQ lane remains populated while classical traffic
 holds the outer pool at its limit.
 
 The 25 classical evictions were early, lowest-fee ballast entries. Their fee
-ranges were 50,020–50,500 sats for ML-DSA-65 and 50,090–50,490 sats for
+ranges were 50,020–50,500 sats for ML-DSA-65 and 50,010–50,500 sats for
 ML-DSA-44. Exact submission indexes, txids and per-eviction snapshots are in the
 JSON evidence. The maximum observed outer and PQ-lane usages stayed within their
 respective configured limits throughout every observed post-RPC snapshot.
@@ -790,20 +790,21 @@ respective configured limits throughout every observed post-RPC snapshot.
 
 | Profile | Classical minfee before / after, SCOOT/kvB | Probe vsize, vB | Calculated minimum per probe, sats | Paid per probe, sats | Confirmed in one block | RSS at full-pool template, bytes | Process peak RSS, bytes |
 |---|---|---:|---:|---:|---:|---:|---:|
-| ML-DSA-65 | 0.00001 / **0.00002271** | 185–186 | 421–423 | 20,000 | **4/4** | 333,795,328 | 861,544,448 |
-| ML-DSA-44 | 0.00001 / **0.00002271** | 185–186 | 421–423 | 20,000 | **4/4** | 334,204,928 | 861,552,640 |
+| ML-DSA-65 | 0.00001 / **0.00002271** | 185–186 | 421–423 | 20,000 | **4/4** | 331,804,672 | 857,059,328 |
+| ML-DSA-44 | 0.00001 / **0.00002271** | 185–186 | 421–423 | 20,000 | **4/4** | 329,777,152 | 860,225,536 |
 
 | Profile | Full-pool template, ms | Transactions in that template | Template with probes, ms | Transactions with probes | Probe block weight, WU |
 |---|---:|---:|---:|---:|---:|
-| ML-DSA-65 | 31.701 | 23 | 32.652 | 27 | 3,500,568 |
-| ML-DSA-44 | 33.330 | 23 | 38.617 | 27 | 3,500,540 |
+| ML-DSA-65 | 35.134 | 23 | 34.036 | 27 | 3,500,564 |
+| ML-DSA-44 | 41.296 | 23 | 46.093 | 27 | 3,500,552 |
 
 Peak RSS is the process `VmHWM` after the probe block connects; the lower RSS
 column is the full-pool template-stage sample. Both are reported rather than
 substituting one for the other. Absolute times are loaded measurements. The
-one-minute load average rose from 2.89 to 4.83 during the ML-DSA-65 run and from
-4.70 to 5.85 during ML-DSA-44; `uptime` and daemon counts are retained in the
-JSON. No unloaded performance claim or production fee forecast is made.
+one-minute load average was 4.18 at launch and 3.85 at completion for ML-DSA-65,
+and 3.57 at launch and 3.04 at completion for ML-DSA-44; `uptime` and daemon
+counts are retained in the JSON. No unloaded performance claim or production fee
+forecast is made.
 
 ### Checks, mutations and isolation
 

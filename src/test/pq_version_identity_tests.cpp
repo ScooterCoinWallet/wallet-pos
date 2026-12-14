@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <clientversion.h>
@@ -73,7 +77,7 @@ BOOST_AUTO_TEST_CASE(network_protocol_and_service_bits_are_unchanged)
     BOOST_CHECK_EQUAL(static_cast<uint64_t>(NODE_NETWORK_LIMITED), 1024U);
 }
 
-BOOST_AUTO_TEST_CASE(chain_identity_and_main_pq_deployment_are_unchanged)
+BOOST_AUTO_TEST_CASE(chain_identity_and_pq_deployments_are_unchanged)
 {
     const auto main_params = CreateChainParams(CBaseChainParams::MAIN);
     const auto test_params = CreateChainParams(CBaseChainParams::TESTNET);
@@ -93,6 +97,27 @@ BOOST_AUTO_TEST_CASE(chain_identity_and_main_pq_deployment_are_unchanged)
     BOOST_CHECK_EQUAL(pq.nStartTime, 0);
     BOOST_CHECK_EQUAL(pq.nTimeout, 0);
     BOOST_CHECK_EQUAL(main_params->GetConsensus().pqEnabledProfiles, 4U);
+
+    const uint256 expected_test_genesis =
+        uint256S("dd84df0225a2055d5ea844f8e050e4b7ca140852eca40a27f99f859be09037ad");
+    BOOST_CHECK_EQUAL(test_params->GetConsensus().hashGenesisBlock, expected_test_genesis);
+    BOOST_CHECK_EQUAL(test_params->GenesisBlock().GetHash(), expected_test_genesis);
+
+    // Testnet stays unscheduled unless the opt-in isolated-chain schedule build is configured.
+    const auto& test_pq = test_params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA];
+    BOOST_CHECK_EQUAL(test_pq.bit, 3);
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+    BOOST_CHECK_EQUAL(test_pq.nStartTime, 1596107187);
+    BOOST_CHECK_EQUAL(test_pq.nTimeout, Consensus::BIP9Deployment::NO_TIMEOUT);
+#else
+    BOOST_CHECK_EQUAL(test_pq.nStartTime, 0);
+    BOOST_CHECK_EQUAL(test_pq.nTimeout, 0);
+#endif
+
+    const uint256 expected_regtest_genesis =
+        uint256S("43de7df3255ee0490d1c779ff74f69000259eb5eb75ea59fa6693376896c76e0");
+    BOOST_CHECK_EQUAL(regtest_params->GetConsensus().hashGenesisBlock, expected_regtest_genesis);
+    BOOST_CHECK_EQUAL(regtest_params->GenesisBlock().GetHash(), expected_regtest_genesis);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

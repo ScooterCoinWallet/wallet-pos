@@ -45,8 +45,9 @@ def main():
                      ["stake-U-U", "stake-P-P"], old_signal=False, new_signal=True,
                      old_blocks=[111, 113], new_blocks=[112, 114, 115])
 
-    for height, node, kind, ordinal in ((116, "U", "U", 1), (117, "P", "P", 2), (118, "U", "U", 1)):
-        mixed.native_stake(node, kind, ordinal, f"non-signalling native staker at {height}", False)
+    for height, node, kind, ordinal, signal in ((116, "U", "U", 1, False), (117, "P", "P", 2, True),
+                                                (118, "U", "U", 1, False)):
+        mixed.native_stake(node, kind, ordinal, f"native staker at {height}", signal)
         mixed.deployment(f"LOCKED_IN at {height}", "locked_in")
     mixed.compare_snapshots("U", ("P",), "stake-locked-in-118")
     mixed.record_row("2b-old-new-accept-each-other", "LOCKED_IN", ["U", "P"],

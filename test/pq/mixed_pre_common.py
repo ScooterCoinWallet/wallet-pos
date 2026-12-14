@@ -342,6 +342,7 @@ def refusal_paths(old, own_address, external_address, payment=None, pq_coin=None
     psbt_u2 = rpc(old, "createpsbt", [{"txid": "22" * 32, "vout": 1}], {external_address: 1})
     plain = rpc(old, "getnewaddress", "synthetic-refusal-plain", "legacy")
     raw_plain = rpc(old, "createrawtransaction", [], {plain: 1})
+    rpc("P", "walletpassphrase", STAKING_PASSPHRASE, 3600)
     wif = rpc("P", "dumpprivkey", rpc("P", "getnewaddress", "synthetic-refusal-key", "legacy"))
     tip = rpc("P", "getbestblockhash")
 

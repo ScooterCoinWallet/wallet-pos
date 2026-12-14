@@ -35,7 +35,7 @@ records are written to `receipts.jsonl`; row outcomes and state snapshots are in
 | 1c-pos | STARTED | **U, P** | U wallet to U wallet; relay reaches P; U's real staker includes it and both converge | Required pass | `stake-U-U`, `stake-P-P` |
 | 1d | DEFINED, height 110 | **R, P** | Best block, chainwork, serialized UTXO hash and amount agree at the cutoff | Required pass | `tx-R-R`, `tx-P-P` |
 | 2a | DEFINED -> STARTED -> LOCKED_IN | **U, P** | Real U and P wallet stakers alternate. U blocks 111/113 do not signal bit 3; P blocks 112/114/115 do. Every node accepts every block and reaches LOCKED_IN | Required pass; U is required for PoS | `stake-U-U`, `stake-P-P` |
-| 2b | LOCKED_IN, height 118 | **U, P** | Further old/new-produced non-signalling blocks converge; tip is still not ACTIVE | Required pass | `stake-U-U`, `stake-P-P` |
+| 2b | LOCKED_IN, height 118 | **U, P** | Further old/new-produced blocks converge; U does not signal, P retains its LOCKED_IN signal, and the tip is still not ACTIVE | Required pass | `stake-U-U`, `stake-P-P` |
 | 3a | DEFINED, height 110 | **R, P** | Fresh R syncs from P only; fresh P syncs from R only over a chain made by both; best block, chainwork and UTXO sets agree | Required pass | `sync-r-R1-R`, `sync-r-R2-R`, `sync-r-P1-P`, `sync-r-P2-P` |
 | 3b | DEFINED, height 110 | **R, P** | R and P restart with `-reindex-chainstate` and retain identical chain and UTXO snapshots | Required pass | `sync-r-R2-R`, `sync-r-P2-P` |
 | 3c | First PoS block 111 | **R, P** | R stops at 110 and rejects block 111 as `bad-proof-of-stake`; P accepts it | Required pass; known regtest-parameter limitation, **not** a PQ incompatibility | `sync-r-R2-R`, `sync-r-P2-P` |

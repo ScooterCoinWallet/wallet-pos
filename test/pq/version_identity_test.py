@@ -57,7 +57,7 @@ class VersionIdentityTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [[
             "-server=1", "-dnsseed=0", "-discover=0", "-listenonion=0",
-            "-onlynet=ipv4", "-listen=1", "-staking=0", "-persistmempool=0",
+            "-onlynet=ipv4", "-listen=1", "-persistmempool=0",
         ]]
 
     def check_loopback_peers(self, when):

@@ -541,6 +541,9 @@ void SetupServerArgs()
     gArgs.AddArg("-printtoconsole", "Send trace/debug info to console (default: 1 when no -daemon. To disable logging to file, set -nodebuglogfile)", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
     gArgs.AddArg("-shrinkdebugfile", "Shrink debug.log file on client startup (default: 1 when no -debug)", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
     gArgs.AddArg("-uacomment=<cmt>", "Append comment to the user agent string", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    gArgs.AddArg("-pqprivatemainparams", "Test-only private main-chain PQ schedule build: required to start on main-chain parameters, together with -connect to loopback only, -dnsseed=0, -discover=0, -upnp=0, -listenonion=0 and -listen=0 or a loopback -bind. Never use on the public network.", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+#endif
 
     SetupChainParamsBaseOptions();
 
@@ -952,10 +955,130 @@ bool AppInitBasicSetup()
     return true;
 }
 
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+namespace {
+
+/** True only for 127.0.0.0/8 and ::1 (CNetAddr::IsLocal also accepts 0.0.0.0/8). */
+bool IsPqPrivateLoopback(const CNetAddr& addr)
+{
+    if (addr.IsIPv4()) return addr.GetByte(3) == 127;
+    return addr.IsIPv6() && addr.IsLocal();
+}
+
+/** Parse a numeric address, optionally with a port, without any name lookup. */
+bool IsPqPrivateLoopbackValue(const std::string& value, bool with_port)
+{
+    if (value.empty()) return false;
+    if (with_port) {
+        CService service;
+        return Lookup(value, service, 0, false) && IsPqPrivateLoopback(service);
+    }
+    CNetAddr addr;
+    return LookupHost(value, addr, false) && IsPqPrivateLoopback(addr);
+}
+
+} // namespace
+
+/**
+ * Test-only private main-chain PQ schedule build: refuse every configuration
+ * that could reach or be reached by a routed network. Called before any
+ * network start. Returns false with an error message on refusal.
+ */
+bool CheckPqPrivateMainParamsArgs(const ArgsManager& args, const std::string& chain, std::string& error)
+{
+    const std::string prefix = "pqprivatemainparams: ";
+    const bool flag = args.GetBoolArg("-pqprivatemainparams", false);
+    if (chain != CBaseChainParams::MAIN) {
+        if (flag) {
+            error = prefix + "-pqprivatemainparams is only valid with main-chain parameters";
+            return false;
+        }
+        return true;
+    }
+    if (!flag) {
+        error = prefix + "this test-only build schedules DEPLOYMENT_PQ_MLDSA on main-chain parameters and must never join the public network; "
+                "start it only on an isolated private chain with -pqprivatemainparams and a loopback-only, connect-only network configuration";
+        return false;
+    }
+    const std::vector<std::string> connect = args.GetArgs("-connect");
+    if (args.IsArgNegated("-connect") || connect.empty()) {
+        error = prefix + "at least one -connect=<loopback address> is required";
+        return false;
+    }
+    for (const std::string& value : connect) {
+        if (!IsPqPrivateLoopbackValue(value, true)) {
+            error = prefix + "-connect must be a numeric 127.0.0.0/8 or ::1 address, got '" + value + "'";
+            return false;
+        }
+    }
+    for (const char* name : {"-addnode", "-seednode", "-externalip"}) {
+        for (const std::string& value : args.GetArgs(name)) {
+            if (!IsPqPrivateLoopbackValue(value, true)) {
+                error = prefix + std::string(name) + " must be a numeric 127.0.0.0/8 or ::1 address, got '" + value + "'";
+                return false;
+            }
+        }
+    }
+    // A proxy, even on loopback, can relay connections to a routed network.
+    for (const char* name : {"-proxy", "-onion"}) {
+        if (args.IsArgSet(name) && !args.IsArgNegated(name) && !args.GetArg(name, "").empty()) {
+            error = prefix + std::string(name) + " is not allowed";
+            return false;
+        }
+    }
+    // Defaults are taken as enabled, so each must be effectively disabled.
+    for (const char* name : {"-dnsseed", "-discover", "-upnp", "-listenonion"}) {
+        if (args.GetBoolArg(name, true)) {
+            error = prefix + std::string(name) + "=0 is required";
+            return false;
+        }
+    }
+    if (args.GetBoolArg("-forcednsseed", false)) {
+        error = prefix + "-forcednsseed=0 is required";
+        return false;
+    }
+    const std::vector<std::string> binds = args.GetArgs("-bind");
+    const std::vector<std::string> whitebinds = args.GetArgs("-whitebind");
+    if (args.GetBoolArg("-listen", true)) {
+        if (binds.empty() && whitebinds.empty()) {
+            error = prefix + "-listen=0 or a loopback -bind/-whitebind is required";
+            return false;
+        }
+    }
+    for (const std::string& value : binds) {
+        if (!IsPqPrivateLoopbackValue(value, true)) {
+            error = prefix + "-bind must be a numeric 127.0.0.0/8 or ::1 address, got '" + value + "'";
+            return false;
+        }
+    }
+    for (const std::string& value : whitebinds) {
+        const size_t at = value.rfind('@');
+        const std::string addr = at == std::string::npos ? value : value.substr(at + 1);
+        if (!IsPqPrivateLoopbackValue(addr, true)) {
+            error = prefix + "-whitebind must be a numeric 127.0.0.0/8 or ::1 address, got '" + value + "'";
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 bool AppInitParameterInteraction()
 {
     const CChainParams& chainparams = Params();
     // ********************************************************* Step 2: parameter interactions
+
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    {
+        std::string pq_private_error;
+        if (!CheckPqPrivateMainParamsArgs(gArgs, gArgs.GetChainName(), pq_private_error)) {
+            return InitError(pq_private_error);
+        }
+        if (gArgs.GetChainName() == CBaseChainParams::MAIN) {
+            InitWarning("pqprivatemainparams: test-only build with DEPLOYMENT_PQ_MLDSA scheduled on main-chain parameters; isolated private chain only");
+        }
+    }
+#endif
 
     // also see: InitParameterInteraction()
 

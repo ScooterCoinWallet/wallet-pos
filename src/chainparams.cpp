@@ -91,9 +91,16 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
-        // The PQ deployment is never scheduled here (nTimeout 0). The profile set
-        // only matters if a future deployment activates it.
+        // The PQ deployment is never scheduled here (nTimeout 0) in a default
+        // build. The test-only private main-chain build starts it at the main
+        // genesis timestamp with no expiry; that binary refuses to start unless
+        // -pqprivatemainparams and a loopback-only network are given (init.cpp).
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 1477265354, Consensus::BIP9Deployment::NO_TIMEOUT};
+#else
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, 0};
+#endif
+        // The profile set only matters if a deployment activates it.
         consensus.pqEnabledProfiles = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA65);
 
         consensus.SCOOTRewardMatchStep = 40000;

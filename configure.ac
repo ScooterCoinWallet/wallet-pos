@@ -153,6 +153,18 @@ AS_CASE([$enable_pq_testnet_schedule],
     [no], [],
     [AC_MSG_ERROR([--enable-pq-testnet-schedule accepts only yes or no])])
 
+AC_ARG_ENABLE([pq-mainparams-schedule],
+    AS_HELP_STRING([--enable-pq-mainparams-schedule],[schedule the PQ ML-DSA deployment on main-chain parameters for an isolated private chain only; the daemon then requires -pqprivatemainparams and a loopback-only connect-only network (default no)]),
+    [enable_pq_mainparams_schedule=$enableval],
+    [enable_pq_mainparams_schedule=no])
+AS_CASE([$enable_pq_mainparams_schedule],
+    [yes], [AC_DEFINE([ENABLE_PQ_MAINPARAMS_SCHEDULE], [1], [Define to schedule PQ ML-DSA on main-chain parameters for an isolated private chain only])],
+    [no], [],
+    [AC_MSG_ERROR([--enable-pq-mainparams-schedule accepts only yes or no])])
+if test "$enable_pq_mainparams_schedule" = "yes" && test "$enable_pq_testnet_schedule" = "yes"; then
+  AC_MSG_ERROR([--enable-pq-mainparams-schedule and --enable-pq-testnet-schedule cannot be combined])
+fi
+
 AC_ARG_ENABLE([fuzz],
     AS_HELP_STRING([--enable-fuzz],
     [enable building of fuzz targets (default no). enabling this will disable all other targets]),
@@ -1786,6 +1798,7 @@ echo "  use asm       = $use_asm"
 echo "  sanitizers    = $use_sanitizers"
 echo "  debug enabled = $enable_debug"
 echo "  PQ testnet schedule = $enable_pq_testnet_schedule"
+echo "  PQ mainparams schedule = $enable_pq_mainparams_schedule"
 echo "  gprof enabled = $enable_gprof"
 echo "  werror        = $enable_werror"
 echo

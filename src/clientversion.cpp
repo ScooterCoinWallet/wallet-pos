@@ -17,8 +17,13 @@ const std::string CLIENT_NAME("Scootercoin");
 /**
  * Client version number
  */
+#if defined(ENABLE_PQ_TESTNET_SCHEDULE) && defined(ENABLE_PQ_MAINPARAMS_SCHEDULE)
+#error "ENABLE_PQ_TESTNET_SCHEDULE and ENABLE_PQ_MAINPARAMS_SCHEDULE cannot be combined"
+#endif
 #ifdef ENABLE_PQ_TESTNET_SCHEDULE
 #define CLIENT_VERSION_SUFFIX "-pqtestnetsched"
+#elif defined(ENABLE_PQ_MAINPARAMS_SCHEDULE)
+#define CLIENT_VERSION_SUFFIX "-pqmainsched"
 #else
 #define CLIENT_VERSION_SUFFIX ""
 #endif
@@ -120,6 +125,11 @@ std::string FormatSubVersion(const std::string& name, int nClientVersion, const 
 #ifdef ENABLE_PQ_TESTNET_SCHEDULE
     if (nClientVersion == CLIENT_VERSION) {
         all_comments.insert(all_comments.begin() + (all_comments.empty() ? 0 : 1), "pqtestnetsched");
+    }
+#endif
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    if (nClientVersion == CLIENT_VERSION) {
+        all_comments.insert(all_comments.begin() + (all_comments.empty() ? 0 : 1), "pqmainsched");
     }
 #endif
     std::ostringstream ss;

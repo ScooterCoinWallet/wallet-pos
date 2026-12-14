@@ -218,6 +218,7 @@ BITCOIN_TESTS =\
   test/pow_tests.cpp \
   test/pq_cap_tests.cpp \
   test/pq_fees_tests.cpp \
+  test/pq_mainparams_schedule_tests.cpp \
   test/pq_mempool_tests.cpp \
   test/pq_mldsa_tests.cpp \
   test/pq_preactive_tests.cpp \

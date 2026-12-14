@@ -140,7 +140,15 @@ def old_wallet_stake():
     parent = rpc("U", "getbestblockhash")
     height = rpc("U", "getblockcount")
     now = max(rpc("U", "getblockheader", parent)["time"], base.last_time) // 16 * 16 + 16
-    available = [coin for coin in cap.POW_COINS if base.gettxout("U", coin[0], coin[1]) is not None]
+    wallet_coins = []
+    for item in rpc("U", "listunspent", 1):
+        transaction = rpc("U", "gettransaction", item["txid"])
+        header = rpc("U", "getblockheader", transaction["blockhash"])
+        coin = (item["txid"], item["vout"], round(item["amount"] * base.COIN))
+        base.stake_heights[coin[:2]] = (header["height"], transaction["blockhash"])
+        wallet_coins.append(coin)
+    synthetic = [coin for coin in cap.POW_COINS if base.gettxout("U", coin[0], coin[1]) is not None]
+    available = synthetic + wallet_coins
     for _ in range(120):
         if any(base.kernel_ok(parent, now, coin) for coin in available):
             break

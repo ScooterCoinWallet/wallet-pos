@@ -1,7 +1,11 @@
 # Released-binary private testnet-mode rig
 
 `releasenet` is designed to grow an isolated chain from the **testnet genesis**
-with two roles:
+with two roles. The executed attempt is stopped at height 0 by the released
+testnet-genesis defect described below; see [MATRIX.md](MATRIX.md) for the full
+outcome matrix, independent controls and precise proof limits.
+
+The two roles are:
 
 - **R** is the unmodified released Windows v0.20.1 `scootercoind.exe`, run under
   headless user-space Wine. The ZIP, daemon EXE and CLI EXE hashes are checked
@@ -149,8 +153,10 @@ observed; `MUTATION_ESCAPED` returns failure. No source mutation is committed.
 
 ## Current released-genesis stop
 
-The first execution of this rig stopped before any chain growth. The verified
-released R writes testnet genesis `dd84df0225a2055d5ea844f8e050e4b7ca140852eca40a27f99f859be09037ad`
+The first execution of this rig stopped before any chain growth. WP2b confirmed
+the same rejection with a native release-source build and stock P as well as R,
+so it is not a Wine-only or harness artifact. The verified released R writes
+testnet genesis `dd84df0225a2055d5ea844f8e050e4b7ca140852eca40a27f99f859be09037ad`
 with nonce 398386 and `nBits = 0x1e0fffff`, then rejects its own block read at
 height 0: `ReadBlockFromDisk: Errors in block header at FlatFilePos(nFile=0,
 nPos=8)`, followed by `Failed to read block`. RPC never becomes ready, so
@@ -174,8 +180,10 @@ current-chain result.
 
 ## What this rig does not prove
 
-It proves private-chain interoperability through PoW height 501 and initial PoS
-with the specified R/P binaries. It does **not** prove PQ signalling, LOCKED_IN,
-ACTIVE, a PQ spend, invalid-block handling after activation, public testnet
-compatibility, mainnet safety, or production readiness. Those belong to later
-packages with their own evidence.
+A successful future grow run would prove private-chain interoperability through
+PoW height 501 and initial PoS with the specified R/P binaries. No such chain
+was grown in the recorded attempt. This rig does **not** prove PQ signalling,
+LOCKED_IN, ACTIVE, a PQ spend, invalid-block handling after activation, public
+testnet compatibility, mainnet safety, or production readiness. The matrix
+records which rows were stopped or never run and which results remain limited
+to the separate regtest evidence.

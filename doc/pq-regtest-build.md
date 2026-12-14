@@ -89,7 +89,7 @@ timeout 540 unshare -Urn ./configure \
     --disable-zmq --with-liboqs="$PQ_WORK/oqs/oqs-install" \
     BDB_CFLAGS="-I$BDB_ROOT/usr/include" \
     BDB_LIBS="$BDB_ROOT/usr/lib/x86_64-linux-gnu/libdb_cxx.a"
-timeout 540 unshare -Urn make -C src -j4 scootercoind scootercoin-cli
+timeout 540 unshare -Urn make -j2
 sha256sum src/scootercoind src/scootercoin-cli
 ```
 
@@ -97,7 +97,46 @@ If a bounded command exits with status 124, rerun that same command. The daemon
 configure option supplies both the header include path and the static library;
 do not set `LIBS` or `CXXFLAGS` manually. `--with-liboqs` requires an absolute
 install prefix produced by the helper. Linking fails if the required static
-library is absent.
+library is absent. A plain `make` builds all default targets, including the
+consensus library and, when enabled, the test binaries.
+
+### Offline depends route
+
+The depends system builds the same pinned liboqs source with the same static,
+minimal ML-DSA-44/65 and generic-optimization options as the helper. Before
+entering the network-free namespace, copy the verified archive into the chosen
+`SOURCES_PATH` as `liboqs-0.14.0.zip`. The recipe also checks the archive comment
+against the pinned source commit. No build step downloads it.
+
+For the Windows 64-bit cross-build, select the POSIX MinGW compiler wrappers as
+described in `doc/build-windows.md`, then run:
+
+```bash
+make -j2 -C depends HOST=x86_64-w64-mingw32 \
+    SOURCES_PATH="$PQ_WORK/depends-sources" BASE_CACHE="$PQ_WORK/depends-cache"
+./autogen.sh
+CONFIG_SITE="$PQ_SOURCE/depends/x86_64-w64-mingw32/share/config.site" \
+    ./configure --prefix=/ --with-gui=qt5 --enable-tests --disable-bench \
+    --disable-ccache --disable-maintainer-mode --disable-dependency-tracking
+make -j2
+```
+
+For Linux x86_64 daemon and CLI binaries, use `NO_QT=1` and the corresponding
+host prefix:
+
+```bash
+make -j2 -C depends HOST=x86_64-pc-linux-gnu NO_QT=1 \
+    SOURCES_PATH="$PQ_WORK/depends-sources" BASE_CACHE="$PQ_WORK/depends-cache-linux"
+./autogen.sh
+CONFIG_SITE="$PQ_SOURCE/depends/x86_64-pc-linux-gnu/share/config.site" \
+    ./configure --without-gui --disable-bench --disable-ccache \
+    --disable-maintainer-mode --disable-dependency-tracking
+make -j2
+```
+
+The depends `config.site` supplies `with_liboqs` automatically, so these two
+configure commands need no explicit `--with-liboqs`. Outside depends, omitting
+that option still fails with the mandatory-prefix error shown above.
 
 ### Configure-time liboqs validation
 
@@ -113,11 +152,15 @@ The failure is:
     --with-liboqs requires exactly liboqs 0.14.0 with ML-DSA-44 and ML-DSA-65 enabled
 
 The static library is still linked by its absolute path under the same prefix.
-Configure also runs a linked-library check that requires `OQS_version()` to
-return exactly `0.14.0`; a mismatch fails with `the linked liboqs library must
-report exactly version 0.14.0`. These configure checks complement, but do not
-replace, the pinned ZIP SHA-256, archive-commit, minimal-build, KAT and ACVP
-provenance checks.
+For a native build, configure also runs a linked-library check that requires
+`OQS_version()` to return exactly `0.14.0`; a mismatch fails with `the linked
+liboqs library must report exactly version 0.14.0`. A cross-build cannot execute
+the target probe, so configure instead links it against the static library and
+requires the target `strings` tool to find an exact `0.14.0` version string in
+that linked probe. A missing inspection tool, link failure or wrong embedded
+version remains fatal. These configure checks complement, but do not replace,
+the pinned ZIP SHA-256, archive-commit, minimal-build, KAT and ACVP provenance
+checks.
 
 ## Witness profiles
 

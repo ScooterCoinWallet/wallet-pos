@@ -1,10 +1,10 @@
 AC_PREREQ([2.69])
 define(_CLIENT_VERSION_MAJOR, 0)
-define(_CLIENT_VERSION_MINOR, 20)
-define(_CLIENT_VERSION_REVISION, 1)
+define(_CLIENT_VERSION_MINOR, 21)
+define(_CLIENT_VERSION_REVISION, 0)
 define(_CLIENT_VERSION_BUILD, 0)
 define(_CLIENT_VERSION_RC, 0)
-define(_CLIENT_VERSION_IS_RELEASE, true)
+define(_CLIENT_VERSION_IS_RELEASE, false)
 define(_COPYRIGHT_YEAR, 2026)
 define(_COPYRIGHT_HOLDERS,[The %s developers])
 define(_COPYRIGHT_HOLDERS_SUBSTITUTION,[[Scootercoin Core]])
@@ -548,15 +548,40 @@ AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
  [AC_MSG_RESULT(no)
   AC_MSG_ERROR([--with-liboqs requires exactly liboqs 0.14.0 with ML-DSA-44 and ML-DSA-65 enabled])])
 LIBS="$with_liboqs/lib/liboqs.a $LIBS"
+if test x$cross_compiling != xno; then
+  AC_CHECK_TOOL([STRINGS], [strings])
+fi
 AC_MSG_CHECKING([that the linked liboqs reports version 0.14.0])
-AC_RUN_IFELSE([AC_LANG_PROGRAM([[
-  #include <oqs/common.h>
-  #include <string.h>
-]], [[return strcmp(OQS_version(), "0.14.0") == 0 ? 0 : 1;]])],
- [AC_MSG_RESULT(yes)],
- [AC_MSG_RESULT(no)
-  AC_MSG_ERROR([the linked liboqs library must report exactly version 0.14.0])],
- [AC_MSG_ERROR([cannot verify the linked liboqs version when cross-compiling])])
+if test x$cross_compiling = xno; then
+  AC_RUN_IFELSE([AC_LANG_PROGRAM([[
+    #include <oqs/common.h>
+    #include <string.h>
+  ]], [[return strcmp(OQS_version(), "0.14.0") == 0 ? 0 : 1;]])],
+   [AC_MSG_RESULT(yes)],
+   [AC_MSG_RESULT(no)
+    AC_MSG_ERROR([the linked liboqs library must report exactly version 0.14.0])],
+   [AC_MSG_ERROR([cannot verify the linked liboqs version when cross-compiling])])
+else
+  AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+    #include <oqs/common.h>
+  ]], [[return OQS_version() == 0 ? 0 : 1;]])],
+   [if test -z "$STRINGS"; then
+      AC_MSG_RESULT(no)
+      AC_MSG_ERROR([a strings tool is required to verify the linked liboqs version when cross-compiling])
+    fi
+    if ! $STRINGS conftest$EXEEXT > conftest-liboqs-strings.txt; then
+      AC_MSG_RESULT(no)
+      AC_MSG_ERROR([could not inspect the linked liboqs version probe when cross-compiling])
+    fi
+    if grep -F -x "0.14.0" conftest-liboqs-strings.txt >/dev/null 2>&1; then
+      AC_MSG_RESULT([yes (linked probe)])
+    else
+      AC_MSG_RESULT(no)
+      AC_MSG_ERROR([the linked liboqs library must contain exactly version 0.14.0])
+    fi],
+   [AC_MSG_RESULT(no)
+    AC_MSG_ERROR([the linked liboqs library must report exactly version 0.14.0])])
+fi
 CPPFLAGS="$TEMP_CPPFLAGS"
 CXXFLAGS="$TEMP_CXXFLAGS"
 LIBS="$with_liboqs/lib/liboqs.a $TEMP_LIBS"

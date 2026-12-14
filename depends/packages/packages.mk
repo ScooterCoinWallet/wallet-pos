@@ -1,6 +1,6 @@
-packages:=boost openssl libevent
+packages:=boost openssl libevent liboqs
 ifeq ($(host_os),mingw32)
-packages:=boost openssl_windows libevent
+packages:=boost openssl_windows libevent liboqs
 endif
 
 qt_packages = zlib

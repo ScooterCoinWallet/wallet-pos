@@ -22,6 +22,16 @@ Phases:
                  transaction weight budget (single-input P2WPKH spends).
   cap-probe      Offer the assembler one spend more than the cap, and submit a
                  directly built block one spend over the cap.
+  size-matrix    Native/wrapped PQ and P2WPKH/P2PKH 1/2/4/8-input, two-output
+                 size, weight and vsize matrix for both profiles.
+  relay          Three full-cap PQ transaction/block relay series from P to a
+                 second P and to U, with per-message and getnettotals deltas.
+  release        Fresh R and U sync of the <=110 PoW chain, then P-to-R
+                 classical relay at DEFINED. R never receives a PoS/PQ-active row.
+  mempool        Default -maxmempool=300 with >1.5x PQ-lane pressure, classical
+                 ballast, PQ eviction, rolling fees and one-block classical QoS.
+  fees           Default minimum fees for typical one-input/two-output spends.
+  sensitivity-sweep  Run the direct cap/assembler probe for both PQ profiles.
 """
 
 import argparse
@@ -40,20 +50,22 @@ import subprocess
 import sys
 import time
 import traceback
+from decimal import Decimal
 from pathlib import Path
 
 from pq_measure import (
-    BASE_FLAGS, COIN, PROFILES, SIGNAL, CScript, CTransaction, CTxIn, CTxInWitness, OP_CHECKSIG, OP_DUP,
-    OP_EQUALVERIFY, OP_HASH160, SIGHASH_ALL, SegwitV0SignatureHash, ToHex, hash256, interfaces,
-    ser_string, ser_uint256,
+    BASE_FLAGS, COIN, DOMAIN, PROFILES, SIGNAL, CScript, CTransaction, CTxIn, CTxInWitness, OP_CHECKSIG, OP_DUP,
+    OP_EQUALVERIFY, OP_HASH160, SIGHASH_ALL, LegacySignatureHash, SegwitV0SignatureHash, ToHex, hash256,
+    interfaces, ser_string, ser_uint256,
 )
 from pq_cap_measure import (
-    FEE, VALUE, WEIGHT_FORMULAS, WEIGHT_LIMIT, CapMeasurement, cpu_seconds, du_bytes,
-    load_average, standalone_rpc, tx_weight, wait_for_timed_run,
+    FEE, VALUE, WEIGHT_FORMULAS, WEIGHT_LIMIT, WINDOW, WINDOW_MAX, CapMeasurement, cpu_seconds, du_bytes,
+    load_average, rss_bytes, standalone_rpc, tx_weight, wait_for_timed_run,
 )
 from test_framework.messages import COutPoint, CTxOut, ser_compact_size  # noqa: E402
 
-PHASES = ("verify-bench", "library-bench", "chain-pq", "chain-classical", "cap-probe")
+PHASES = ("verify-bench", "library-bench", "chain-pq", "chain-classical", "cap-probe",
+          "size-matrix", "relay", "release", "mempool", "fees", "sensitivity-sweep")
 LIBRARY_ALGORITHMS = (
     "ML-DSA-44", "ML-DSA-65", "Falcon-512", "Falcon-1024",
     "SPHINCS+-SHA2-128s-simple", "SPHINCS+-SHA2-128f-simple",
@@ -114,16 +126,66 @@ class OQSSig(ctypes.Structure):
 
 
 class BlockMeasurement(CapMeasurement):
-    def __init__(self, workdir, daemon, harness, verify_bench, u_daemon=None):
+    def __init__(self, workdir, daemon, harness, verify_bench, u_daemon=None, r_daemon=None,
+                 allow_loaded=False):
         super().__init__(workdir, daemon, harness, verify_bench)
         # Stay below the Linux ephemeral range (32768+) used by outbound sockets.
         self.port_cursor = 22100
         self.u_daemon = u_daemon
+        self.r_daemon = r_daemon
+        self.allow_loaded = allow_loaded
         self.fresh = []
         self.results = {"host": host_info(), "verify_bench": [], "library_bench": [],
-                        "chains": [], "sync": [], "cap_probe": []}
+                        "chains": [], "sync": [], "cap_probe": [], "size_matrix": [],
+                        "relay": [], "mempool": [], "fees": [], "receipts": []}
         self.wpkh = None
         self.p2pkh_code = None
+        self.wrapped_script = None
+        self.record_receipts()
+
+    def record_receipts(self):
+        rows = []
+        for role, binary in (("P", self.daemon), ("U", self.u_daemon), ("R", self.r_daemon)):
+            if binary is None:
+                continue
+            row = {"role": role, "binary_sha256": sha256_file(binary)}
+            if role == "P":
+                row["source_commit"] = os.environ.get(
+                    "PQ_P_SOURCE_COMMIT", "2dd8a5a0b1f2058419bffe4935d3cf12993e900f")
+            elif role == "U":
+                row.update(source_commit="72f66387b9282aa4ef6c2e86eeeadcd1b2776445",
+                           provenance="release plus regtest cutoff only; WP1")
+            else:
+                release = Path(os.environ["PQ_OLD_RELEASE_ROOT"]).resolve()
+                daemon_hash = sha256_file(release / "scootercoind.exe")
+                self.check("R release executable matches the pinned v0.20.1 asset",
+                           daemon_hash == "7250d76622fa7fad3fc1fac24acb1cde4933f3152a2d921ac78dc73cc60e5cbc")
+                row.update(binary_sha256=daemon_hash,
+                           asset="scootercoin-0.20.1-win64.zip",
+                           asset_sha256=os.environ.get("PQ_OLD_ASSET_SHA256"),
+                           daemon_exe_sha256=daemon_hash,
+                           cli_exe_sha256=sha256_file(release / "scootercoin-cli.exe"),
+                           source_commit="82ff8754c25d549ad866a3bcbe9116f93919ea76")
+            rows.append(row)
+        self.results["receipts"] = rows
+        for row in rows:
+            self.log("RECEIPT " + json.dumps(row, sort_keys=True))
+
+    def conditions(self, label):
+        count = subprocess.run(["pgrep", "-xc", "scootercoind"], capture_output=True, text=True)
+        row = {"label": label, "uptime": subprocess.check_output(["uptime"], text=True).strip(),
+               "loadavg": Path("/proc/loadavg").read_text().split()[:3],
+               "scootercoind": int(count.stdout.strip() or 0) if count.returncode in (0, 1) else -1}
+        self.log("CONDITIONS " + json.dumps(row, sort_keys=True))
+        return row
+
+    def begin_series(self, label):
+        conditions = self.conditions(label)
+        load = load_average() if self.allow_loaded else wait_for_timed_run()
+        return {**conditions, "timed_load_before": load}
+
+    def receipt_map(self):
+        return {row["role"]: row for row in self.results["receipts"]}
 
     # ---- block construction -------------------------------------------------
 
@@ -246,11 +308,12 @@ class BlockMeasurement(CapMeasurement):
         self.wpkh = CScript(bytes.fromhex(self.rpc("validateaddress", address)["scriptPubKey"]))
         self.p2pkh_code = CScript([OP_DUP, OP_HASH160, bytes(self.wpkh)[2:], OP_EQUALVERIFY, OP_CHECKSIG])
 
-    def fund_outputs(self, tip, coins, scripts, height):
-        """Create one VALUE output per entry of scripts, then pad the funding history.
+    def fund_outputs(self, tip, coins, scripts, height, coin_value=VALUE):
+        """Create one output per entry of scripts, then pad the funding history.
 
         Extra mature PoW coins are taken from the front of the stake list only
-        when the first coin is exhausted.
+        when the first coin is exhausted. ``coin_value`` is explicit so the
+        300 MiB mempool fixture can create non-dust large classical transactions.
         """
         sources = [coins[0]]
         txs, funded = [], []
@@ -261,16 +324,16 @@ class BlockMeasurement(CapMeasurement):
                            str(len(self.stakes)))
                 sources.append(self.stakes.pop(0))
             source = sources.pop()
-            take = min(len(scripts) - cursor, FUNDING_BATCH, (source[2] - 2000) // VALUE - 1)
+            take = min(len(scripts) - cursor, FUNDING_BATCH, (source[2] - 2000) // coin_value - 1)
             if take <= 0:
                 continue
-            change = source[2] - take * VALUE - 2000
-            tx = self.transaction([source], [(VALUE, script) for script in scripts[cursor:cursor + take]]
+            change = source[2] - take * coin_value - 2000
+            tx = self.transaction([source], [(coin_value, script) for script in scripts[cursor:cursor + take]]
                                   + [(change, self.p2pk)])
             self.sign_p2pk(tx, 0)
             tx.rehash()
             txs.append(tx)
-            funded.extend((tx.hash, n, VALUE) for n in range(take))
+            funded.extend((tx.hash, n, coin_value) for n in range(take))
             sources.append((tx.hash, take, change))
             cursor += take
         blocks = 0
@@ -296,6 +359,96 @@ class BlockMeasurement(CapMeasurement):
         tx.rehash()
         return tx
 
+    def two_output_values(self, coins, fee=FEE):
+        total = sum(coin[2] for coin in coins) - fee
+        self.check("synthetic two-output spend has a positive value", total > 2)
+        return [(total // 2, self.wpkh), (total - total // 2, self.wpkh)]
+
+    def pq_multi_spend(self, coins, wrapped=False, fee=FEE):
+        tx = self.transaction(coins, self.two_output_values(coins, fee))
+        if wrapped:
+            for vin in tx.vin:
+                vin.scriptSig = CScript([bytes(self.pq["script"])])
+        for index, coin in enumerate(coins):
+            self.sign_pq(tx, index, coin[2])
+        tx.rehash()
+        return tx
+
+    def classical_multi_spend(self, coins, kind, fee=FEE):
+        tx = self.transaction(coins, self.two_output_values(coins, fee))
+        tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+        for index, coin in enumerate(coins):
+            if kind == "p2wpkh":
+                digest = SegwitV0SignatureHash(self.p2pkh_code, tx, index, SIGHASH_ALL, coin[2])
+                tx.wit.vtxinwit[index].scriptWitness.stack = [
+                    self.key.sign_ecdsa(digest) + bytes([SIGHASH_ALL]), self.pubkey]
+            else:
+                digest, error = LegacySignatureHash(self.p2pkh_code, tx, index, SIGHASH_ALL)
+                self.check("legacy synthetic sighash succeeds", error is None)
+                tx.vin[index].scriptSig = CScript([
+                    self.key.sign_ecdsa(digest) + bytes([SIGHASH_ALL]), self.pubkey])
+        tx.rehash()
+        return tx
+
+    def record_size(self, profile, form, inputs, tx):
+        raw = tx.serialize_with_witness()
+        decoded = self.rpc("decoderawtransaction", raw.hex(), True)
+        size, base, weight = self.independent_weight(raw)
+        expected = (size, weight, (weight + 3) // 4)
+        actual = (decoded["size"], decoded["weight"], decoded["vsize"])
+        self.check(f"{profile} {form} k={inputs} RPC and independent sizes agree",
+                   actual == expected, f"rpc={actual} independent={expected}")
+        self.check(f"{profile} {form} k={inputs} has the declared input/output counts",
+                   len(decoded["vin"]) == inputs and len(decoded["vout"]) == 2)
+        if form in ("pq-native", "pq-wrapped"):
+            base_weight = WEIGHT_FORMULAS[profile][0] + 72
+            extra = WEIGHT_FORMULAS[profile][1]
+            wrapping = 140 * inputs if form == "pq-wrapped" else 0
+            expected_weight = base_weight + wrapping + (inputs - 1) * extra
+            self.check(f"{profile} {form} k={inputs} matches the two-output serialization formula",
+                       weight == expected_weight, f"measured={weight} expected={expected_weight}")
+        row = {"profile": profile, "form": form, "inputs": inputs, "outputs": 2,
+               "size_bytes": size, "base_bytes": base, "weight_wu": weight,
+               "vsize_vb": (weight + 3) // 4, "txid": tx.hash,
+               "receipts": {"source": self.receipt_map()["P"]}}
+        self.results["size_matrix"].append(row)
+        self.log("SIZE " + json.dumps(row, sort_keys=True))
+        return row
+
+    def run_size_matrix(self):
+        for profile in PROFILES:
+            self.begin_series(f"size-matrix-{profile}")
+            tip, coins = self.prepare_node(profile, "weight", 4, f"size-{profile}")
+            self.classical_scripts()
+            self.wrapped_script = CScript(bytes.fromhex(subprocess.check_output(
+                [str(self.verify_bench), "--p2sh", bytes(self.pq["script"]).hex()],
+                text=True, timeout=20).strip()))
+            cases, scripts = [], []
+            for form in ("pq-native", "pq-wrapped", "p2wpkh", "p2pkh"):
+                script = {"pq-native": self.pq["script"], "pq-wrapped": self.wrapped_script,
+                          "p2wpkh": self.wpkh, "p2pkh": self.p2pkh_code}[form]
+                for count in (1, 2, 4, 8):
+                    start = len(scripts)
+                    scripts.extend([script] * count)
+                    cases.append((form, count, list(range(start, start + count))))
+            tip, funded, height = self.fund_outputs(tip, coins, scripts, 120)
+            for form, count, indexes in cases:
+                selected = [funded[index] for index in indexes]
+                if form.startswith("pq-"):
+                    spend = self.pq_multi_spend(selected, wrapped=form == "pq-wrapped")
+                else:
+                    spend = self.classical_multi_spend(selected, form)
+                accepted = self.rpc("testmempoolaccept", [ToHex(spend)])[0]
+                self.check(f"{profile} {form} k={count} is a valid standard spend",
+                           accepted["allowed"], repr(accepted))
+                self.record_size(profile, form, count, spend)
+                self.rpc("sendrawtransaction", ToHex(spend))
+                tip, block = self.mine_block(tip, height, [spend])
+                self.check(f"{profile} {form} k={count} confirms in the measurement block",
+                           spend.hash in {entry["txid"] for entry in block["tx"]})
+                height += 1
+            self.stop()
+
     # ---- fresh nodes ----------------------------------------------------------
 
     def start_fresh(self, kind, name, profile, connect):
@@ -307,14 +460,15 @@ class BlockMeasurement(CapMeasurement):
         config = datadir / "scootercoin.conf"
         config.write_text(f"regtest=1\n[regtest]\nrpcuser=measure\nrpcpassword={password}\n")
         config.chmod(0o600)
-        daemon = self.daemon if kind == "P" else self.u_daemon
+        daemon = {"P": self.daemon, "U": self.u_daemon, "R": self.r_daemon}[kind]
+        self.check(f"{name} has an explicit node binary", daemon is not None)
         args = [
             str(daemon), f"-datadir={datadir}", "-regtest", "-server=1",
-            "-dnsseed=0", "-discover=0", "-listenonion=0", "-onlynet=ipv4",
+            "-dnsseed=0", "-discover=0", "-upnp=0", "-listenonion=0", "-onlynet=ipv4",
             "-listen=1", f"-bind=127.0.0.1:{p2p_port}", f"-port={p2p_port}",
             "-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", f"-rpcport={rpc_port}",
             "-par=1", "-persistmempool=0", "-printtoconsole=0", f"-mocktime={self.now}",
-            "-debug=bench", f"-connect=127.0.0.1:{connect}",
+            "-debug=bench", "-debug=mempoolrej", f"-connect=127.0.0.1:{connect}",
         ]
         if kind == "P":
             args += [f"-pqprofile={profile}", "-vbparams=pqmldsa:1:9223372036854775807", "-pqcap=weight"]
@@ -322,9 +476,38 @@ class BlockMeasurement(CapMeasurement):
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.owned_processes.append(proc)
         state = {"proc": proc, "datadir": datadir, "rpc": rpc_port, "p2p": p2p_port,
-                 "password": password, "kind": kind}
+                 "password": password, "kind": kind, "name": name}
         self.fresh.append(state)
         return state
+
+    def shutdown_wine(self):
+        if self.r_daemon is None:
+            return 0
+        env = os.environ.copy()
+        env["WINEPREFIX"] = str(Path(os.environ["PQ_OLD_WINEPREFIX"]).resolve())
+        env["WINEDEBUG"] = "-all"
+        env["WINEDLLOVERRIDES"] = "mscoree,mshtml=;winemenubuilder.exe=d"
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        server = Path(os.environ["PQ_OLD_WINE_ROOT"]).resolve() / "usr/lib/wine/wineserver64"
+        subprocess.run([str(server), "-k"], env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        result = None
+        for _ in range(100):
+            result = subprocess.run(["pgrep", "-a", "wine"], capture_output=True, text=True, check=False)
+            if result.returncode == 1:
+                return 0
+            time.sleep(0.1)
+        count = len(result.stdout.splitlines()) if result is not None and result.returncode == 0 else 0
+        if count:
+            processes = subprocess.check_output(["ps", "-eo", "pid,ppid,stat,comm"], text=True)
+            wine_lines = [line.strip() for line in processes.splitlines() if "wine" in line.lower()]
+            live = [line for line in wine_lines if not line.split(None, 3)[2].startswith("Z")]
+            self.log(f"WINE-CLEANUP live={len(live)} defunct={len(wine_lines) - len(live)}")
+            if live:
+                self.log("WINE-LIVE " + "; ".join(live))
+            return len(live)
+        return 0
 
     def stop_fresh(self, state):
         try:
@@ -333,7 +516,26 @@ class BlockMeasurement(CapMeasurement):
             pass
         code = state["proc"].wait(timeout=120)
         self.fresh.remove(state)
+        if state["kind"] == "R":
+            self.check("R Wine prefix has no remaining Wine processes", self.shutdown_wine() == 0)
         self.check(f"fresh {state['kind']} node stopped over RPC", code == 0, str(code))
+
+    @staticmethod
+    def state_peak_rss(state):
+        if state["kind"] != "R":
+            return peak_rss_bytes(state["proc"].pid)
+        peaks = []
+        for status in Path("/proc").glob("[0-9]*/status"):
+            try:
+                text = status.read_text()
+                name = re.search(r"^Name:\s+(.*)$", text, re.M).group(1)
+                if "scootercoin" in name.lower():
+                    match = re.search(r"^VmHWM:\s+(\d+) kB", text, re.M)
+                    if match:
+                        peaks.append(int(match.group(1)) * 1024)
+            except (OSError, AttributeError):
+                continue
+        return max(peaks) if peaks else peak_rss_bytes(state["proc"].pid)
 
     @staticmethod
     def block_bench(text):
@@ -353,7 +555,8 @@ class BlockMeasurement(CapMeasurement):
 
     def sync_fresh(self, chain, kind, run):
         name = f"sync-{chain['name']}-{kind}-r{run}"
-        load_before = wait_for_timed_run()
+        series = self.begin_series(name)
+        load_before = series["timed_load_before"]
         started = time.perf_counter()
         state = self.start_fresh(kind, name, chain["profile"], self.current["p2p"])
         ready = None
@@ -382,13 +585,19 @@ class BlockMeasurement(CapMeasurement):
                    and standalone_rpc(state, "getblockcount") == chain["height"])
         self.check(f"{name} validated without a mempool warm-up", standalone_rpc(state, "getrawmempool") == [])
         cpu = cpu_seconds(state["proc"].pid)
-        peak = peak_rss_bytes(state["proc"].pid)
+        peak = self.state_peak_rss(state)
         self.stop_fresh(state)
         debug = (state["datadir"] / "regtest" / "debug.log").read_text(errors="replace")
-        pairs = [pair for pair in self.block_bench(debug) if pair["txins"] == chain["txins_per_block"]]
-        self.check(f"{name} has one cold ConnectBlock sample per measured block",
-                   len(pairs) == chain["blocks"], f"samples={len(pairs)} blocks={chain['blocks']}")
-        inputs = chain["inputs_per_block"]
+        if chain["kind"] == "pow-release":
+            pairs = []
+            inputs = 0
+            per_input = {"n": 0}
+        else:
+            pairs = [pair for pair in self.block_bench(debug) if pair["txins"] == chain["txins_per_block"]]
+            self.check(f"{name} has one cold ConnectBlock sample per measured block",
+                       len(pairs) == chain["blocks"], f"samples={len(pairs)} blocks={chain['blocks']}")
+            inputs = chain["inputs_per_block"]
+            per_input = stats([1000 * pair["verify_ms"] / inputs for pair in pairs])
         row = {
             "chain": chain["name"], "node": kind, "run": run, "profile": chain["profile"],
             "kind": chain["kind"], "chain_height": chain["height"], "measured_blocks": chain["blocks"],
@@ -397,9 +606,11 @@ class BlockMeasurement(CapMeasurement):
             "cpu_s": cpu, "peak_rss_bytes": peak, "datadir_bytes": du_bytes(state["datadir"]),
             "connect_ms": stats([pair["connect_ms"] for pair in pairs]),
             "verify_ms": stats([pair["verify_ms"] for pair in pairs]),
-            "verify_us_per_measured_input": stats([1000 * pair["verify_ms"] / inputs for pair in pairs]),
+            "verify_us_per_measured_input": per_input,
             "load_before": load_before, "load_after": load_after,
             "under_load": max(load_before, load_after) > 2,
+            "conditions": series, "receipts": {role: self.receipt_map()[role] for role in ("P", kind)},
+            "note": "Wine adds userspace emulation overhead" if kind == "R" else "native Linux binary",
         }
         self.results["sync"].append(row)
         self.log("SYNC " + json.dumps(row, sort_keys=True))
@@ -413,7 +624,7 @@ class BlockMeasurement(CapMeasurement):
         tip, coins = self.prepare_node(profile, "weight", 4, f"chain-{name}")
         self.classical_scripts()
         height = 120
-        weights, rpc_weights, tx_counts = [], [], []
+        weights, rpc_weights, rpc_sizes, tx_counts = [], [], [], []
         if kind == "pq":
             per_block = WEIGHT_LIMIT // WEIGHT_FORMULAS[profile][0]
             # One extra funded spend: the assembler is always offered one more
@@ -441,6 +652,7 @@ class BlockMeasurement(CapMeasurement):
                 pending = [tx for tx in pending if tx.hash not in chosen]
                 weights.append(pq_weight)
                 rpc_weights.append(block["weight"])
+                rpc_sizes.append(block["size"])
                 tx_counts.append(len(selected))
                 height += 1
             self.check(f"{name} leaves exactly the one carried spend unconfirmed", len(pending) == 1)
@@ -462,6 +674,7 @@ class BlockMeasurement(CapMeasurement):
                                for entry in block["tx"][2:] for vin in entry["vin"]))
                 weights.append(total)
                 rpc_weights.append(block["weight"])
+                rpc_sizes.append(block["size"])
                 tx_counts.append(len(spends))
                 height += 1
             inputs = per_block
@@ -481,7 +694,7 @@ class BlockMeasurement(CapMeasurement):
                  "first_measured_height": chain_height - blocks + 1,
                  "inputs_per_block": inputs, "txins_per_block": inputs + 1,
                  "tx_per_block": stats(tx_counts), "tx_weight_per_block": stats(weights),
-                 "block_weight": stats(rpc_weights)}
+                 "block_weight": stats(rpc_weights), "block_size_bytes": stats(rpc_sizes)}
         self.check(f"{name} blocks have a single input count", set(tx_counts) == {inputs},
                    repr(sorted(set(tx_counts))))
         self.results["chains"].append(chain)
@@ -500,6 +713,203 @@ class BlockMeasurement(CapMeasurement):
                    len(set(tips.values())) == 1 and set(tips) == set(nodes), repr(tips))
         self.check(f"{chain['name']} source ends with loopback peers only",
                    all(peer["addr"].startswith("127.0.0.1:") for peer in self.rpc("getpeerinfo")))
+        self.stop()
+
+    # ---- relay and released-node measurements -------------------------------
+
+    @staticmethod
+    def network_snapshot(rpc):
+        totals = rpc("getnettotals")
+        sent, received = {}, {}
+        peers = rpc("getpeerinfo")
+        for peer in peers:
+            for command, value in peer.get("bytessent_per_msg", {}).items():
+                sent[command] = sent.get(command, 0) + value
+            for command, value in peer.get("bytesrecv_per_msg", {}).items():
+                received[command] = received.get(command, 0) + value
+        return {"totalbytessent": totals["totalbytessent"],
+                "totalbytesrecv": totals["totalbytesrecv"],
+                "bytessent_per_msg": sent, "bytesrecv_per_msg": received,
+                "peer_addresses": [peer["addr"] for peer in peers]}
+
+    @staticmethod
+    def network_delta(before, after):
+        result = {key: after[key] - before[key] for key in ("totalbytessent", "totalbytesrecv")}
+        for key in ("bytessent_per_msg", "bytesrecv_per_msg"):
+            commands = set(before[key]) | set(after[key])
+            result[key] = {command: after[key].get(command, 0) - before[key].get(command, 0)
+                           for command in sorted(commands)
+                           if after[key].get(command, 0) != before[key].get(command, 0)}
+        return result
+
+    def wait_tip(self, state, tip, laps=600):
+        for _ in range(laps):
+            try:
+                if standalone_rpc(state, "getbestblockhash", quiet=True) == tip:
+                    return
+            except (OSError, RuntimeError):
+                pass
+            if state["proc"].poll() is not None:
+                raise RuntimeError(f"{state['name']} exited while waiting for tip")
+            time.sleep(0.1)
+        raise RuntimeError(f"{state['name']} did not reach the relayed tip")
+
+    def wait_relay(self, state, expected, expect_all):
+        for _ in range(200):
+            pool = set(standalone_rpc(state, "getrawmempool", quiet=True))
+            if expect_all and expected <= pool:
+                return pool
+            if not expect_all and not (expected & pool):
+                debug_path = state["datadir"] / "regtest" / "debug.log"
+                text = debug_path.read_text(errors="replace") if debug_path.exists() else ""
+                if ("Witness version reserved" in text
+                        and all(txid in text for txid in expected)
+                        and text.count("Witness version reserved") >= len(expected)):
+                    return pool
+            self.now += 1
+            self.rpc("setmocktime", self.now, quiet=True)
+            standalone_rpc(state, "setmocktime", self.now, quiet=True)
+            time.sleep(0.1)
+        raise RuntimeError(f"relay did not reach the expected {'acceptance' if expect_all else 'refusal'} state")
+
+    def run_relay(self, profile, runs, receiver_kind):
+        self.begin_series(f"relay-P-{receiver_kind}-{profile}")
+        tip, coins = self.prepare_node(profile, "weight", 4, f"relay-{profile}-{receiver_kind}")
+        per_block = WEIGHT_LIMIT // WEIGHT_FORMULAS[profile][0]
+        count = per_block + 1
+        tip, funded, height = self.fund_outputs(tip, coins, [self.pq["script"]] * (runs * count), 120)
+        for run in range(1, runs + 1):
+            if run > 1:
+                self.stop()
+                self.start(profile, "weight", 4, reuse=True)
+                self.hold_loopback_peer()
+            receiver = self.start_fresh(receiver_kind, f"relay-{profile}-{receiver_kind}-r{run}", profile,
+                                        self.current["p2p"])
+            self.wait_tip(receiver, tip)
+            self.check("relay receiver starts with loopback peers only",
+                       all(peer["addr"].startswith("127.0.0.1:") for peer in
+                           standalone_rpc(receiver, "getpeerinfo")))
+            offered = [self.make_spend([coin]) for coin in funded[(run - 1) * count:run * count]]
+            source_rpc = self.rpc
+            receiver_rpc = lambda method, *params, quiet=False: standalone_rpc(
+                receiver, method, *params, quiet=quiet)
+            before_tx_source = self.network_snapshot(source_rpc)
+            before_tx_receiver = self.network_snapshot(receiver_rpc)
+            for tx in offered:
+                self.rpc("sendrawtransaction", ToHex(tx))
+            expected = {tx.hash for tx in offered}
+            receiver_pool = self.wait_relay(receiver, expected, expect_all=receiver_kind == "P")
+            after_tx_source = self.network_snapshot(source_rpc)
+            after_tx_receiver = self.network_snapshot(receiver_rpc)
+            outcome = standalone_rpc(receiver, "testmempoolaccept", [ToHex(offered[0])])[0] if receiver_kind == "U" else None
+            if receiver_kind == "U":
+                self.check("U refuses every valid PQ spend under legacy relay policy",
+                           not receiver_pool and not outcome["allowed"], repr(outcome))
+            else:
+                self.check("second P accepts every valid PQ spend by relay", expected <= receiver_pool)
+            before_block_source = self.network_snapshot(source_rpc)
+            before_block_receiver = self.network_snapshot(receiver_rpc)
+            # The source may search future 16-second kernel slots and relays the
+            # new header immediately. Advance the receiver before that relay.
+            standalone_rpc(receiver, "setmocktime", self.now + 4096, quiet=True)
+            tip, selected, block = self.assemble(tip, height, offered)
+            pq_weight = self.audit(selected, block, "weight", 4)
+            standalone_rpc(receiver, "setmocktime", block["time"], quiet=True)
+            self.check("relayed PQ block is full and one offered spend remains",
+                       len(selected) == per_block and pq_weight + WEIGHT_FORMULAS[profile][0] > WEIGHT_LIMIT)
+            self.wait_tip(receiver, tip)
+            after_block_source = self.network_snapshot(source_rpc)
+            after_block_receiver = self.network_snapshot(receiver_rpc)
+            self.check(f"P and {receiver_kind} have the same tip after full-cap block relay",
+                       self.rpc("getbestblockhash") == standalone_rpc(receiver, "getbestblockhash") == tip)
+            row = {"profile": profile, "run": run, "source": "P", "receiver": receiver_kind,
+                   "offered_tx": count, "receiver_accepted_tx": len(receiver_pool),
+                   "receiver_refusal": outcome, "block_tx": len(selected),
+                   "block_pq_inputs": sum(len(tx.vin) for tx in selected),
+                   "block_pq_weight_wu": pq_weight, "block_weight_wu": block["weight"],
+                   "block_size_bytes": block["size"],
+                   "tx_source_delta": self.network_delta(before_tx_source, after_tx_source),
+                   "tx_receiver_delta": self.network_delta(before_tx_receiver, after_tx_receiver),
+                   "block_source_delta": self.network_delta(before_block_source, after_block_source),
+                   "block_receiver_delta": self.network_delta(before_block_receiver, after_block_receiver),
+                   "conditions": self.conditions(f"relay-{profile}-r{run}"),
+                   "receipts": {role: self.receipt_map()[role] for role in ("P", receiver_kind)}}
+            self.results["relay"].append(row)
+            self.log("RELAY " + json.dumps(row, sort_keys=True))
+            self.stop_fresh(receiver)
+            height += 1
+        self.stop()
+
+    def release_pow_chain(self, profile, relay_runs):
+        self.start(profile, "weight", 4, name="release-pow")
+        self.classical_scripts()
+        descriptor = self.rpc("getdescriptorinfo", f"pk({self.pubkey.hex()})")["descriptor"]
+        hashes = self.rpc("generatetodescriptor", 101, descriptor)
+        coins = []
+        for height, block_hash in enumerate(hashes, 1):
+            coinbase = self.rpc("getblock", block_hash, 2)["tx"][0]
+            for output in coinbase["vout"]:
+                if output["scriptPubKey"]["hex"] == self.p2pk.hex():
+                    coin = (coinbase["txid"], output["n"], round(output["value"] * COIN))
+                    self.stake_heights[coin[:2]] = (height, block_hash)
+                    coins.append(coin)
+        count = 8 * relay_runs
+        funding = self.transaction([coins[0]], [(VALUE, self.wpkh) for _ in range(count)]
+                                   + [(coins[0][2] - count * VALUE - 2000, self.p2pk)])
+        self.sign_p2pk(funding, 0)
+        funding.rehash()
+        self.rpc("sendrawtransaction", ToHex(funding))
+        hashes = self.rpc("generatetodescriptor", 9, descriptor)
+        self.check("released-node chain ends at the common PoW cutoff",
+                   self.rpc("getblockcount") == 110)
+        funded = [(funding.hash, index, VALUE) for index in range(count)]
+        self.check("classical relay funding confirmed before height 110",
+                   self.rpc("gettxout", funded[-1][0], funded[-1][1]) is not None)
+        self.now = max(self.now, self.rpc("getblockheader", hashes[-1])["time"])
+        self.set_time(self.now)
+        return {"name": "release-pow-110", "kind": "pow-release", "profile": profile,
+                "blocks": 0, "height": 110, "tip": hashes[-1], "txins_per_block": 0,
+                "inputs_per_block": 0}, funded
+
+    def run_release(self, profile, runs):
+        if self.r_daemon is None:
+            raise RuntimeError("release measurements require --r-daemon and the WP1 Wine environment")
+        self.begin_series("release-sync-and-relay")
+        chain, funded = self.release_pow_chain(profile, runs)
+        for run in range(1, runs + 1):
+            for kind in ("R", "U"):
+                self.sync_fresh(chain, kind, run)
+        for run in range(1, runs + 1):
+            self.stop()
+            self.start(profile, "weight", 4, reuse=True)
+            receiver = self.start_fresh("R", f"relay-release-R-r{run}", profile, self.current["p2p"])
+            self.wait_tip(receiver, chain["tip"])
+            offered = [self.classical_multi_spend([coin], "p2wpkh")
+                       for coin in funded[(run - 1) * 8:run * 8]]
+            source_rpc = self.rpc
+            receiver_rpc = lambda method, *params, quiet=False: standalone_rpc(
+                receiver, method, *params, quiet=quiet)
+            before_source = self.network_snapshot(source_rpc)
+            before_receiver = self.network_snapshot(receiver_rpc)
+            for tx in offered:
+                self.rpc("sendrawtransaction", ToHex(tx))
+            expected = {tx.hash for tx in offered}
+            pool = self.wait_relay(receiver, expected, expect_all=True)
+            after_source = self.network_snapshot(source_rpc)
+            after_receiver = self.network_snapshot(receiver_rpc)
+            self.check("released R accepts all classical pre-ACTIVE relay transactions",
+                       expected <= pool)
+            row = {"profile": profile, "run": run, "source": "P", "receiver": "R",
+                   "height": 110, "deployment": "DEFINED", "offered_tx": len(offered),
+                   "receiver_accepted_tx": len(pool & expected),
+                   "tx_source_delta": self.network_delta(before_source, after_source),
+                   "tx_receiver_delta": self.network_delta(before_receiver, after_receiver),
+                   "scope_note": "R is limited to this <=110 PoW chain; active PQ and PoS rows use U.",
+                   "conditions": self.conditions(f"release-relay-r{run}"),
+                   "receipts": {role: self.receipt_map()[role] for role in ("P", "R")}}
+            self.results["relay"].append(row)
+            self.log("RELAY-RELEASE " + json.dumps(row, sort_keys=True))
+            self.stop_fresh(receiver)
         self.stop()
 
     # ---- cap probe --------------------------------------------------------------
@@ -544,6 +954,196 @@ class BlockMeasurement(CapMeasurement):
         self.log("CAP-PROBE " + json.dumps(row, sort_keys=True))
         self.stop()
 
+    # ---- default-size mempool and fee consequences ---------------------------
+
+    def restart_source_with_options(self, profile, extra_args):
+        state = self.current
+        self.stop()
+        self.rpc_port, self.p2p_port = state["rpc"], state["p2p"]
+        args = [
+            str(self.daemon), f"-datadir={state['datadir']}", "-regtest", "-server=1",
+            "-dnsseed=0", "-discover=0", "-upnp=0", "-listenonion=0", "-onlynet=ipv4",
+            "-listen=1", f"-bind=127.0.0.1:{state['p2p']}", f"-port={state['p2p']}",
+            "-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", f"-rpcport={state['rpc']}",
+            "-par=1", "-persistmempool=0", "-printtoconsole=0", f"-mocktime={self.now}",
+            "-debug=validation", "-debug=bench", "-debug=mempool", f"-pqprofile={profile}",
+            "-vbparams=pqmldsa:1:9223372036854775807", "-pqcap=weight",
+            "-pqcapcount=4", f"-pqcapwindow={WINDOW}", f"-pqcapwindowmax={WINDOW_MAX}",
+        ] + list(extra_args)
+        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.owned_processes.append(proc)
+        state["proc"] = proc
+        self.current = state
+        self.node = proc
+        for _ in range(600):
+            try:
+                self.rpc("getblockcount", quiet=True)
+                break
+            except (OSError, RuntimeError):
+                if proc.poll() is not None:
+                    raise RuntimeError("measurement daemon exited during configured restart")
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("configured measurement daemon did not become ready")
+        self.hold_loopback_peer()
+        return state
+
+    @staticmethod
+    def fee_sats(rate, vsize):
+        return math.ceil(Decimal(str(rate)) * Decimal(COIN) * Decimal(vsize) / Decimal(1000))
+
+    def mempool_pq_spend(self, coin, fee):
+        tx = self.transaction([coin], [(coin[2] - fee, self.p2pk)])
+        self.sign_pq(tx, 0, coin[2])
+        tx.rehash()
+        return tx
+
+    def large_classical(self, coin, outputs=900):
+        value = (coin[2] - 50000) // outputs
+        tx = self.transaction([coin], [(value, self.p2pk) for _ in range(outputs)])
+        self.sign_p2pk(tx, 0)
+        tx.rehash()
+        return tx
+
+    def run_mempool(self, profile):
+        self.begin_series(f"mempool-300-{profile}")
+        tip, coins = self.prepare_node(profile, "weight", 4, f"mempool-{profile}")
+        self.classical_scripts()
+        coin_value = 1_000_000
+        scripts = [self.pq["script"]] * 4000 + [self.p2pk] * 220
+        tip, funded, height = self.fund_outputs(tip, coins, scripts, 120, coin_value=coin_value)
+        pq_coins = funded[:4000]
+        classical_coins = funded[4000:]
+        self.restart_source_with_options(profile, ("-maxmempool=300",))
+        info = self.rpc("getmempoolinfo")
+        self.check("outer mempool uses the unscaled -maxmempool=300 default",
+                   info["maxmempool"] == 300_000_000, repr(info))
+        self.check("PQ lane retains its production 8,000,000-byte limit",
+                   info["pq"]["maxpqmempool"] == 8_000_000, repr(info["pq"]))
+
+        ballast = []
+        for coin in classical_coins[:160]:
+            tx = self.large_classical(coin)
+            self.rpc("sendrawtransaction", ToHex(tx))
+            ballast.append(tx.hash)
+            if self.rpc("getmempoolinfo")["usage"] >= 4_000_000:
+                break
+        info = self.rpc("getmempoolinfo")
+        self.check("classical traffic provides at least four MB of shared-pool ballast",
+                   info["usage"] >= 4_000_000 and set(ballast) <= set(self.rpc("getrawmempool")))
+
+        cursor = 0
+        sample = self.mempool_pq_spend(pq_coins[cursor], fee=20000)
+        cursor += 1
+        before = self.rpc("getmempoolinfo")["pq"]["usage"]
+        self.rpc("sendrawtransaction", ToHex(sample))
+        per_entry = self.rpc("getmempoolinfo")["pq"]["usage"] - before
+        self.check("PQ allocation probe has a positive per-entry size", per_entry > 0)
+        transactions = [sample]
+        submitted = {sample.hash}
+        while len(transactions) * per_entry < 12_000_000 and cursor < len(pq_coins):
+            tx = self.mempool_pq_spend(pq_coins[cursor], fee=40000 + cursor * 100)
+            cursor += 1
+            self.rpc("sendrawtransaction", ToHex(tx))
+            transactions.append(tx)
+            submitted.add(tx.hash)
+        self.check("synthetic funding covers at least 1.5 times the PQ lane",
+                   len(transactions) * per_entry >= 12_000_000,
+                   f"offered={len(transactions) * per_entry}")
+        info = self.rpc("getmempoolinfo")
+        verbose = self.rpc("getrawmempool", True)
+        pool = set(verbose)
+        evicted = submitted - pool
+        static = Decimal("0.00001")
+        self.check("300 MB outer pool remains within its configured bound",
+                   info["usage"] <= 300_000_000)
+        self.check("PQ spam is bounded by the dedicated lane and evicts PQ entries",
+                   info["pq"]["usage"] <= 8_000_000 and len(evicted) > 0,
+                   f"usage={info['pq']['usage']} evicted={len(evicted)}")
+        self.check("PQ eviction raises only the PQ rolling fee",
+                   Decimal(str(info["pq"]["pqmempoolminfee"])) > static
+                   and Decimal(str(info["mempoolminfee"])) == static, repr(info))
+        self.check("no classical ballast transaction is evicted by PQ spam",
+                   set(ballast) <= pool, f"missing={len(set(ballast) - pool)}")
+
+        probes = []
+        for coin in classical_coins[160:164]:
+            tx = self.transaction([coin], self.two_output_values([coin], fee=1000))
+            self.sign_p2pk(tx, 0)
+            tx.rehash()
+            self.rpc("sendrawtransaction", ToHex(tx))
+            probes.append(tx)
+        template = self.template()
+        by_id = {tx.hash: tx for tx in transactions + probes}
+        selected = [by_id[txid] for txid in (entry["txid"] for entry in template["transactions"])
+                    if txid in by_id]
+        self.check("real assembler selects every ordinary classical probe in one block",
+                   {tx.hash for tx in probes} <= {tx.hash for tx in selected})
+        pq_weight = sum(tx_weight(tx) for tx in selected if tx.hash in submitted)
+        self.check("mempool probe block respects the PQ cap", pq_weight <= WEIGHT_LIMIT,
+                   f"pq_weight={pq_weight}")
+        tip, block = self.mine_block(tip, height, selected)
+        confirmed = {entry["txid"] for entry in block["tx"]}
+        self.check("all ordinary classical transactions confirm within one block",
+                   {tx.hash for tx in probes} <= confirmed)
+        marginal_vsize = (WEIGHT_FORMULAS[profile][1] + 3) // 4
+        row = {"profile": profile, "outer_limit_bytes": info["maxmempool"],
+               "pq_lane_limit_bytes": info["pq"]["maxpqmempool"],
+               "offered_pq_allocation_bytes": len(transactions) * per_entry,
+               "offered_pq_tx": len(transactions), "retained_pq_tx": info["pq"]["size"],
+               "evicted_pq_tx": len(evicted), "classical_ballast_tx": len(ballast),
+               "classical_evicted": 0, "classical_probe_tx": len(probes),
+               "classical_confirmation_delay_blocks": 1,
+               "mempool_before_block": info, "process_rss_bytes": rss_bytes(self.node.pid),
+               "process_peak_rss_bytes": peak_rss_bytes(self.node.pid),
+               "probe_block_pq_weight_wu": pq_weight, "probe_block_weight_wu": block["weight"],
+               "rolling_pq_minfee_sco_per_kvb": info["pq"]["pqmempoolminfee"],
+               "classical_minfee_sco_per_kvb": info["mempoolminfee"],
+               "marginal_pq_input_vsize_vb": marginal_vsize,
+               "rolling_min_fee_per_additional_pq_input_sats": self.fee_sats(
+                   info["pq"]["pqmempoolminfee"], marginal_vsize),
+               "conditions": self.conditions(f"mempool-{profile}-complete"),
+               "receipts": {"P": self.receipt_map()["P"]},
+               "scope_note": "The dedicated 8 MB lane binds; the 300 MB outer pool is not filled and no global-full extrapolation is claimed."}
+        self.results["mempool"].append(row)
+        self.log("MEMPOOL " + json.dumps(row, sort_keys=True))
+        self.stop()
+
+    def run_fees(self, profile):
+        self.begin_series(f"fees-{profile}")
+        tip, coins = self.prepare_node(profile, "weight", 4, f"fees-{profile}")
+        self.classical_scripts()
+        tip, funded, height = self.fund_outputs(
+            tip, coins, [self.pq["script"], self.wpkh, self.p2pkh_code], 120)
+        transactions = [self.pq_multi_spend(funded[:1]),
+                        self.classical_multi_spend(funded[1:2], "p2wpkh"),
+                        self.classical_multi_spend(funded[2:3], "p2pkh")]
+        info = self.rpc("getmempoolinfo")
+        rates = {"pq-native": info["pq"]["pqminrelaytxfee"],
+                 "p2wpkh": info["minrelaytxfee"], "p2pkh": info["minrelaytxfee"]}
+        for form, tx in zip(("pq-native", "p2wpkh", "p2pkh"), transactions):
+            raw = tx.serialize_with_witness()
+            size, base, weight = self.independent_weight(raw)
+            decoded = self.rpc("decoderawtransaction", raw.hex(), True)
+            self.check(f"fee fixture {profile} {form} has consistent serialization",
+                       (decoded["size"], decoded["weight"], decoded["vsize"])
+                       == (size, weight, (weight + 3) // 4))
+            rate = rates[form]
+            row = {"profile": profile, "form": form, "inputs": 1, "outputs": 2,
+                   "size_bytes": size, "weight_wu": weight, "vsize_vb": decoded["vsize"],
+                   "default_minfee_sco_per_kvb": rate,
+                   "default_minimum_fee_sats": self.fee_sats(rate, decoded["vsize"]),
+                   "actual_synthetic_fee_sats": FEE,
+                   "receipts": {"P": self.receipt_map()["P"]}}
+            self.results["fees"].append(row)
+            self.log("FEE " + json.dumps(row, sort_keys=True))
+            self.rpc("sendrawtransaction", raw.hex())
+        tip, block = self.mine_block(tip, height, transactions)
+        self.check("all typical one-input two-output fee fixtures confirm",
+                   {tx.hash for tx in transactions} <= {entry["txid"] for entry in block["tx"]})
+        self.stop()
+
     # ---- verify benchmarks --------------------------------------------------------
 
     def bench_fixtures(self):
@@ -575,7 +1175,8 @@ class BlockMeasurement(CapMeasurement):
         for label, binary in benches:
             for case, fixture in fixtures.items():
                 for run in range(1, runs + 1):
-                    load_before = wait_for_timed_run()
+                    series = self.begin_series(f"{label}-{case}-r{run}")
+                    load_before = series["timed_load_before"]
                     out = subprocess.run(
                         ["taskset", "-c", "0", str(binary), fixture["tx"], fixture["script"],
                          str(fixture["amount"]), str(fixture["flags"]), "0", str(iterations)],
@@ -670,6 +1271,19 @@ class BlockMeasurement(CapMeasurement):
                                                       "verify_us_per_measured_input", "under_load")}
                            for row in self.results["sync"]]
         summary["cap_probe"] = self.results["cap_probe"]
+        summary["size_matrix"] = [{key: row[key] for key in
+                                   ("profile", "form", "inputs", "outputs", "size_bytes", "weight_wu", "vsize_vb")}
+                                  for row in self.results["size_matrix"]]
+        summary["relay"] = [{key: row[key] for key in
+                             ("profile", "run", "source", "receiver", "offered_tx", "receiver_accepted_tx")}
+                            | {"tx_source_delta": row["tx_source_delta"],
+                               "tx_receiver_delta": row["tx_receiver_delta"],
+                               "block_source_delta": row.get("block_source_delta"),
+                               "block_receiver_delta": row.get("block_receiver_delta")}
+                            for row in self.results["relay"]]
+        summary["mempool"] = self.results["mempool"]
+        summary["fees"] = self.results["fees"]
+        summary["receipts"] = self.results["receipts"]
         self.log("SUMMARY-JSON " + json.dumps(summary, sort_keys=True))
         self.log(f"RESULTS {path.name}")
         self.log(f"SUMMARY {sum(self.checks)}/{len(self.checks)} checks passed; exit=0")
@@ -689,6 +1303,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--p-daemon", default=os.environ.get("PQ_P_DAEMON"))
     parser.add_argument("--u-daemon", default=os.environ.get("PQ_U_DAEMON"))
+    parser.add_argument("--r-daemon", default=os.environ.get("PQ_OLD_DAEMON"))
     parser.add_argument("--oqs-harness", default=os.environ.get("PQ_OQS_HARNESS"))
     parser.add_argument("--verify-bench", default=os.environ.get("PQ_VERIFY_BENCH"))
     parser.add_argument("--extra-verify-bench", action="append", metavar="LABEL=PATH")
@@ -700,6 +1315,9 @@ def main():
     parser.add_argument("--sync-runs", type=int, default=3)
     parser.add_argument("--bench-iterations", type=int, default=10001)
     parser.add_argument("--bench-runs", type=int, default=3)
+    parser.add_argument("--relay-runs", type=int, default=3)
+    parser.add_argument("--allow-loaded", action="store_true",
+                        help="measure under recorded concurrent load instead of waiting for load <= 1.5")
     args = parser.parse_args()
     if not args.p_daemon or not args.oqs_harness or not args.verify_bench:
         parser.error("--p-daemon, --oqs-harness and --verify-bench are required (or PQ_* environment variables)")
@@ -711,7 +1329,9 @@ def main():
     workdir.mkdir(mode=0o700, parents=True)
     measurement = BlockMeasurement(workdir, Path(args.p_daemon).resolve(), Path(args.oqs_harness).resolve(),
                                    Path(args.verify_bench).resolve(),
-                                   Path(args.u_daemon).resolve() if args.u_daemon else None)
+                                   Path(args.u_daemon).resolve() if args.u_daemon else None,
+                                   Path(args.r_daemon).resolve() if args.r_daemon else None,
+                                   args.allow_loaded)
     status = 1
     try:
         measurement.check("network namespace contains loopback only", interfaces() == ["lo"], repr(interfaces()))
@@ -720,6 +1340,10 @@ def main():
             ["ip", "-o", "link", "show", "lo"], text=True))
         left = subprocess.run(["pgrep", "-xc", "scootercoind"], capture_output=True, text=True).stdout.strip() or "0"
         measurement.check("no scootercoind exists at measurement start", left == "0", left)
+        initial_wine = subprocess.run(["pgrep", "-a", "wine"], capture_output=True, text=True, check=False)
+        initial_wine_count = len(initial_wine.stdout.splitlines()) if initial_wine.returncode == 0 else 0
+        measurement.check("no Wine process exists at measurement start", initial_wine_count == 0,
+                          initial_wine.stdout.strip())
         measurement.log("HOST " + json.dumps(measurement.results["host"], sort_keys=True))
         measurement.log(f"ISOLATION interfaces={interfaces()} initial_pgrep={left}")
         for variable in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
@@ -735,6 +1359,22 @@ def main():
             measurement.run_chain("pq", args.profile, args.blocks, args.sync_runs)
         elif args.phase == "chain-classical":
             measurement.run_chain("classical", args.profile, args.blocks, args.sync_runs)
+        elif args.phase == "size-matrix":
+            measurement.run_size_matrix()
+        elif args.phase == "relay":
+            if not args.u_daemon:
+                parser.error("relay needs --u-daemon")
+            for receiver in ("P", "U"):
+                measurement.run_relay(args.profile, args.relay_runs, receiver)
+        elif args.phase == "release":
+            measurement.run_release(args.profile, args.sync_runs)
+        elif args.phase == "mempool":
+            measurement.run_mempool(args.profile)
+        elif args.phase == "fees":
+            measurement.run_fees(args.profile)
+        elif args.phase == "sensitivity-sweep":
+            for profile in PROFILES:
+                measurement.run_cap_probe(profile)
         else:
             measurement.run_cap_probe(args.profile)
         measurement.check("network namespace still contains loopback only", interfaces() == ["lo"])
@@ -742,7 +1382,10 @@ def main():
         owned_left = [proc.pid for proc in measurement.owned_processes if proc.poll() is None]
         measurement.check("every daemon owned by this measurement stopped", owned_left == [], repr(owned_left))
         measurement.check("no scootercoind remains at measurement end", left == "0", left)
-        measurement.log(f"ISOLATION final_pgrep={left}; owned_processes={len(measurement.owned_processes)}; owned_running=0")
+        final_wine = measurement.shutdown_wine()
+        measurement.check("no Wine process remains at measurement end", final_wine == 0, str(final_wine))
+        measurement.log(f"ISOLATION final_pgrep={left}; final_wine={final_wine}; "
+                        f"owned_processes={len(measurement.owned_processes)}; owned_running=0")
         measurement.finish()
         status = 0
     except Exception:

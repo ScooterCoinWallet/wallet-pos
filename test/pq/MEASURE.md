@@ -403,3 +403,322 @@ The independent-weight rule was mutated in the exported test copy from
 `3 * base + total` to `2 * base + total`. The first transaction then failed the
 RPC/independent equality check and the harness exited nonzero. The mutation was
 restored immediately and was never committed.
+
+## pq-8 mixed-node cost measurements (2026-12-14)
+
+The pq-7 measurements above are retained unchanged. This section adds the
+mixed-node cost matrix for the same consensus code. Every row uses synthetic
+keys and values on isolated regtest. No timing assertion is used; the added
+assertions cover serialization, cap compliance, receiver policy, common tips,
+classical confirmation and process cleanup.
+
+### Binary receipts and scope
+
+| Role | Identity | SHA-256 |
+|---|---|---|
+| P | source `2dd8a5a0b1f2058419bffe4935d3cf12993e900f` | `916af36fb8bc4bc68647547e3af71cfe8e78d31cec2d31fd08a3feb35277855b` |
+| U | release plus the regtest PoW cutoff only; source `72f66387b9282aa4ef6c2e86eeeadcd1b2776445`; byte-level provenance established by WP1 | `36e10dfe3f60cb66d1d79b1131b0faf6fdcbdb1bc82ece61c80e01e814603038` |
+| R | released v0.20.1 `scootercoind.exe`, source `82ff8754c25d549ad866a3bcbe9116f93919ea76`, under user-space Wine | `7250d76622fa7fad3fc1fac24acb1cde4933f3152a2d921ac78dc73cc60e5cbc` |
+| R release zip | `scootercoin-0.20.1-win64.zip` | `266ca41e262ae7929ec36eb7bf963071f606b775f1e1a0ca82d172cd23b65fd9` |
+| R CLI | released `scootercoin-cli.exe` | `e6b991065109badffa8d23dda673251922a852e421939d69ce2a497c8d3d5344` |
+
+R is used only on the common PoW chain through height 110, where the PQ
+deployment is DEFINED. Its stock regtest parameters reject PoS, so no active-PQ
+or full-cap-chain result is attributed to R. U carries every post-cutoff
+old-node row. Wine adds user-space overhead; the matching native U sync is
+included for comparison and is not presented as a Wine-equivalent timing.
+At integration, `git diff 2dd8a5a origin/pq-wallet-dev -- src/` contained no
+change under `src/consensus/`, `src/script/`, or to `src/chainparams.cpp` or
+`src/validation.cpp`; later wallet/GUI changes were not exercised by these
+raw-transaction fixtures and did not require replacing the P receipt.
+
+### Reproduce the pq-8 phases
+
+Use the verified WP1 binaries, harness and private Wine prefix, an LF-exported
+source tree, and a fresh workdir for every invocation. The wrapper used for the
+recorded runs raises loopback and enters `unshare -Urnpf --mount-proc`; its
+post-Python shell checks that neither `scootercoind` nor Wine remains.
+
+```bash
+m="timeout 540 unshare -Urnpf --mount-proc python3 -B -u $PQ_SOURCE/test/pq/pq_block_measure.py \
+  --p-daemon $PQ_P_DAEMON --u-daemon $PQ_U_DAEMON --r-daemon $PQ_OLD_DAEMON \
+  --oqs-harness $PQ_OQS_HARNESS --verify-bench $PQ_VERIFY_BENCH --allow-loaded"
+$m --phase size-matrix --workdir $PQ_WORK/size
+$m --phase verify-bench --bench-iterations 10001 --bench-runs 3 --workdir $PQ_WORK/verify
+$m --phase relay --profile mldsa65 --relay-runs 3 --workdir $PQ_WORK/relay65
+$m --phase relay --profile mldsa44 --relay-runs 3 --workdir $PQ_WORK/relay44
+$m --phase release --sync-runs 3 --workdir $PQ_WORK/release
+$m --phase chain-pq --profile mldsa65 --blocks 100 --sync-runs 3 --workdir $PQ_WORK/chain65
+$m --phase chain-pq --profile mldsa44 --blocks 100 --sync-runs 3 --workdir $PQ_WORK/chain44
+$m --phase chain-classical --blocks 100 --sync-runs 3 --workdir $PQ_WORK/classical
+$m --phase sensitivity-sweep --workdir $PQ_WORK/sensitivity
+```
+
+Run `mempool` and `fees` once per fresh workdir, three times for each profile,
+interleaved with the other series. The size phase itself runs both profiles.
+`SUMMARY-JSON` is the compact machine-readable result and
+`block-measurements.json` contains every per-message counter, load sample and
+receipt. Every phase also checks loopback-only interfaces and peers and RPC
+shutdown. `--allow-loaded` records rather than hides concurrent load.
+
+### Measurement definitions
+
+- The size matrix uses **one to eight inputs and exactly two P2WPKH outputs**
+  for native PQ, P2SH-wrapped PQ, P2WPKH and P2PKH. RPC decoding and an
+  independent raw-byte parser must agree. Wrapped form adds 140 WU per input
+  to the corresponding native transaction. These are representative
+  serialized transactions (`n=1` per cell), not timing samples.
+- VerifyScript uses the production block flags, CPU 0, 10,001 iterations per
+  run and three runs per case. Block timing uses cold `ConnectBlock` and
+  `Verify N txins` records from fresh nodes, not a warm source-node cache.
+- Relay rows subtract a post-sync baseline. Both `getnettotals` and summed
+  `getpeerinfo` `bytessent_per_msg`/`bytesrecv_per_msg` deltas are retained.
+  Transaction relay and block relay have separate baselines. U must reject all
+  offered PQ spends with its legacy witness-version policy yet accept the
+  full-cap block; the second P must accept both.
+- Sync wall time starts at process launch and ends at the exact source tip.
+  Peak RSS is `VmHWM`; for R it is the maximum matching Wine-hosted daemon
+  `VmHWM`. Blocks/s includes startup. The R/U release chain has 110 PoW blocks;
+  each PQ and classical chain has 225 blocks, including 100 measured blocks.
+- The mempool phase retains `-maxmempool=300` (the node reports **300,000,000
+  bytes**) and the production 8,000,000-byte PQ lane. It offers at least
+  12,000,000 bytes of PQ allocation plus at least 4,000,000 bytes of classical
+  ballast. The dedicated lane, not global fullness, is the binding limit. No
+  extrapolation to a globally full 300 MB pool is claimed.
+- Default fees are `ceil(rate_sco_per_kvb * 100000000 * vsize / 1000)` sats.
+  The rolling-spam fee per additional PQ input uses the measured per-profile
+  marginal input vsize, rounded up with the same formula.
+- `uptime`, WSL load average and the namespace's daemon count are logged before
+  every series. WP2/WP3 and host work ran concurrently. Absolute timings are
+  therefore **loaded measurements**; only comparisons from the same period are
+  used, and no unloaded absolute-time claim is made.
+
+### Transaction size, weight and vsize: two outputs, pq-8
+
+All cells below have two P2WPKH outputs and `n=1` serialized transaction per
+cell. Bytes are total serialized bytes, WU is weight and vB is
+`ceil(WU/4)`. ECDSA DER length accounts for the small classical differences
+between profiles; the PQ values are deterministic.
+
+| Profile | Spend form | Inputs | Bytes | WU | vB |
+|---|---|---:|---:|---:|---:|
+| ML-DSA-44 | native | 1 | 3,856 | 4,195 | 1,049 |
+| ML-DSA-44 | native | 2 | 7,638 | 8,100 | 2,025 |
+| ML-DSA-44 | native | 4 | 15,202 | 15,910 | 3,978 |
+| ML-DSA-44 | native | 8 | 30,330 | 31,530 | 7,883 |
+| ML-DSA-44 | P2SH-wrapped | 1 | 3,891 | 4,335 | 1,084 |
+| ML-DSA-44 | P2SH-wrapped | 2 | 7,708 | 8,380 | 2,095 |
+| ML-DSA-44 | P2SH-wrapped | 4 | 15,342 | 16,470 | 4,118 |
+| ML-DSA-44 | P2SH-wrapped | 8 | 30,610 | 32,650 | 8,163 |
+| ML-DSA-44 | P2WPKH | 1 | 222 | 561 | 141 |
+| ML-DSA-44 | P2WPKH | 2 | 370 | 832 | 208 |
+| ML-DSA-44 | P2WPKH | 4 | 668 | 1,376 | 344 |
+| ML-DSA-44 | P2WPKH | 8 | 1,261 | 2,461 | 616 |
+| ML-DSA-44 | P2PKH | 1 | 220 | 880 | 220 |
+| ML-DSA-44 | P2PKH | 2 | 367 | 1,468 | 367 |
+| ML-DSA-44 | P2PKH | 4 | 663 | 2,652 | 663 |
+| ML-DSA-44 | P2PKH | 8 | 1,251 | 5,004 | 1,251 |
+| ML-DSA-65 | native | 1 | 5,385 | 5,724 | 1,431 |
+| ML-DSA-65 | native | 2 | 10,696 | 11,158 | 2,790 |
+| ML-DSA-65 | native | 4 | 21,318 | 22,026 | 5,507 |
+| ML-DSA-65 | native | 8 | 42,562 | 43,762 | 10,941 |
+| ML-DSA-65 | P2SH-wrapped | 1 | 5,420 | 5,864 | 1,466 |
+| ML-DSA-65 | P2SH-wrapped | 2 | 10,766 | 11,438 | 2,860 |
+| ML-DSA-65 | P2SH-wrapped | 4 | 21,458 | 22,586 | 5,647 |
+| ML-DSA-65 | P2SH-wrapped | 8 | 42,842 | 44,882 | 11,221 |
+| ML-DSA-65 | P2WPKH | 1 | 222 | 561 | 141 |
+| ML-DSA-65 | P2WPKH | 2 | 371 | 833 | 209 |
+| ML-DSA-65 | P2WPKH | 4 | 666 | 1,374 | 344 |
+| ML-DSA-65 | P2WPKH | 8 | 1,262 | 2,462 | 616 |
+| ML-DSA-65 | P2PKH | 1 | 219 | 876 | 219 |
+| ML-DSA-65 | P2PKH | 2 | 367 | 1,468 | 367 |
+| ML-DSA-65 | P2PKH | 4 | 662 | 2,648 | 662 |
+| ML-DSA-65 | P2PKH | 8 | 1,250 | 5,000 | 1,250 |
+
+For this exact two-output shape the fitted native formulas are
+`W44(k)=4195+(k-1)*3905` and `W65(k)=5724+(k-1)*5434`; wrapped adds
+`140*k` WU. Every 1/2/4/8-input point matched both the formula and RPC.
+
+### VerifyScript per input under load
+
+AMD Ryzen Threadripper 1920X, portable liboqs path, `taskset -c 0`, `n=10,001`
+per run and three runs per case. WSL one-minute load was 7.50–7.86 during these
+runs. Entries are median / p95 / p99 in nanoseconds, with the range across the
+three runs. No timing threshold is asserted.
+
+| Case | n | Median ns | p95 ns | p99 ns |
+|---|---:|---:|---:|---:|
+| ML-DSA-44 | 10,001 × 3 | 129,870–180,187 | 249,444–289,561 | 387,085–497,528 |
+| ML-DSA-65 | 10,001 × 3 | 188,734–236,622 | 327,055–431,379 | 416,906–800,494 |
+| P2WPKH | 10,001 × 3 | 105,295–117,146 | 185,335–203,499 | 268,968–310,446 |
+
+### Full-cap block size and weight
+
+The size columns come from three additional cap-full blocks per chain shape.
+The last column independently confirms the weight over the 100-block timing
+chain. The classical size run has 909 inputs and the timing run 911 because its
+DER-sized sample reserves two weight units per transaction; both remain within
+the same approximately 400,000-WU budget.
+
+| Chain | PQ/classical inputs per tx set | Serialized bytes, median / p95 (n=3) | Block WU, median / p95 (n=3) | 100-block WU, median / p95 |
+|---|---:|---:|---:|---:|
+| ML-DSA-65 at PQ cap | 70 | 376,211 / 376,211 | 397,616 / 397,616 | 397,620 / 397,624 |
+| ML-DSA-44 at PQ cap | 97 | 372,807 / 372,808 | 401,907 / 401,911 | 401,911 / 401,915 |
+| Classical, equal budget | 909 size / 911 timing | 174,583 / 174,590 | 399,662 / 399,664 | 400,544 / 400,567 |
+
+Thus 70 ML-DSA-65 or 97 ML-DSA-44 one-input spends fit at the cap. The
+classical witness-heavy block has fewer serialized bytes at similar weight;
+this is the existing witness discount, not a new PQ discount.
+
+### Cold ConnectBlock and VerifyScript per block
+
+Each fresh node contributes `n=100` cold blocks; three fresh nodes per role and
+chain. The table gives the range of per-run medians and the range of per-run
+p95/p99 values, in milliseconds. The final two columns are microseconds per
+measured transaction input, again as ranges across the three runs. High tails
+are retained rather than discarded; one ML-DSA-65 P run reached a 677.43 ms
+ConnectBlock p99 under concurrent load.
+
+| Chain | Node | ConnectBlock median ms | p95 ms | p99 ms | Verify µs/input median | p95 |
+|---|---|---:|---:|---:|---:|---:|
+| ML-DSA-65 | P | 29.255–57.595 | 54.73–135.76 | 62.31–677.43 | 389.7–795.1 | 738.3–1,673.0 |
+| ML-DSA-65 | U | 1.580–2.060 | 1.25–10.69 | 4.21–13.66 | 8.7–11.7 | 17.9–57.0 |
+| ML-DSA-44 | P | 19.725–27.755 | 27.93–39.88 | 32.17–50.70 | 187.9–257.1 | 268.7–394.3 |
+| ML-DSA-44 | U | 1.725–1.945 | 1.44–5.29 | 1.87–6.67 | 7.9–9.3 | 14.8–16.1 |
+| Classical | P | 137.505–152.130 | 192.71–398.30 | 222.51–523.58 | 144.3–160.0 | 201.4–422.4 |
+| Classical | U | 110.800–159.905 | 129.31–407.48 | 143.15–450.00 | 118.0–171.0 | 138.9–430.9 |
+
+U does not execute ML-DSA and therefore its low PQ-block times are old-node
+validation cost, not PQ verification performance. In this loaded period the
+per-run median full-block P cost was roughly 3–5 times lower for ML-DSA-65 and
+5–8 times lower for ML-DSA-44 than for the equal-weight classical chain. These
+are same-period relative observations, not unloaded benchmarks.
+
+### Fresh synchronization
+
+Wall seconds and blocks/s have `n=3` fresh nodes per row and are reported as
+median / p95. RSS is peak bytes, also median / p95. Every node reached the exact
+same tip. PQ/classical rows contain 225 blocks (100 measured); R/U release rows
+contain only the 110-block PoW chain.
+
+| Chain | Node | Wall s, median / p95 | Blocks/s, median / p95 | Peak RSS bytes, median / p95 |
+|---|---|---:|---:|---:|
+| ML-DSA-65 | P | 12.079 / 15.654 | 18.63 / 20.20 | 75,030,528 / 75,153,408 |
+| ML-DSA-65 | U | 6.828 / 7.106 | 32.95 / 34.69 | 72,892,416 / 73,003,008 |
+| ML-DSA-44 | P | 7.728 / 7.943 | 29.12 / 31.36 | 75,259,904 / 75,276,288 |
+| ML-DSA-44 | U | 5.472 / 6.233 | 41.12 / 44.09 | 73,322,496 / 73,412,608 |
+| Classical | P | 20.968 / 22.476 | 10.73 / 10.80 | 80,592,896 / 81,010,688 |
+| Classical | U | 20.074 / 28.319 | 11.21 / 14.93 | 78,708,736 / 79,425,536 |
+| Release PoW <=110 | R (Wine) | 18.268 / 18.861 | 6.02 / 6.37 | 125,067,264 / 125,161,472 |
+| Release PoW <=110 | U (native) | 3.958 / 4.523 | 27.79 / 33.98 | 60,534,784 / 60,637,184 |
+
+R's median wall time is about 4.6 times native U on this short chain. This
+includes Wine startup/emulation and must not be extrapolated to an active PQ
+chain, which R cannot follow under stock regtest rules.
+
+### Relay bandwidth
+
+All entries are source `getnettotals.totalbytessent` deltas in bytes, median /
+p95 over `n=3`. Receiver total bytes received matched the source for the final
+series. The full per-message deltas are in `block-measurements.json`; typical
+median components are listed below. N is the number of offered transactions
+(one more than fits in the following block).
+
+| Profile/link | N | Receiver mempool accepts | Tx wire bytes, median / p95 | Full-cap block wire bytes, median / p95 |
+|---|---:|---:|---:|---:|
+| ML-DSA-65 P→P | 71 | 71 | 385,392 / 385,492 | 378,139 / 378,139 |
+| ML-DSA-65 P→U | 71 | **0** | 385,392 / 385,442 | 378,080 / 378,137 |
+| ML-DSA-44 P→P | 98 | 98 | 382,179 / 382,204 | 374,898 / 374,899 |
+| ML-DSA-44 P→U | 98 | **0** | 382,154 / 382,204 | 374,896 / 374,898 |
+| Classical P→R at height 110 | 8 | 8 | 2,285 / 2,286 | not applicable |
+
+For ML-DSA-65 P→P, median tx components were 382,761 bytes of `tx` plus 2,631
+bytes of `inv`; block components were about 376,235 bytes of `block`, 805 bytes
+of `cmpctblock` and 61 bytes of `inv`. For ML-DSA-44 they were 378,476 bytes of
+`tx` plus 3,703 bytes of `inv`, and about 372,831 bytes of `block`, 967 bytes of
+`cmpctblock` and 61 bytes of `inv`. R's eight classical transactions had 1,972
+bytes of `tx` and 313 bytes of `inv` at the median.
+
+U receives the offered bytes but rejects every PQ transaction with
+`non-mandatory-script-verify-flag (Witness version reserved for soft-fork
+upgrades)`. It then accepts the same full-cap block. Consequently old-policy
+refusal does **not** save transaction-relay bandwidth in this two-node fixture.
+R's row is deliberately classical and pre-ACTIVE only.
+
+### Mempool with `-maxmempool=300`
+
+Three independent runs per profile produced identical transaction counts and
+rolling fees. Usage/RSS are median / p95 in bytes over those three runs. The
+outer pool was not filled: total usage was about 12.9–13.1 MB against its
+300,000,000-byte configured maximum. The dedicated 8,000,000-byte PQ lane was
+the binding constraint, so no global-300-MB-full extrapolation is made.
+
+| Profile | Offered PQ tx | Retained / evicted PQ tx | PQ usage bytes | Total usage bytes, median / p95 | Peak RSS bytes, median / p95 |
+|---|---:|---:|---:|---:|---:|
+| ML-DSA-65 | 2,044 | 1,362 / 682 | 7,997,664 | 12,864,816 / 12,864,816 | 110,628,864 / 110,649,344 |
+| ML-DSA-44 | 2,758 | 1,838 / 920 | 7,998,976 | 13,117,456 / 13,117,456 | 114,737,152 / 114,909,184 |
+
+Each run also held 43 large classical ballast transactions. Zero classical
+transactions were evicted, classical `mempoolminfee` remained 0.00001 SCOOT/kvB,
+and all four ordinary classical probes confirmed in the next block in every
+run (`n=12` probes per profile). The PQ rolling minimum and its consequence
+were:
+
+| Profile | Rolling PQ minfee SCOOT/kvB | Marginal input vB | Minimum fee per additional PQ input, sats |
+|---|---:|---:|---:|
+| ML-DSA-65 | 0.00077503 | 1,359 | 105,327 |
+| ML-DSA-44 | 0.00128934 | 977 | 125,969 |
+
+These rolling values are outcomes of this synthetic increasing-fee spam
+fixture, not production fee forecasts.
+
+### Typical default fee consequence
+
+Default PQ and classical minimum relay rates were both 0.00001 SCOOT/kvB (one
+sat/vB for these integer-vsize transactions). Fees and vsize below are median /
+p95 over `n=3`; every fixture has one input and two outputs.
+
+| Profile/form | vsize vB, median / p95 | Minimum fee sats, median / p95 |
+|---|---:|---:|
+| ML-DSA-65 native PQ | 1,431 / 1,431 | **1,431 / 1,431** |
+| ML-DSA-44 native PQ | 1,049 / 1,049 | **1,049 / 1,049** |
+| P2WPKH | 141 / 141 | **141 / 141** |
+| P2PKH, ML-DSA-65 run set | 219 / 220 | **219 / 220** |
+| P2PKH, ML-DSA-44 run set | 220 / 220 | **220 / 220** |
+
+At the default floor the typical ML-DSA-65 spend therefore costs about 10.1
+times the P2WPKH spend and ML-DSA-44 about 7.4 times. The actual synthetic
+fixture paid 20,000 sats so it was comfortably above the measured floor; the
+table reports the calculated default minimum, not that fixture fee.
+
+### Check counts, sensitivity sweep and mutations
+
+| Phase | Checks | Exit |
+|---|---:|---:|
+| size-matrix, both profiles | 397/397 | 0 |
+| verify-bench, both profiles and classical | 89/89 | 0 |
+| relay, each profile, P and U, three runs | 145/145 | 0 |
+| release, three R + three U syncs and three R relay runs | 97/97 | 0 |
+| chain-pq 100 blocks, each profile, three P + three U syncs | 692/692 | 0 |
+| chain-classical 100 blocks, three P + three U syncs | 391/391 | 0 |
+| sensitivity-sweep, direct cap/assembler probe for both profiles | 87/87 | **0** |
+| short block-size chains, ML-DSA-65 / ML-DSA-44 / classical | 82/82, 82/82, 72/72 | 0 |
+| mempool, each of six runs | 59/59 | 0 |
+| fees, each of six runs | 55/55 | 0 |
+
+The pq-7 source-level cap mutations above remain the evidence for the cap rule
+itself. The following pq-8 mutations were applied only to the private exported
+Python measurement copy, never committed. A green control preceded them in the
+same setup, and each was restored and rerun green immediately afterwards.
+
+| Correctness invariant | Mutation | Red outcome | Restored green |
+|---|---|---|---|
+| RPC/independent size, weight and vsize agree | independent `3*base+total` changed to `2*base+total` | exit 1, 40/41; first native tx RPC 4,195 WU versus independent 4,082 WU | 397/397, exit 0 |
+| Relay nodes share the full-cap block tip | receiver invalidated the relayed tip before comparison | exit 1, 46/47; `P and P have the same tip` failed | 93/93, exit 0 |
+| Fresh sync reaches the same tip hash and height | fresh receiver invalidated the source tip before comparison | exit 1, 66/67 | 82/82, exit 0 |
+| Classical traffic is selected and confirms within one block | classical probe submission omitted | exit 1, 50/51; assembler-selection check failed | 59/59, exit 0 |
+
+Every red mutation also ended with namespace-shell `scootercoind=0` and
+`Wine=0`. All successful final phases reported loopback-only interfaces,
+loopback-only peers, RPC shutdown, no owned daemon left, and outer-shell
+`namespace_shell_final_pgrep=0 namespace_shell_final_wine=0`.

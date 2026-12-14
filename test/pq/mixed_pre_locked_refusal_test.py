@@ -22,6 +22,7 @@ def main():
 
     mixed.stop("P")
     mixed.start("P", "P", 2, vbparams=mixed.VB_ALWAYS, restart=True)
+    mixed.rpc("P", "walletpassphrase", mixed.STAKING_PASSPHRASE, 3600)
     txid = mixed.rpc("P", "sendtoaddress", external, 1, "", "", False, True)
     payment = {"txid": txid, "hex": mixed.rpc("P", "gettransaction", txid)["hex"]}
     mixed.stop("P")

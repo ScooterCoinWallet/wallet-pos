@@ -71,13 +71,25 @@ def release_preactive_case():
     for node in ("R", "P"):
         require(f"{node} accepts the pre-ACTIVE anyone-can-spend consensus result",
                 base.gettxout(node, funding.hash, 0) is None)
+    # Remain within the released binary's PoW domain through P's shared cutoff.
+    # The U/P activation half starts with PoS at height 111, never with R.
+    more_hashes = rpc("R", "generatetodescriptor", 8, descriptor)
+    pq.agree(more_hashes[-1], ("R", "P"))
+    for height, block_hash in enumerate(more_hashes, 103):
+        coinbase = rpc("R", "getblock", block_hash, 2)["tx"][0]
+        for output in coinbase["vout"]:
+            if output["scriptPubKey"]["hex"] == pq.P2PK.hex():
+                coin = (coinbase["txid"], output["n"], round(output["value"] * base.COIN))
+                base.stake_heights[coin[:2]] = (height, block_hash)
+                cap.POW_COINS.append(coin)
+                base.stake_pool.append(coin)
     common.compare("P", ("R",), "released-R-preactive-risk")
     common.finish_row("6a-released-R-preactive-anyone-can-spend",
                       (("R", "R"), ("P", "P")),
                       {"funding_block": fund_block.hash, "spend_block": spend_block.hash,
                        "funding_txid": funding.hash, "spend_txid": spend.hash,
                        "remaining_unprotected_output": [funding.hash, 1]})
-    return funding, spend_block.hash
+    return funding, more_hashes[-1]
 
 
 def activate_with_u(tip):
@@ -131,7 +143,7 @@ def main():
     pq.add_peer("U", "P")
     pq.agree(tip, ("U",))
     require("fresh U syncs the released-R PoW history from P only",
-            rpc("U", "getblockcount") == 102)
+            rpc("U", "getblockcount") == 110)
     tip = activate_with_u(tip)
     require("U and P share the ACTIVE chain", rpc("U", "getbestblockhash") == tip)
     postactive_case(funding)

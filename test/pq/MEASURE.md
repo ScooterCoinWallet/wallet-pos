@@ -722,3 +722,113 @@ Every red mutation also ended with namespace-shell `scootercoind=0` and
 `Wine=0`. All successful final phases reported loopback-only interfaces,
 loopback-only peers, RPC shutdown, no owned daemon left, and outer-shell
 `namespace_shell_final_pgrep=0 namespace_shell_final_wine=0`.
+
+## pq-8 globally full outer mempool (2026-12-14)
+
+The preceding sections remain unchanged. This subsection measures the case that
+WP4 deliberately did not reach: the default **300,000,000-byte** outer mempool
+(the node's decimal MB setting, not 300 times 2^20 bytes), with the production
+8,000,000-byte PQ lane also pressured above its limit. Both final rows are
+measured, with one final run per profile and no extrapolation. Only P is a node
+role in these ACTIVE-state rows; neither U nor R is attributed a measurement.
+
+### Fixture and reproduction
+
+The phase first reproduces WP4's 4 MB classical ballast and at least 12 MB of
+offered PQ allocation. It then submits independent standard classical
+transactions with one P2PK input and 900 P2PK outputs. Their synthetic fees
+start at 50,000 sats and increase by 10 sats per submission, with an adjustment
+when the rolling minimum requires more. After the first classical outer-limit
+eviction, 24 further submissions measure sustained overflow. Four small classical
+probes pay at least the new rolling minimum and are required to confirm in one
+block. The 20,000-sat probe fee also orders them ahead of the large ballast;
+their calculated rolling-minimum fees are reported separately below.
+
+Two `getblocktemplate` calls measure the full pool before and after probe
+submission. Mocktime advances six seconds between them because the node caches a
+template for five seconds according to its own clock. These are full-**mempool**
+assembly measurements, not assertions that the assembled block reaches the block
+weight cap. No timing threshold is asserted.
+
+```bash
+$m --phase mempool-full --profile mldsa65 --mempool-full-seconds 240 \
+    --workdir $PQ_WORK/mempool-full65
+$m --phase mempool-full --profile mldsa44 --mempool-full-seconds 240 \
+    --workdir $PQ_WORK/mempool-full44
+```
+
+The default fill budget is 1,500 seconds per invocation. If the budget expires,
+the JSON explicitly has `reached_outer_limit=false` and a `PARTIAL` scope note;
+partial usage is never presented as a full-pool result. The receipt for both
+final rows is P source `2dd8a5a0b1f2058419bffe4935d3cf12993e900f`, daemon
+SHA-256 `916af36fb8bc4bc68647547e3af71cfe8e78d31cec2d31fd08a3feb35277855b`.
+
+### Filled-pool accounting and eviction order
+
+| Profile | Offered PQ tx | PQ usage before outer fill, bytes | PQ lane evictions before outer | PQ evicted by outer pressure | Classical offered / retained / evicted | Maximum outer usage, bytes | Serialized `bytes` before block | Usage before block, bytes | Fill time, s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-65 | 2,044 | 7,997,664 | 682 | 1,362 | 3,195 / 3,170 / 25 | **299,999,904** | 125,929,812 | 299,918,944 | 136.989 |
+| ML-DSA-44 | 2,758 | 7,998,976 | 920 | 1,838 | 3,195 / 3,170 / 25 | **299,999,984** | 125,929,791 | 299,918,944 | 144.057 |
+
+The dedicated-lane stage matches WP4: its usage stays below 8,000,000 bytes and
+its evictions do not raise the classical minimum. The shared-limit stage shows
+the implemented global trim order directly. The first global-pressure PQ
+eviction occurred after 3,077 classical submissions for ML-DSA-65 and 3,075 for
+ML-DSA-44. Every PQ entry retained from the lane stage was evicted before the
+first classical eviction, which occurred at classical submission 3,171 in both
+runs. Thus the full outer pool ends with **zero PQ entries**; these measurements
+do not claim that an 8 MB PQ lane remains populated while classical traffic
+holds the outer pool at its limit.
+
+The 25 classical evictions were early, lowest-fee ballast entries. Their fee
+ranges were 50,020–50,500 sats for ML-DSA-65 and 50,090–50,490 sats for
+ML-DSA-44. Exact submission indexes, txids and per-eviction snapshots are in the
+JSON evidence. The maximum observed outer and PQ-lane usages stayed within their
+respective configured limits throughout every observed post-RPC snapshot.
+
+### Classical rolling fee, confirmation, RSS and assembly time
+
+| Profile | Classical minfee before / after, SCOOT/kvB | Probe vsize, vB | Calculated minimum per probe, sats | Paid per probe, sats | Confirmed in one block | RSS at full-pool template, bytes | Process peak RSS, bytes |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ML-DSA-65 | 0.00001 / **0.00002271** | 185–186 | 421–423 | 20,000 | **4/4** | 333,795,328 | 861,544,448 |
+| ML-DSA-44 | 0.00001 / **0.00002271** | 185–186 | 421–423 | 20,000 | **4/4** | 334,204,928 | 861,552,640 |
+
+| Profile | Full-pool template, ms | Transactions in that template | Template with probes, ms | Transactions with probes | Probe block weight, WU |
+|---|---:|---:|---:|---:|---:|
+| ML-DSA-65 | 31.701 | 23 | 32.652 | 27 | 3,500,568 |
+| ML-DSA-44 | 33.330 | 23 | 38.617 | 27 | 3,500,540 |
+
+Peak RSS is the process `VmHWM` after the probe block connects; the lower RSS
+column is the full-pool template-stage sample. Both are reported rather than
+substituting one for the other. Absolute times are loaded measurements. The
+one-minute load average rose from 2.89 to 4.83 during the ML-DSA-65 run and from
+4.70 to 5.85 during ML-DSA-44; `uptime` and daemon counts are retained in the
+JSON. No unloaded performance claim or production fee forecast is made.
+
+### Checks, mutations and isolation
+
+| Run | Checks | Exit |
+|---|---:|---:|
+| `mempool-full`, ML-DSA-65 final | 68/68 | 0 |
+| `mempool-full`, ML-DSA-44 final | 68/68 | 0 |
+| `sensitivity-sweep`, both profiles, P-only receipts | 86/86 | 0 |
+| Existing `mempool` regression, ML-DSA-65, P-only receipts | 58/58 | 0 |
+
+The following mutations touched only the private exported Python copy, never the
+committed source or the P binary. A full green control (67/67) preceded the
+sequence, and each mutation was restored and followed by a full 67/67 green run.
+The final 68-check rows differ only by the subsequently added explicit final
+`getpeerinfo` isolation check; the measured fixture and correctness assertions
+are unchanged.
+
+| Correctness invariant | Private mutation | Red outcome | Restored green |
+|---|---|---|---|
+| Outer usage never exceeds 300,000,000 bytes | Configure 301 MB and permit that non-default value past the startup-configuration guard | **45/46, exit 1**: maximum observed usage **300,999,904** bytes, bound check failed | 67/67, exit 0 |
+| PQ usage never exceeds 8,000,000 bytes | Configure a 9,000,000-byte PQ lane | **40/41, exit 1**: observed PQ usage **8,995,904** bytes, lane check failed | 67/67, exit 0 |
+| Classical minfee probes enter the pool and confirm within one block | Omit the four probe submissions | **56/57, exit 1**: post-fill probe-presence check failed | 67/67, exit 0 |
+
+Every final and mutation run had `lo` as its only interface, loopback UP, only
+127.0.0.1 measurement peers, RPC shutdown, zero owned daemons and zero Wine
+processes. Each red mutation also ended with zero daemons and zero Wine
+processes. No external peer, real key, existing wallet or non-regtest chain was
+used.

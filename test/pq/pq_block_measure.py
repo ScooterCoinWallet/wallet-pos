@@ -30,6 +30,10 @@ Phases:
                  classical relay at DEFINED. R never receives a PoS/PQ-active row.
   mempool        Default -maxmempool=300 with >1.5x PQ-lane pressure, classical
                  ballast, PQ eviction, rolling fees and one-block classical QoS.
+  mempool-full   Fill the default 300,000,000-byte outer pool with large standard
+                 classical transactions after >1.5x PQ-lane pressure. Record the
+                 PQ-first global trim, classical eviction/minfee, peak RSS, fill
+                 time, one-block minfee probes and full-pool template latency.
   fees           Default minimum fees for typical one-input/two-output spends.
   sensitivity-sweep  Run the direct cap/assembler probe for both PQ profiles.
 """
@@ -65,7 +69,7 @@ from pq_cap_measure import (
 from test_framework.messages import COutPoint, CTxOut, ser_compact_size  # noqa: E402
 
 PHASES = ("verify-bench", "library-bench", "chain-pq", "chain-classical", "cap-probe",
-          "size-matrix", "relay", "release", "mempool", "fees", "sensitivity-sweep")
+          "size-matrix", "relay", "release", "mempool", "mempool-full", "fees", "sensitivity-sweep")
 LIBRARY_ALGORITHMS = (
     "ML-DSA-44", "ML-DSA-65", "Falcon-512", "Falcon-1024",
     "SPHINCS+-SHA2-128s-simple", "SPHINCS+-SHA2-128f-simple",
@@ -137,7 +141,7 @@ class BlockMeasurement(CapMeasurement):
         self.fresh = []
         self.results = {"host": host_info(), "verify_bench": [], "library_bench": [],
                         "chains": [], "sync": [], "cap_probe": [], "size_matrix": [],
-                        "relay": [], "mempool": [], "fees": [], "receipts": []}
+                        "relay": [], "mempool": [], "mempool_full": [], "fees": [], "receipts": []}
         self.wpkh = None
         self.p2pkh_code = None
         self.wrapped_script = None
@@ -999,8 +1003,10 @@ class BlockMeasurement(CapMeasurement):
         tx.rehash()
         return tx
 
-    def large_classical(self, coin, outputs=900):
-        value = (coin[2] - 50000) // outputs
+    def large_classical(self, coin, outputs=900, fee=50000):
+        value = (coin[2] - fee) // outputs
+        if value <= 300:
+            raise RuntimeError("large classical synthetic outputs would be dust")
         tx = self.transaction([coin], [(value, self.p2pk) for _ in range(outputs)])
         self.sign_p2pk(tx, 0)
         tx.rehash()
@@ -1108,6 +1114,300 @@ class BlockMeasurement(CapMeasurement):
                "scope_note": "The dedicated 8 MB lane binds; the 300 MB outer pool is not filled and no global-full extrapolation is claimed."}
         self.results["mempool"].append(row)
         self.log("MEMPOOL " + json.dumps(row, sort_keys=True))
+        self.stop()
+
+    def run_mempool_full(self, profile, deadline_seconds):
+        """Fill the production-size outer pool, retaining partial results at the deadline."""
+        self.begin_series(f"mempool-full-300-{profile}")
+        tip, coins = self.prepare_node(profile, "weight", 4, f"mempool-full-{profile}")
+        self.classical_scripts()
+        coin_value = 1_000_000
+        scripts = [self.pq["script"]] * 4000 + [self.p2pk] * 5000
+        tip, funded, height = self.fund_outputs(tip, coins, scripts, 120, coin_value=coin_value)
+        pq_coins = funded[:4000]
+        classical_coins = funded[4000:]
+        probe_coins = classical_coins[-4:]
+        fill_coins = classical_coins[:-4]
+        self.restart_source_with_options(profile, ("-maxmempool=300",))
+        outer_limit, pq_limit = 300_000_000, 8_000_000
+        static = Decimal("0.00001")
+        info = self.rpc("getmempoolinfo")
+        self.check("full phase retains the default 300,000,000-byte outer limit",
+                   info["maxmempool"] == outer_limit, repr(info))
+        self.check("full phase retains the production 8,000,000-byte PQ lane",
+                   info["pq"]["maxpqmempool"] == pq_limit, repr(info["pq"]))
+        target_usage = info["maxmempool"] - 1_000_000
+        max_outer = max_pq = 0
+        samples = []
+
+        def observe(label, retain=False):
+            nonlocal max_outer, max_pq
+            current = self.rpc("getmempoolinfo")
+            max_outer = max(max_outer, current["usage"])
+            max_pq = max(max_pq, current["pq"]["usage"])
+            if retain:
+                sample = {"label": label, "elapsed_s": time.perf_counter() - fill_started,
+                          "mempool": current}
+                samples.append(sample)
+                self.log("MEMPOOL-FULL-PROGRESS " + json.dumps(sample, sort_keys=True))
+            return current
+
+        fill_started = time.perf_counter()
+        classical_txs, classical_fees = [], {}
+        classical_index = {}
+        latest_info = info
+
+        def submit_classical(coin):
+            nonlocal latest_info
+            index = len(classical_txs) + 1
+            fee = 50000 + index * 10
+            tx = self.large_classical(coin, fee=fee)
+            vsize = (tx_weight(tx) + 3) // 4
+            required = self.fee_sats(latest_info["mempoolminfee"], vsize) + 1000
+            if required > fee:
+                fee = required
+                tx = self.large_classical(coin, fee=fee)
+            if self.rpc("sendrawtransaction", ToHex(tx)) != tx.hash:
+                raise RuntimeError("large standard classical transaction was not accepted")
+            classical_txs.append(tx)
+            classical_fees[tx.hash] = fee
+            classical_index[tx.hash] = index
+            latest_info = observe("classical-fill", index % 250 == 0)
+            return latest_info
+
+        # Reuse WP4's large standard transaction shape for the initial ballast.
+        cursor = 0
+        while info["usage"] < 4_000_000:
+            info = submit_classical(fill_coins[cursor])
+            cursor += 1
+        initial_classical_count = len(classical_txs)
+        self.check("full phase starts with at least four MB of classical ballast",
+                   info["usage"] >= 4_000_000 and
+                   {tx.hash for tx in classical_txs} <= set(self.rpc("getrawmempool")))
+
+        # First bind the dedicated lane just as in WP4. Every observed snapshot
+        # feeds the independent max-usage audits, including these submissions.
+        pq_cursor = 0
+        sample = self.mempool_pq_spend(pq_coins[pq_cursor], fee=20000)
+        pq_cursor += 1
+        before = self.rpc("getmempoolinfo")["pq"]["usage"]
+        self.rpc("sendrawtransaction", ToHex(sample))
+        per_entry = self.rpc("getmempoolinfo")["pq"]["usage"] - before
+        if per_entry <= 0:
+            raise RuntimeError("PQ allocation probe has a non-positive per-entry size")
+        pq_txs = [sample]
+        pq_submitted = {sample.hash}
+        while len(pq_txs) * per_entry < 12_000_000 and pq_cursor < len(pq_coins):
+            tx = self.mempool_pq_spend(pq_coins[pq_cursor], fee=40000 + pq_cursor * 100)
+            pq_cursor += 1
+            self.rpc("sendrawtransaction", ToHex(tx))
+            pq_txs.append(tx)
+            pq_submitted.add(tx.hash)
+            info = observe("pq-lane-fill")
+        self.check("full phase offers at least 1.5 times the PQ lane",
+                   len(pq_txs) * per_entry >= 12_000_000,
+                   f"offered={len(pq_txs) * per_entry}")
+        lane_info = observe("pq-lane-bound", True)
+        lane_pool = set(self.rpc("getrawmempool"))
+        pq_before_outer = pq_submitted & lane_pool
+        pq_lane_evicted = pq_submitted - lane_pool
+        self.check("full phase PQ-lane pressure evicts PQ before outer pressure",
+                   len(pq_lane_evicted) > 0 and lane_info["pq"]["usage"] <= pq_limit,
+                   f"usage={lane_info['pq']['usage']} evicted={len(pq_lane_evicted)}")
+        self.check("full phase PQ-lane pressure leaves classical ballast and minfee intact",
+                   {tx.hash for tx in classical_txs} <= lane_pool and
+                   Decimal(str(lane_info["mempoolminfee"])) == static, repr(lane_info))
+        pq_lane_fill_s = time.perf_counter() - fill_started
+
+        # The implementation deliberately trims PQ first at the shared limit.
+        # Continue adding independent, increasingly funded classical transactions
+        # until classical trimming starts, then overflow 24 more times to measure
+        # a sustained full-pool state rather than a single boundary crossing.
+        first_pq_global = None
+        first_classical_eviction = None
+        classical_evicted = set()
+        overflow_remaining = None
+        deadline_reached = False
+        previous_info = lane_info
+        while True:
+            if cursor >= len(fill_coins):
+                raise RuntimeError("synthetic classical funding exhausted before outer fullness")
+            if time.perf_counter() - fill_started >= deadline_seconds:
+                deadline_reached = True
+                break
+            previous_info = submit_classical(fill_coins[cursor])
+            cursor += 1
+            if first_pq_global is None and previous_info["pq"]["size"] < lane_info["pq"]["size"]:
+                first_pq_global = {"classical_submitted": len(classical_txs),
+                                   "mempool": previous_info}
+            if (Decimal(str(previous_info["mempoolminfee"])) > static
+                    or overflow_remaining is not None):
+                current_pool = set(self.rpc("getrawmempool"))
+                offered_classical = {tx.hash for tx in classical_txs}
+                newly_evicted = offered_classical - current_pool - classical_evicted
+                classical_evicted.update(newly_evicted)
+                if newly_evicted and first_classical_eviction is None:
+                    first_classical_eviction = {
+                        "classical_submitted": len(classical_txs),
+                        "newly_evicted": len(newly_evicted),
+                        "evicted_submission_indexes": sorted(classical_index[txid] for txid in newly_evicted),
+                        "mempool": previous_info,
+                    }
+                    if previous_info["usage"] >= target_usage:
+                        overflow_remaining = 24
+                elif overflow_remaining is not None:
+                    overflow_remaining -= 1
+                    if overflow_remaining == 0:
+                        break
+        full_info = observe("outer-full" if classical_evicted else "deadline-partial", True)
+        final_pool = set(self.rpc("getrawmempool"))
+        offered_classical = {tx.hash for tx in classical_txs}
+        classical_evicted = offered_classical - final_pool
+        pq_global_evicted = pq_before_outer - final_pool
+        reached_outer = bool(classical_evicted) and max_outer >= target_usage
+        fill_seconds = time.perf_counter() - fill_started
+        self.check("full phase reaches classical trimming or explicitly reports its deadline",
+                   reached_outer or deadline_reached,
+                   f"reached={reached_outer} deadline={deadline_reached} max_usage={max_outer}")
+        if reached_outer:
+            self.check("global fullness raises the classical rolling minimum",
+                       Decimal(str(full_info["mempoolminfee"])) > static, repr(full_info))
+            self.check("shared-limit pressure trims PQ before classical entries",
+                       bool(pq_global_evicted) and first_pq_global is not None
+                       and first_classical_eviction is not None,
+                       f"pq_global={len(pq_global_evicted)} classical={len(classical_evicted)}")
+        self.check("full phase outer usage never exceeds 300,000,000 bytes",
+                   max_outer <= outer_limit, f"max_observed={max_outer}")
+        self.check("full phase PQ-lane usage never exceeds 8,000,000 bytes",
+                   max_pq <= pq_limit, f"max_observed={max_pq}")
+
+        template_started = time.perf_counter()
+        full_template = self.template()
+        full_template_ms = (time.perf_counter() - template_started) * 1000
+        rss_before_template = rss_bytes(self.node.pid)
+
+        # Size each probe independently, then pay the rolling classical minimum
+        # plus a margin that also orders the probes ahead of the large ballast.
+        probe_rate = Decimal(str(full_info["mempoolminfee"]))
+        probes, probe_fees, probe_minimum_fees, probe_vsizes = [], [], [], []
+        for coin in probe_coins:
+            tx = self.transaction([coin], self.two_output_values([coin], fee=1000))
+            self.sign_p2pk(tx, 0)
+            tx.rehash()
+            vsize = (tx_weight(tx) + 3) // 4
+            minimum_fee = self.fee_sats(probe_rate, vsize)
+            fee = max(20000, minimum_fee + 10000)
+            tx = self.transaction([coin], self.two_output_values([coin], fee=fee))
+            self.sign_p2pk(tx, 0)
+            tx.rehash()
+            self.rpc("sendrawtransaction", ToHex(tx))
+            observe("minfee-probe")
+            probes.append(tx)
+            probe_fees.append(fee)
+            probe_minimum_fees.append(minimum_fee)
+            probe_vsizes.append((tx_weight(tx) + 3) // 4)
+        self.check("four classical probes pay at least the post-fill rolling minimum",
+                   len(probes) == 4 and all(fee >= minimum
+                                            for fee, minimum in zip(probe_fees, probe_minimum_fees)))
+        self.check("all post-fill classical probes enter the full outer pool",
+                   {tx.hash for tx in probes} <= set(self.rpc("getrawmempool")))
+        # getblocktemplate caches for five seconds according to the node clock.
+        # Advance mocktime so this second call assembles the post-probe mempool.
+        self.now += 6
+        self.set_time(self.now)
+        template_started = time.perf_counter()
+        probe_template = self.template()
+        probe_template_ms = (time.perf_counter() - template_started) * 1000
+        by_id = {tx.hash: tx for tx in classical_txs + pq_txs + probes}
+        selected = [by_id[txid] for txid in (entry["txid"] for entry in probe_template["transactions"])
+                    if txid in by_id]
+        self.log("FULL-PROBE-TEMPLATE " + json.dumps({
+            "template_tx": len(probe_template["transactions"]),
+            "selected_known_tx": len(selected),
+            "probe_ids": [tx.hash for tx in probes],
+            "selected_probe_ids": [tx.hash for tx in selected if tx.hash in {p.hash for p in probes}],
+            "missing_probe_ids": sorted({tx.hash for tx in probes} - {tx.hash for tx in selected}),
+            "probe_fees": probe_fees, "probe_vsizes": probe_vsizes,
+            "template_weight": sum(entry.get("weight", 0) for entry in probe_template["transactions"]),
+        }, sort_keys=True))
+        self.check("full-pool assembler selects every classical minfee probe",
+                   {tx.hash for tx in probes} <= {tx.hash for tx in selected},
+                   f"selected={len(selected)} template={len(probe_template['transactions'])}")
+        pq_weight = sum(tx_weight(tx) for tx in selected if tx.hash in pq_submitted)
+        self.check("full-pool probe block respects the PQ cap", pq_weight <= WEIGHT_LIMIT,
+                   f"pq_weight={pq_weight}")
+        tip, block = self.mine_block(tip, height, selected)
+        confirmed = {entry["txid"] for entry in block["tx"]}
+        self.check("all classical minfee probes confirm within one block",
+                   {tx.hash for tx in probes} <= confirmed)
+        self.check("full phase source has the expected common chain tip",
+                   self.rpc("getbestblockhash") == tip and self.rpc("getblockcount") == height)
+
+        evicted_indexes = sorted(classical_index[txid] for txid in classical_evicted)
+        retained_indexes = sorted(classical_index[txid] for txid in offered_classical & final_pool)
+        row = {
+            "profile": profile, "outer_limit_bytes": outer_limit,
+            "pq_lane_limit_bytes": pq_limit, "target_usage_bytes": target_usage,
+            "reached_outer_limit": reached_outer, "deadline_reached": deadline_reached,
+            "fill_deadline_seconds": deadline_seconds, "max_outer_usage_bytes": max_outer,
+            "max_pq_lane_usage_bytes": max_pq,
+            "outer_limit_headroom_bytes": outer_limit - max_outer,
+            "time_to_fill_s": fill_seconds, "pq_lane_fill_s": pq_lane_fill_s,
+            "classical_fill_s": fill_seconds - pq_lane_fill_s,
+            "offered_pq_allocation_bytes": len(pq_txs) * per_entry,
+            "offered_pq_tx": len(pq_txs),
+            "pq_lane_evicted_before_outer_tx": len(pq_lane_evicted),
+            "pq_retained_before_outer_tx": len(pq_before_outer),
+            "pq_global_evicted_tx": len(pq_global_evicted),
+            "pq_retained_final_tx": len(pq_before_outer & final_pool),
+            "initial_classical_ballast_tx": initial_classical_count,
+            "offered_classical_tx": len(classical_txs),
+            "retained_classical_tx": len(offered_classical & final_pool),
+            "classical_evicted_tx": len(classical_evicted),
+            "classical_evicted_submission_indexes": evicted_indexes,
+            "classical_evicted_fee_sats": stats([classical_fees[txid] for txid in classical_evicted]),
+            "classical_retained_fee_sats": stats([
+                classical_fees[txid] for txid in offered_classical & final_pool]),
+            "classical_evicted_sample": [
+                {"submission_index": classical_index[txid], "txid": txid,
+                 "fee_sats": classical_fees[txid]}
+                for txid in sorted(classical_evicted, key=lambda item: classical_index[item])[:8]],
+            "classical_retained_submission_index_range": [retained_indexes[0], retained_indexes[-1]]
+            if retained_indexes else [],
+            "mempool_before_outer_fill": lane_info, "mempool_before_block": full_info,
+            "first_pq_global_eviction": first_pq_global,
+            "first_classical_eviction": first_classical_eviction,
+            "outer_usage_samples": samples,
+            "classical_minfee_before_outer_sco_per_kvb": lane_info["mempoolminfee"],
+            "classical_minfee_after_fill_sco_per_kvb": full_info["mempoolminfee"],
+            "rolling_pq_minfee_before_outer_sco_per_kvb": lane_info["pq"]["pqmempoolminfee"],
+            "classical_probe_tx": len(probes), "classical_confirmation_delay_blocks": 1,
+            "classical_probe_minfee_sco_per_kvb": full_info["mempoolminfee"],
+            "classical_probe_vsize_vb": probe_vsizes,
+            "classical_probe_minimum_fee_sats": probe_minimum_fees,
+            "classical_probe_actual_fee_sats": probe_fees,
+            "full_pool_template_ms": full_template_ms,
+            "full_pool_template_tx": len(full_template["transactions"]),
+            "probe_template_ms": probe_template_ms,
+            "probe_template_tx": len(probe_template["transactions"]),
+            "probe_block_pq_weight_wu": pq_weight, "probe_block_weight_wu": block["weight"],
+            "source_tip": tip,
+            "process_rss_before_template_bytes": rss_before_template,
+            "process_rss_bytes": rss_bytes(self.node.pid),
+            "process_peak_rss_bytes": peak_rss_bytes(self.node.pid),
+            "conditions": self.conditions(f"mempool-full-{profile}-complete"),
+            "receipts": {"P": self.receipt_map()["P"]},
+            "scope_note": ("Measured at the default 300,000,000-byte outer limit; no extrapolation."
+                           if reached_outer else
+                           "PARTIAL: the fill deadline expired before classical outer-limit trimming; no full-pool extrapolation."),
+        }
+        self.results["mempool_full"].append(row)
+        self.log("MEMPOOL-FULL " + json.dumps(row, sort_keys=True))
+        peers = self.rpc("getpeerinfo")
+        self.check("full phase ends with loopback measurement peers only",
+                   bool(peers) and all(peer["addr"].startswith("127.0.0.1:")
+                                       and peer.get("addrbind", "").startswith("127.0.0.1:")
+                                       for peer in peers), repr(peers))
         self.stop()
 
     def run_fees(self, profile):
@@ -1282,6 +1582,7 @@ class BlockMeasurement(CapMeasurement):
                                "block_receiver_delta": row.get("block_receiver_delta")}
                             for row in self.results["relay"]]
         summary["mempool"] = self.results["mempool"]
+        summary["mempool_full"] = self.results["mempool_full"]
         summary["fees"] = self.results["fees"]
         summary["receipts"] = self.results["receipts"]
         self.log("SUMMARY-JSON " + json.dumps(summary, sort_keys=True))
@@ -1316,6 +1617,8 @@ def main():
     parser.add_argument("--bench-iterations", type=int, default=10001)
     parser.add_argument("--bench-runs", type=int, default=3)
     parser.add_argument("--relay-runs", type=int, default=3)
+    parser.add_argument("--mempool-full-seconds", type=int, default=1500,
+                        help="per-profile fill budget; partial usage is reported explicitly at expiry")
     parser.add_argument("--allow-loaded", action="store_true",
                         help="measure under recorded concurrent load instead of waiting for load <= 1.5")
     args = parser.parse_args()
@@ -1370,6 +1673,8 @@ def main():
             measurement.run_release(args.profile, args.sync_runs)
         elif args.phase == "mempool":
             measurement.run_mempool(args.profile)
+        elif args.phase == "mempool-full":
+            measurement.run_mempool_full(args.profile, args.mempool_full_seconds)
         elif args.phase == "fees":
             measurement.run_fees(args.profile)
         elif args.phase == "sensitivity-sweep":

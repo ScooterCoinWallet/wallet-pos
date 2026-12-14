@@ -34,7 +34,7 @@ beta identity checks without changing the pre-opt-in suites' assertions:
 | Classical, protected-PQ and unprotected-PQ balances stay separate, and unprotected PQ value never enters the ordinary total. | `pq_optin_balances.py:main` | Both profiles; weight mode. |
 | PQ destinations are refused before ACTIVE; PQ-only spends never fall back to classical inputs. | `pq_optin_send.py:b4_refuse_pq_destination_before_active`, `pq_optin_send.py:b5_no_silent_classical_fallback` | Both profiles; weight mode. |
 | Touched GUI/RPC texts avoid security overclaims, Swedish translations are complete, and a supplied Qt test binary proves the opt-in GUI behaviour. | `pq_optin_gui.py:phrase_sweep`, `pq_optin_gui.py:translations`, `pq_optin_gui.py:qt_tests` | Both profiles; static checks always run, Qt checks require `PQ_QT_TEST`. |
-| Daemon/CLI beta identity and the real P2P version handshake match the beta. | `version_identity_test.py:VersionIdentityTest.run_test` | Both profiles; weight mode. |
+| Daemon/CLI beta identity and the real P2P version handshake match the beta; positional CLI `createwallet ... pq_enabled=true` creates an enabled wallet. | `version_identity_test.py:VersionIdentityTest.run_test` | Both profiles; weight mode. |
 
 Existing suites opt patched wallet nodes in through
 `pq_softfork_test.enable_pq_wallet`; their original check counts are unchanged.

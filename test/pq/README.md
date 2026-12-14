@@ -426,7 +426,9 @@ is still disabled by default.
 included in `--suite all`. The first four cover disabled-by-default refusals,
 explicit enabling with no fund movement, three-figure balances, PQ-only input
 selection, pre-ACTIVE destination refusal and Swedish GUI text. The identity
-check pins the beta CLI/RPC version and the real loopback P2P handshake.
+check pins the beta CLI/RPC version, verifies positional CLI conversion of
+`createwallet ... pq_enabled=true` and type-sensitive `null` conversion, and
+exercises the real loopback P2P handshake.
 
 The GUI suite always performs its static source and translation checks. Without
 a GUI test binary it prints a clear `SKIP` line for the Qt behaviour checks. To

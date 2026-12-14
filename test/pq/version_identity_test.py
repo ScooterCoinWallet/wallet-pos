@@ -67,6 +67,11 @@ class VersionIdentityTest(BitcoinTestFramework):
             "-onlynet=ipv4", "-listen=1", "-persistmempool=0",
         ]]
 
+    def import_deterministic_coinbase_privkeys(self):
+        # This identity-only test creates no coinbase transactions. The stock
+        # framework's Bitcoin-deterministic keys are not valid ScooterCoin WIFs.
+        self.log.info("Skipping unused deterministic coinbase key imports")
+
     def check_loopback_peers(self, when):
         peers = self.nodes[0].getpeerinfo()
         assert peers, "the synthetic P2P peer must be connected"
@@ -91,6 +96,22 @@ class VersionIdentityTest(BitcoinTestFramework):
         assert_equal(network["version"], 210000)
         assert_equal(network["subversion"], SUBVERSION)
         assert_equal(network["protocolversion"], 70015)
+
+        # Positional CLI arguments must convert the sixth createwallet parameter
+        # to JSON true, not leave it as a string for the RPC compatibility path.
+        created = self.nodes[0].cli.createwallet(
+            "cli-pq-enabled", False, False, "", True, True)
+        assert_equal(created["name"], "cli-pq-enabled")
+        wallet_info = self.nodes[0].cli("-rpcwallet=cli-pq-enabled").getwalletinfo()
+        assert_equal(wallet_info["pq_enabled"], True)
+        # JSON null selects the default false. Without the conversion entry the
+        # RPC receives the string "null" and rejects it, proving the conversion.
+        created_default = self.nodes[0].cli.createwallet(
+            "cli-pq-default", False, False, "", True, "null")
+        assert_equal(created_default["name"], "cli-pq-default")
+        default_info = self.nodes[0].cli("-rpcwallet=cli-pq-default").getwalletinfo()
+        assert_equal(default_info["pq_enabled"], False)
+        self.log.info("createwallet positional pq_enabled=true/null verified through scootercoin-cli")
 
         peer = self.nodes[0].add_p2p_connection(ScooterCoinP2PInterface())
         self.check_loopback_peers("start")

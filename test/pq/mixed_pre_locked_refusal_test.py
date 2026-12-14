@@ -41,10 +41,9 @@ def main():
                      ["refusal-u-U-U", "refusal-u-P-P"], wallet_paths=True,
                      raw_psbt_paths=True, mempool_output_and_spend=True, u_view_unchanged=True)
 
-    tip = mixed.rpc("P", "getbestblockhash")
-    for height, signal in ((112, True), (113, True), (114, True), (115, False)):
-        block = mixed.hand_built_pos(tip, "P", f"refusal-signal-{height}", signal=signal)
-        tip = block.hash
+    for height, node, kind, ordinal, signal in ((112, "P", "P", 2, True), (113, "P", "P", 2, True),
+                                                (114, "P", "P", 2, True), (115, "U", "U", 1, False)):
+        mixed.native_stake(node, kind, ordinal, f"refusal native staker at {height}", signal)
     mixed.deployment("LOCKED_IN refusal row", "locked_in")
     before = mixed.old_view("U")
     mixed.refusal_paths("U", own, external, payment=payment, pq_coin=coin)

@@ -144,6 +144,15 @@ AC_ARG_ENABLE([extended-functional-tests],
     [use_extended_functional_tests=$enableval],
     [use_extended_functional_tests=no])
 
+AC_ARG_ENABLE([pq-testnet-schedule],
+    AS_HELP_STRING([--enable-pq-testnet-schedule],[schedule the PQ ML-DSA deployment on testnet for isolated testing only (default no)]),
+    [enable_pq_testnet_schedule=$enableval],
+    [enable_pq_testnet_schedule=no])
+AS_CASE([$enable_pq_testnet_schedule],
+    [yes], [AC_DEFINE([ENABLE_PQ_TESTNET_SCHEDULE], [1], [Define to schedule PQ ML-DSA on testnet for isolated testing only])],
+    [no], [],
+    [AC_MSG_ERROR([--enable-pq-testnet-schedule accepts only yes or no])])
+
 AC_ARG_ENABLE([fuzz],
     AS_HELP_STRING([--enable-fuzz],
     [enable building of fuzz targets (default no). enabling this will disable all other targets]),
@@ -1776,6 +1785,7 @@ echo "  with upnp     = $use_upnp"
 echo "  use asm       = $use_asm"
 echo "  sanitizers    = $use_sanitizers"
 echo "  debug enabled = $enable_debug"
+echo "  PQ testnet schedule = $enable_pq_testnet_schedule"
 echo "  gprof enabled = $enable_gprof"
 echo "  werror        = $enable_werror"
 echo

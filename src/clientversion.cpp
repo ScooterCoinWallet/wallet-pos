@@ -17,7 +17,11 @@ const std::string CLIENT_NAME("Scootercoin");
 /**
  * Client version number
  */
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+#define CLIENT_VERSION_SUFFIX "-pqtestnetsched"
+#else
 #define CLIENT_VERSION_SUFFIX ""
+#endif
 
 
 /**
@@ -73,9 +77,10 @@ const std::string CLIENT_BUILD(
 #if CLIENT_VERSION_IS_RELEASE
     BUILD_DESC CLIENT_VERSION_SUFFIX
 #else
-    // A beta must not acquire a commit, timestamp or host-dependent suffix.
-    // This is identical in a checkout and in a git archive export.
-    BUILD_DESC_BETA1(CLIENT_VERSION_MAJOR, CLIENT_VERSION_MINOR, CLIENT_VERSION_REVISION)
+    // Apart from an explicit compile-time test marker, a beta must not acquire
+    // a commit, timestamp or host-dependent suffix. This is identical in a
+    // checkout and in a git archive export.
+    BUILD_DESC_BETA1(CLIENT_VERSION_MAJOR, CLIENT_VERSION_MINOR, CLIENT_VERSION_REVISION) CLIENT_VERSION_SUFFIX
 #endif
 );
 
@@ -110,6 +115,11 @@ std::string FormatSubVersion(const std::string& name, int nClientVersion, const 
 #if !CLIENT_VERSION_IS_RELEASE
     if (nClientVersion == CLIENT_VERSION) {
         all_comments.insert(all_comments.begin(), "beta1");
+    }
+#endif
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+    if (nClientVersion == CLIENT_VERSION) {
+        all_comments.insert(all_comments.begin() + (all_comments.empty() ? 0 : 1), "pqtestnetsched");
     }
 #endif
     std::ostringstream ss;

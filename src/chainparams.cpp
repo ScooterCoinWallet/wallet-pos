@@ -229,9 +229,15 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
-        // The PQ deployment is never scheduled here (nTimeout 0). The profile set
-        // only matters if a future deployment activates it.
+        // The production testnet deployment remains unscheduled by default. The
+        // opt-in private-chain schedule starts at the testnet genesis timestamp
+        // and has no expiry, so an isolated chain can exercise every BIP9 state.
+#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 1596107187, Consensus::BIP9Deployment::NO_TIMEOUT};
+#else
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, 0};
+#endif
+        // The profile set only matters if a deployment activates it.
         consensus.pqEnabledProfiles = PqProfileMaskBit(PQ_PROFILE_ID_MLDSA65);
 
         // The best chain should have at least this much work.

@@ -29,7 +29,9 @@ constexpr const char* BETA_WARNING =
 void CheckMessageStart(const CChainParams& params, const std::array<unsigned char, 4>& expected)
 {
     const auto& actual = params.MessageStart();
-    BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), expected.begin(), expected.end());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        BOOST_CHECK_EQUAL(actual[i], expected[i]);
+    }
 }
 
 } // namespace

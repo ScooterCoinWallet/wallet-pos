@@ -35,6 +35,9 @@ def activate():
 
 def fund_pow_and_wallets():
     """Give both wallets mature classical coins and retain synthetic P2PK stake coins."""
+    for node in ("U", "P"):
+        rpc(node, "importprivkey", cap.synthetic_wif(), "synthetic-mixed-post", False)
+    rpc("U", "encryptwallet", PASSPHRASE)
     u_address = rpc("U", "getnewaddress", "synthetic-u-pow", "legacy")
     p_address = rpc("P", "getnewaddress", "synthetic-p-pow", "legacy")
     first = rpc("U", "generatetoaddress", 1, u_address)[0]
@@ -52,9 +55,6 @@ def fund_pow_and_wallets():
     base.stake_pool = list(cap.POW_COINS)
     require("mixed-post PoW prefix ends at the shared cutoff",
             rpc("U", "getblockcount") == 110 and rpc("P", "getblockcount") == 110)
-    for node in ("U", "P"):
-        rpc(node, "importprivkey", cap.synthetic_wif(), "synthetic-mixed-post", False)
-    rpc("U", "encryptwallet", PASSPHRASE)
     rpc("U", "settxfee", 0.0002)
     rpc("P", "settxfee", 0.0002)
     require("both old and new wallets hold mature synthetic coins",

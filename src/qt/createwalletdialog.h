@@ -27,6 +27,8 @@ public:
     bool isEncryptWalletChecked() const;
     bool isDisablePrivateKeysChecked() const;
     bool isMakeBlankWalletChecked() const;
+    //! PQ is opt-in per wallet: unchecked by default.
+    bool isPqEnabledChecked() const;
 
 private:
     Ui::CreateWalletDialog *ui;

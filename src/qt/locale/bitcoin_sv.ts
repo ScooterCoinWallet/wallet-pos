@@ -807,6 +807,22 @@ Försök igen.</translation>
         <source>Create</source>
         <translation>Skapa</translation>
     </message>
+    <message>
+        <source>Enable PQ (post-quantum) functions</source>
+        <translation>Aktivera PQ-funktioner (postkvant)</translation>
+    </message>
+    <message>
+        <source>Enable PQ (post-quantum witness) wallet functions for this wallet. PQ is off by default and is available on regtest only in this beta.</source>
+        <translation>Aktivera PQ-plånboksfunktioner (postkvant-witness) för den här plånboken. PQ är avaktiverat som standard och finns endast på regtest i den här betan.</translation>
+    </message>
+    <message>
+        <source>Leave this unchecked unless you need PQ. Enabling PQ creates no keys and moves no funds, but it cannot be undone: Scootercoin Core 0.20.1 and older refuse to open a PQ-enabled wallet, and going back to an older version is not safe for funds moved to the new PQ format. PQ keys are not covered by the HD seed, so back up the wallet after creating any PQ key.</source>
+        <translation>Lämna detta omarkerat om du inte behöver PQ. Att aktivera PQ skapar inga nycklar och flyttar inga medel, men det kan inte ångras: Scootercoin Core 0.20.1 och äldre vägrar öppna en PQ-aktiverad plånbok, och att gå tillbaka till en äldre version är inte säkert för medel som flyttats till det nya PQ-formatet. PQ-nycklar omfattas inte av HD-fröet, så säkerhetskopiera plånboken efter att du har skapat en PQ-nyckel.</translation>
+    </message>
+    <message>
+        <source>PQ wallet functions are only available on regtest in this beta.</source>
+        <translation>PQ-plånboksfunktioner finns endast på regtest i den här betan.</translation>
+    </message>
 </context>
 <context>
     <name>EditAddressDialog</name>
@@ -1401,6 +1417,38 @@ Försök igen.</translation>
     <message>
         <source>Current total balance in watch-only addresses</source>
         <translation>Aktuellt totalt saldo i granska-bara adresser</translation>
+    </message>
+    <message>
+        <source>PQ (post-quantum) balances</source>
+        <translation>PQ-saldon (postkvant)</translation>
+    </message>
+    <message>
+        <source>Classical:</source>
+        <translation>Klassiskt:</translation>
+    </message>
+    <message>
+        <source>PQ, protected by active consensus rules:</source>
+        <translation>PQ, skyddat av aktiva konsensusregler:</translation>
+    </message>
+    <message>
+        <source>PQ, NOT protected (anyone-can-spend):</source>
+        <translation>PQ, INTE skyddat (vem som helst kan spendera):</translation>
+    </message>
+    <message>
+        <source>Warning: PQ outputs that are not protected by active PQ consensus rules are anyone-can-spend at consensus level. Anyone can take them until the PQ deployment is ACTIVE, and permanently if the deployment fails. They are never included in the balances above.</source>
+        <translation>Varning: PQ-utdata som inte skyddas av aktiva PQ-konsensusregler kan spenderas av vem som helst på konsensusnivå. Vem som helst kan ta dem tills PQ-aktiveringen är AKTIV, och permanent om aktiveringen misslyckas. De ingår aldrig i saldona ovan.</translation>
+    </message>
+    <message>
+        <source>The balances above contain classical and protected PQ funds only. PQ sending, receiving and migration are available through RPC only in this beta.</source>
+        <translation>Saldona ovan innehåller endast klassiska och skyddade PQ-medel. Att skicka, ta emot och migrera PQ går endast via RPC i den här betan.</translation>
+    </message>
+    <message>
+        <source>PQ deployment: ACTIVE. PQ outputs are protected by active consensus rules.</source>
+        <translation>PQ-aktivering: AKTIV. PQ-utdata skyddas av aktiva konsensusregler.</translation>
+    </message>
+    <message>
+        <source>PQ deployment: NOT active. PQ outputs are not protected.</source>
+        <translation>PQ-aktivering: INTE aktiv. PQ-utdata är inte skyddade.</translation>
     </message>
 </context>
 <context>
@@ -2352,6 +2400,10 @@ Notera: Då avgiften beräknas per byte kommer en avgift på 50 satoshi tas ut f
     <message>
         <source>(no label)</source>
         <translation>(ingen etikett)</translation>
+    </message>
+    <message>
+        <source>Refused: the recipient is a PQ (post-quantum) address, but the PQ deployment is not ACTIVE on this chain (state: %1). Until it is ACTIVE, a PQ output is anyone-can-spend at consensus level, so anyone could take the funds. Nothing was sent.</source>
+        <translation>Nekad: mottagaren är en PQ-adress (postkvant), men PQ-aktiveringen är inte AKTIV på den här kedjan (tillstånd: %1). Tills den är AKTIV kan ett PQ-utdata spenderas av vem som helst på konsensusnivå, så vem som helst skulle kunna ta medlen. Inget skickades.</translation>
     </message>
 </context>
 <context>

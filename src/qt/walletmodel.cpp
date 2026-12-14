@@ -199,7 +199,13 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
             setAddress.insert(rcp.address);
             ++nAddresses;
 
-            CScript scriptPubKey = GetScriptForDestination(DecodeDestination(rcp.address.toStdString()));
+            const CTxDestination destination = DecodeDestination(rcp.address.toStdString());
+            // Refuse a PQ recipient before ACTIVE: such an output is
+            // anyone-can-spend at consensus level. Nothing is created.
+            if (m_wallet->isPqDestination(destination) && !m_wallet->pqOutputsAllowed()) {
+                return SendCoinsReturn(PqOutputNotActive);
+            }
+            CScript scriptPubKey = GetScriptForDestination(destination);
             CRecipient recipient = {scriptPubKey, rcp.amount, rcp.fSubtractFeeFromAmount};
             vecSend.push_back(recipient);
 

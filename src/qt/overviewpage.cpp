@@ -16,6 +16,9 @@
 #include <qt/walletmodel.h>
 
 #include <QAbstractItemDelegate>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QLabel>
 #include <QPainter>
 
 #define DECORATION_SIZE 54
@@ -139,6 +142,66 @@ OverviewPage::OverviewPage(const PlatformStyle *platformStyle, QWidget *parent) 
     showOutOfSyncWarning(true);
     connect(ui->labelWalletStatus, &QPushButton::clicked, this, &OverviewPage::handleOutOfSyncWarningClicks);
     connect(ui->labelTransactionsStatus, &QPushButton::clicked, this, &OverviewPage::handleOutOfSyncWarningClicks);
+
+    createPqBalances();
+}
+
+void OverviewPage::createPqBalances()
+{
+    m_pq_group = new QGroupBox(tr("PQ (post-quantum) balances"), this);
+    m_pq_group->setObjectName("groupPqBalances");
+    QGridLayout* grid = new QGridLayout(m_pq_group);
+
+    const auto add_row = [&](int row, const QString& caption, const QString& name) {
+        QLabel* text = new QLabel(caption, m_pq_group);
+        text->setWordWrap(true);
+        QLabel* value = new QLabel(m_pq_group);
+        value->setObjectName(name);
+        value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        grid->addWidget(text, row, 0);
+        grid->addWidget(value, row, 1);
+        return value;
+    };
+    m_pq_state = new QLabel(m_pq_group);
+    m_pq_state->setObjectName("labelPqState");
+    m_pq_state->setWordWrap(true);
+    grid->addWidget(m_pq_state, 0, 0, 1, 2);
+    m_pq_classical = add_row(1, tr("Classical:"), "labelPqClassical");
+    m_pq_protected = add_row(2, tr("PQ, protected by active consensus rules:"), "labelPqProtected");
+    m_pq_unprotected = add_row(3, tr("PQ, NOT protected (anyone-can-spend):"), "labelPqUnprotected");
+    m_pq_warning = new QLabel(m_pq_group);
+    m_pq_warning->setObjectName("labelPqWarning");
+    m_pq_warning->setWordWrap(true);
+    m_pq_warning->setStyleSheet("QLabel { color: red; font-weight: bold; }");
+    m_pq_warning->setText(tr("Warning: PQ outputs that are not protected by active PQ consensus rules are "
+                             "anyone-can-spend at consensus level. Anyone can take them until the PQ deployment is "
+                             "ACTIVE, and permanently if the deployment fails. They are never included in the "
+                             "balances above."));
+    grid->addWidget(m_pq_warning, 4, 0, 1, 2);
+    QLabel* note = new QLabel(tr("The balances above contain classical and protected PQ funds only. PQ sending, "
+                                 "receiving and migration are available through RPC only in this beta."), m_pq_group);
+    note->setObjectName("labelPqNote");
+    note->setWordWrap(true);
+    grid->addWidget(note, 5, 0, 1, 2);
+
+    // Directly below the ordinary balance frame.
+    ui->verticalLayout_2->insertWidget(1, m_pq_group);
+    m_pq_group->setVisible(false);
+}
+
+void OverviewPage::updatePqBalances(const interfaces::WalletBalances& balances, int unit)
+{
+    const bool show = balances.showPqFigures();
+    m_pq_group->setVisible(show);
+    if (!show) return;
+    m_pq_state->setText(balances.pq_active ?
+        tr("PQ deployment: ACTIVE. PQ outputs are protected by active consensus rules.") :
+        tr("PQ deployment: NOT active. PQ outputs are not protected."));
+    m_pq_classical->setText(BitcoinUnits::formatWithUnit(unit, balances.classicalTotal(), false, BitcoinUnits::separatorAlways));
+    m_pq_protected->setText(BitcoinUnits::formatWithUnit(unit, balances.pqProtectedTotal(), false, BitcoinUnits::separatorAlways));
+    m_pq_unprotected->setText(BitcoinUnits::formatWithUnit(unit, balances.pqUnprotectedTotal(), false, BitcoinUnits::separatorAlways));
+    m_pq_warning->setVisible(!balances.pq_active || balances.pqUnprotectedTotal() > 0);
 }
 
 void OverviewPage::handleTransactionClicked(const QModelIndex &index)
@@ -193,6 +256,7 @@ void OverviewPage::setBalance(const interfaces::WalletBalances& balances)
     ui->labelStake->setVisible(showStake || showWatchOnlyStake);
     ui->labelStakeText->setVisible(showStake || showWatchOnlyStake);
     ui->labelWatchStake->setVisible(!walletModel->wallet().privateKeysDisabled() && showWatchOnlyStake); // show watch-only stake balance
+    updatePqBalances(balances, unit);
 }
 
 // show/hide watch-only labels

@@ -17,6 +17,9 @@
 #include <util/system.h>
 #include <wallet/feebumper.h>
 #include <wallet/fees.h>
+#include <script/interpreter.h>
+#include <validation.h>
+#include <wallet/exposure.h>
 #include <wallet/ismine.h>
 #include <wallet/load.h>
 #include <wallet/rpcwallet.h>
@@ -368,6 +371,15 @@ public:
         result.stake = bal.m_mine_stake;
         result.stakeable = bal.m_mine_stakeable;
         result.immature_stakeable = bal.m_mine_immature_stakeable;
+        result.pq_enabled = m_wallet->IsPqEnabled();
+        result.pq_active = bal.m_pq_active;
+        result.pq_outputs = bal.m_pq_outputs;
+        result.pq_protected_balance = bal.m_pq_protected_trusted;
+        result.pq_protected_unconfirmed = bal.m_pq_protected_untrusted_pending;
+        result.pq_protected_immature = bal.m_pq_protected_immature;
+        result.pq_unprotected_balance = bal.m_pq_unprotected_trusted;
+        result.pq_unprotected_unconfirmed = bal.m_pq_unprotected_untrusted_pending;
+        result.pq_unprotected_immature = bal.m_pq_unprotected_immature;
         result.have_watch_only = haveWatchOnly();
         if (result.have_watch_only) {
             result.watch_only_balance = bal.m_watchonly_trusted;
@@ -468,6 +480,13 @@ public:
     bool hdEnabled() override { return m_wallet->IsHDEnabled(); }
     bool canGetAddresses() override { return m_wallet->CanGetAddresses(); }
     bool privateKeysDisabled() override { return m_wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS); }
+    bool isPqEnabled() override { return m_wallet->IsPqEnabled(); }
+    bool pqOutputsAllowed() override { return IsPqPolicyAllowed(); }
+    std::string pqDeploymentState() override { return PqDeploymentStateName(); }
+    bool isPqDestination(const CTxDestination& dest) override
+    {
+        return IsPqWitnessScript(GetScriptForDestination(dest));
+    }
     OutputType getDefaultAddressType() override { return m_wallet->m_default_address_type; }
     OutputType getDefaultChangeType() override { return m_wallet->m_default_change_type; }
     CAmount getDefaultMaxTxFee() override { return m_wallet->m_default_max_tx_fee; }

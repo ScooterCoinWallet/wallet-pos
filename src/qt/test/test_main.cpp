@@ -16,6 +16,7 @@
 
 #ifdef ENABLE_WALLET
 #include <qt/test/addressbooktests.h>
+#include <qt/test/pqoptintests.h>
 #include <qt/test/wallettests.h>
 #endif // ENABLE_WALLET
 
@@ -96,6 +97,10 @@ int main(int argc, char *argv[])
     }
     AddressBookTests test6(*node);
     if (QTest::qExec(&test6) != 0) {
+        fInvalid = true;
+    }
+    PqOptInTests test7(*node);
+    if (QTest::qExec(&test7) != 0) {
         fInvalid = true;
     }
 #endif

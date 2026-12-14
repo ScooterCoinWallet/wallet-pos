@@ -21,6 +21,8 @@ namespace Ui {
 }
 
 QT_BEGIN_NAMESPACE
+class QGroupBox;
+class QLabel;
 class QModelIndex;
 QT_END_NAMESPACE
 
@@ -52,6 +54,16 @@ private:
 
     TxViewDelegate *txdelegate;
     std::unique_ptr<TransactionFilterProxy> filter;
+
+    //! Three separate PQ figures, shown when the wallet enabled PQ or holds a PQ output.
+    QGroupBox* m_pq_group{nullptr};
+    QLabel* m_pq_state{nullptr};
+    QLabel* m_pq_classical{nullptr};
+    QLabel* m_pq_protected{nullptr};
+    QLabel* m_pq_unprotected{nullptr};
+    QLabel* m_pq_warning{nullptr};
+    void createPqBalances();
+    void updatePqBalances(const interfaces::WalletBalances& balances, int unit);
 
 private Q_SLOTS:
     void updateDisplayUnit();

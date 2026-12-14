@@ -254,6 +254,18 @@ public:
     // Return whether private keys enabled.
     virtual bool privateKeysDisabled() = 0;
 
+    //! Return whether PQ wallet functions were explicitly enabled for this wallet.
+    virtual bool isPqEnabled() = 0;
+
+    //! Return whether a PQ output may be created now (PQ deployment ACTIVE for the next block).
+    virtual bool pqOutputsAllowed() = 0;
+
+    //! Return the PQ deployment state name at the tip ("defined", "started", "locked_in", "active", "failed").
+    virtual std::string pqDeploymentState() = 0;
+
+    //! Return whether a destination is a native PQ witness destination.
+    virtual bool isPqDestination(const CTxDestination& dest) = 0;
+
     // Get default address type.
     virtual OutputType getDefaultAddressType() = 0;
 
@@ -348,13 +360,38 @@ struct WalletBalances
     CAmount unconfirmed_watch_only_balance = 0;
     CAmount immature_watch_only_balance = 0;
     CAmount watch_only_stake = 0;
+    //! PQ split. balance/unconfirmed_balance/immature_balance never include
+    //! PQ outputs that are not protected by active PQ consensus rules; they do
+    //! include protected PQ outputs. The overview total is classicalTotal() + pqProtectedTotal().
+    bool pq_enabled = false;
+    bool pq_active = false;
+    int pq_outputs = 0;
+    CAmount pq_protected_balance = 0;
+    CAmount pq_protected_unconfirmed = 0;
+    CAmount pq_protected_immature = 0;
+    CAmount pq_unprotected_balance = 0;
+    CAmount pq_unprotected_unconfirmed = 0;
+    CAmount pq_unprotected_immature = 0;
+
+    CAmount classicalTotal() const
+    {
+        return balance + unconfirmed_balance + immature_balance + stake - pqProtectedTotal();
+    }
+    CAmount pqProtectedTotal() const { return pq_protected_balance + pq_protected_unconfirmed + pq_protected_immature; }
+    CAmount pqUnprotectedTotal() const { return pq_unprotected_balance + pq_unprotected_unconfirmed + pq_unprotected_immature; }
+    //! Whether the GUI must show the three separate PQ figures.
+    bool showPqFigures() const { return pq_enabled || pq_outputs > 0; }
 
     bool balanceChanged(const WalletBalances& prev) const
     {
         return balance != prev.balance || unconfirmed_balance != prev.unconfirmed_balance || immature_balance != prev.immature_balance || 
                stake != prev.stake || stakeable != prev.stakeable || immature_stakeable != prev.immature_stakeable ||
                watch_only_balance != prev.watch_only_balance || unconfirmed_watch_only_balance != prev.unconfirmed_watch_only_balance ||
-               immature_watch_only_balance != prev.immature_watch_only_balance || watch_only_stake != prev.watch_only_stake;
+               immature_watch_only_balance != prev.immature_watch_only_balance || watch_only_stake != prev.watch_only_stake ||
+               pq_enabled != prev.pq_enabled || pq_active != prev.pq_active || pq_outputs != prev.pq_outputs ||
+               pq_protected_balance != prev.pq_protected_balance || pq_protected_unconfirmed != prev.pq_protected_unconfirmed ||
+               pq_protected_immature != prev.pq_protected_immature || pq_unprotected_balance != prev.pq_unprotected_balance ||
+               pq_unprotected_unconfirmed != prev.pq_unprotected_unconfirmed || pq_unprotected_immature != prev.pq_unprotected_immature;
     }
 };
 

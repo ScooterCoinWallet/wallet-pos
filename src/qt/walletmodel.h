@@ -68,7 +68,8 @@ public:
         DuplicateAddress,
         TransactionCreationFailed, // Error returned when wallet is still locked
         AbsurdFee,
-        PaymentRequestExpired
+        PaymentRequestExpired,
+        PqOutputNotActive // A PQ recipient while the PQ deployment is not ACTIVE
     };
 
     enum EncryptionStatus

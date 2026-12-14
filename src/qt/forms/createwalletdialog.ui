@@ -7,7 +7,7 @@
     <x>0</x>
     <y>0</y>
     <width>364</width>
-    <height>185</height>
+    <height>330</height>
    </rect>
   </property>
   <property name="windowTitle">
@@ -17,7 +17,7 @@
    <property name="geometry">
     <rect>
      <x>10</x>
-     <y>140</y>
+     <y>285</y>
      <width>341</width>
      <height>32</height>
     </rect>
@@ -106,12 +106,51 @@
     <string>Make Blank Wallet</string>
    </property>
   </widget>
+  <widget class="QCheckBox" name="pq_enabled_checkbox">
+   <property name="geometry">
+    <rect>
+     <x>20</x>
+     <y>140</y>
+     <width>331</width>
+     <height>22</height>
+    </rect>
+   </property>
+   <property name="toolTip">
+    <string>Enable PQ (post-quantum witness) wallet functions for this wallet. PQ is off by default and is available on regtest only in this beta.</string>
+   </property>
+   <property name="text">
+    <string>Enable PQ (post-quantum) functions</string>
+   </property>
+   <property name="checked">
+    <bool>false</bool>
+   </property>
+  </widget>
+  <widget class="QLabel" name="pq_explanation_label">
+   <property name="geometry">
+    <rect>
+     <x>20</x>
+     <y>165</y>
+     <width>331</width>
+     <height>115</height>
+    </rect>
+   </property>
+   <property name="text">
+    <string>Leave this unchecked unless you need PQ. Enabling PQ creates no keys and moves no funds, but it cannot be undone: Scootercoin Core 0.20.1 and older refuse to open a PQ-enabled wallet, and going back to an older version is not safe for funds moved to the new PQ format. PQ keys are not covered by the HD seed, so back up the wallet after creating any PQ key.</string>
+   </property>
+   <property name="wordWrap">
+    <bool>true</bool>
+   </property>
+   <property name="alignment">
+    <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignTop</set>
+   </property>
+  </widget>
  </widget>
  <tabstops>
   <tabstop>wallet_name_line_edit</tabstop>
   <tabstop>encrypt_wallet_checkbox</tabstop>
   <tabstop>disable_privkeys_checkbox</tabstop>
   <tabstop>blank_wallet_checkbox</tabstop>
+  <tabstop>pq_enabled_checkbox</tabstop>
  </tabstops>
  <resources/>
  <connections>

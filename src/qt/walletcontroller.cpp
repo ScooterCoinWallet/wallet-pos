@@ -224,6 +224,10 @@ void CreateWalletActivity::createWallet()
     if (m_create_wallet_dialog->isMakeBlankWalletChecked()) {
         flags |= WALLET_FLAG_BLANK_WALLET;
     }
+    if (m_create_wallet_dialog->isPqEnabledChecked()) {
+        // Explicit per-wallet PQ opt-in; never set by default.
+        flags |= WALLET_FLAG_PQ_ENABLED;
+    }
 
     QTimer::singleShot(500, worker(), [this, name, flags] {
         WalletCreationStatus status;

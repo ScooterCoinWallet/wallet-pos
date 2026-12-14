@@ -9,6 +9,9 @@
 #include <qt/createwalletdialog.h>
 #include <qt/forms/ui_createwalletdialog.h>
 
+#include <chainparams.h>
+#include <chainparamsbase.h>
+
 #include <QPushButton>
 
 CreateWalletDialog::CreateWalletDialog(QWidget* parent) :
@@ -33,6 +36,19 @@ CreateWalletDialog::CreateWalletDialog(QWidget* parent) :
         if (!ui->disable_privkeys_checkbox->isEnabled()) {
             ui->disable_privkeys_checkbox->setChecked(false);
         }
+    });
+
+    // PQ needs private keys and, in this beta, the regtest chain. Keep the
+    // opt-in unchecked by default and unavailable where it cannot apply.
+    const bool pq_chain = Params().NetworkIDString() == CBaseChainParams::REGTEST;
+    ui->pq_enabled_checkbox->setChecked(false);
+    ui->pq_enabled_checkbox->setEnabled(pq_chain);
+    if (!pq_chain) {
+        ui->pq_enabled_checkbox->setToolTip(tr("PQ wallet functions are only available on regtest in this beta."));
+    }
+    connect(ui->disable_privkeys_checkbox, &QCheckBox::toggled, [this, pq_chain](bool checked) {
+        ui->pq_enabled_checkbox->setEnabled(pq_chain && !checked);
+        if (checked) ui->pq_enabled_checkbox->setChecked(false);
     });
 }
 
@@ -59,4 +75,9 @@ bool CreateWalletDialog::isDisablePrivateKeysChecked() const
 bool CreateWalletDialog::isMakeBlankWalletChecked() const
 {
     return ui->blank_wallet_checkbox->isChecked();
+}
+
+bool CreateWalletDialog::isPqEnabledChecked() const
+{
+    return ui->pq_enabled_checkbox->isEnabled() && ui->pq_enabled_checkbox->isChecked();
 }

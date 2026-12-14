@@ -609,6 +609,13 @@ void SendCoinsDialog::processSendCoinsReturn(const WalletModel::SendCoinsReturn 
         msgParams.first = tr("Payment request expired.");
         msgParams.second = CClientUIInterface::MSG_ERROR;
         break;
+    case WalletModel::PqOutputNotActive:
+        msgParams.first = tr("Refused: the recipient is a PQ (post-quantum) address, but the PQ deployment is not "
+                             "ACTIVE on this chain (state: %1). Until it is ACTIVE, a PQ output is anyone-can-spend "
+                             "at consensus level, so anyone could take the funds. Nothing was sent.")
+                              .arg(QString::fromStdString(model->wallet().pqDeploymentState()));
+        msgParams.second = CClientUIInterface::MSG_ERROR;
+        break;
     // included to prevent a compiler warning.
     case WalletModel::OK:
     default:

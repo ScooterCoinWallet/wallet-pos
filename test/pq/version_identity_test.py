@@ -30,7 +30,7 @@ WARNING_PARTS = (
 
 def interfaces():
     output = subprocess.check_output(["ip", "-o", "link", "show"], text=True)
-    return [line.split(": ", 1)[1] for line in output.splitlines()]
+    return [line.split(": ")[1] for line in output.splitlines()]
 
 
 def enter_isolated_namespace():

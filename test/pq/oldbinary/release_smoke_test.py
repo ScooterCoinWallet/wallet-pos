@@ -59,6 +59,7 @@ def same_tip(nodes, moment):
 
 
 def pq_spend():
+    oldbinary.enable_pq_wallet("P2", "release-smoke native wallet")
     created = rpc("P2", "getnewpqaddress")
     require("P2 creates the selected synthetic PQ profile", created["pq_profile"] == pq.PROFILE_NAME)
     funding_txid = rpc("P2", "sendtoaddress", created["address"], 2)

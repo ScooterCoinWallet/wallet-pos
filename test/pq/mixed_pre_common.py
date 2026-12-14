@@ -71,6 +71,9 @@ def stop(node):
     e2e.stop(node)
 
 
+enable_pq_wallet = oldbinary.enable_pq_wallet
+
+
 def running():
     return tuple(name for name, process in base.procs.items() if process.poll() is None)
 

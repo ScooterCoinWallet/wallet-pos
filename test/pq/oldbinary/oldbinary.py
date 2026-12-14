@@ -53,6 +53,22 @@ def receipt(role, binary, **extra):
     return row
 
 
+def enable_pq_wallet(node, moment):
+    """Idempotently opt in a P wallet, then prove the enabled state explicitly."""
+    if base.rpc(node, "getwalletinfo", quiet=True).get("pq_enabled") is not True:
+        try:
+            base.rpc(node, "enablepqwallet", "enable-pq-wallet", quiet=True)
+        except base.RPCError as error:
+            if "already enabled" not in error.message.lower():
+                raise
+    info = base.rpc(node, "getwalletinfo")
+    label = f"{moment}: {node} wallet is PQ-enabled before PQ operations"
+    base.check(label, info.get("pq_enabled") is True, repr(info.get("pq_enabled")))
+    if info.get("pq_enabled") is not True:
+        raise RuntimeError(label)
+    base.log(f"OPT-IN {moment}: {node} pq_enabled=true")
+
+
 def write_receipt(row):
     path = base.RUN / "receipts.jsonl"
     with path.open("a") as stream:

@@ -17,7 +17,7 @@ import pq_softfork_test as pq
 import pq_cap_test as cap
 import pq_e2e_test as e2e
 import oldbinary.oldbinary as oldbinary
-from mixed_pre_common import U_COMMIT, U_SHA256
+from mixed_pre_common import U_COMMIT, U_SHA256, enable_pq_wallet
 from test_framework.messages import (
     CBlock,
     COutPoint,

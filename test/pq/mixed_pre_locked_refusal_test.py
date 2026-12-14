@@ -8,6 +8,7 @@ import mixed_pre_common as mixed
 def main():
     mixed.reset()
     mixed.start("P", "P", 2, vbparams=mixed.VB_ALWAYS)
+    mixed.enable_pq_wallet("P", "STARTED and LOCKED_IN refusal setup")
     own = mixed.rpc("P", "getnewpqaddress")["address"]
     external = mixed.pre.pq_address(own[:own.rfind("1")], mixed.cap.PQ_SCRIPT)
     mixed.stop("P")
@@ -33,6 +34,7 @@ def main():
     coin, _ = mixed.fund_wallet_pq("U", "U", 1, own, "U-produced unprotected PQ output")
     mixed.deployment("STARTED refusal row", "started")
     before = mixed.old_view("U")
+    mixed.enable_pq_wallet("P", "STARTED activation refusal")
     mixed.refusal_paths("U", own, external, payment=payment, pq_coin=coin)
     mixed.hand_built_output_probe("U", external)
     mixed.require("U balances, mempool and tip are unchanged by STARTED refusal attempts",
@@ -46,6 +48,7 @@ def main():
         mixed.native_stake(node, kind, ordinal, f"refusal native staker at {height}", signal)
     mixed.deployment("LOCKED_IN refusal row", "locked_in")
     before = mixed.old_view("U")
+    mixed.enable_pq_wallet("P", "LOCKED_IN activation refusal")
     mixed.refusal_paths("U", own, external, payment=payment, pq_coin=coin)
     mixed.hand_built_output_probe("U", external)
     mixed.require("U balances, mempool and tip are unchanged by LOCKED_IN refusal attempts",

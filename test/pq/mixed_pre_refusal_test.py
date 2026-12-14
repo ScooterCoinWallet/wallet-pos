@@ -8,6 +8,7 @@ import mixed_pre_common as mixed
 def main():
     mixed.reset()
     mixed.start("P", "P", 2, vbparams=mixed.VB_ALWAYS)
+    mixed.enable_pq_wallet("P", "DEFINED refusal setup")
     own = mixed.rpc("P", "getnewpqaddress")["address"]
     external = mixed.pre.pq_address(own[:own.rfind("1")], mixed.cap.PQ_SCRIPT)
     mixed.stop("P")
@@ -39,6 +40,7 @@ def main():
                   and mixed.rpc("P", "getconnectioncount") == 0)
 
     before = mixed.old_view("R")
+    mixed.enable_pq_wallet("P", "DEFINED activation refusal")
     mixed.refusal_paths("R", own, external, payment=payment, pq_coin=coin)
     mixed.hand_built_output_probe("R", external)
     mixed.require("R balances, mempool and tip are unchanged by every P refusal attempt",

@@ -68,6 +68,7 @@ def fund_pow_and_wallets():
 
 
 def native_wallet_spend():
+    common.enable_pq_wallet("P", "post-ACTIVE native wallet")
     created = rpc("P", "getnewpqaddress")
     require("P creates the selected PQ profile after ACTIVE",
             created["pq_profile"] == pq.PROFILE_NAME)

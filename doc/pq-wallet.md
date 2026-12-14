@@ -16,6 +16,59 @@ For mempool classification and the two fee markets, see
 PQ staking remains forbidden. Do not put native or P2SH-wrapped PQ inputs or
 outputs in a coinstake, and do not use a PQ output as the stake prevout.
 
+## PQ is opt-in per wallet
+
+**PQ is off by default for every wallet.** A wallet only gets PQ functions when
+the user explicitly enables them for that wallet:
+
+- `enablepqwallet "enable-pq-wallet"` enables PQ for the loaded wallet. The
+  exact confirmation string is required; any other value is refused with
+  `RPC_INVALID_PARAMETER` (`-8`) and an explanation of the consequences. The
+  result is `{"pq_enabled": true, "already_enabled": <bool>, "warning": ...}`.
+- `createwallet <name> ... pq_enabled=true` (sixth positional argument, default
+  `false`) creates a wallet with PQ enabled. The command line also accepts the
+  literal strings `true` and `false`.
+- In the GUI, the *Create Wallet* dialog has an *Enable PQ (post-quantum)
+  functions* checkbox. It is unchecked by default, is unavailable when *Disable
+  Private Keys* is selected, and is shown with an explanation of the
+  consequences.
+
+In this beta, PQ can be enabled only on regtest; on other chains both RPCs fail
+with `PQ wallet functions are only available on regtest in this beta`. A wallet
+with private keys disabled cannot enable PQ.
+
+Enabling PQ creates no key, address, keypool entry or transaction, spends
+nothing and changes no existing output or balance. It only writes the
+persistent wallet flag `pq_enabled`, which survives restarts and backups.
+Starting this version on an existing wallet never enables PQ by itself.
+
+> **Consequence warning:** the `pq_enabled` flag is a *mandatory* wallet flag.
+> Scootercoin Core 0.20.1 and older versions refuse to open a PQ-enabled wallet
+> instead of loading it while silently ignoring its PQ keys and outputs. Do not
+> try to open a wallet with PQ keys in 0.20.1. Going back to an older version is
+> not safe for funds moved to the new PQ format: older versions cannot see or
+> spend PQ outputs. Enabling cannot be undone. Back up the wallet before
+> enabling PQ, and again after creating any PQ key. A wallet that never enabled
+> PQ does not carry the flag and remains loadable by 0.20.1.
+
+While PQ is disabled for a wallet, these functions refuse with `RPC_WALLET_ERROR`
+(`-4`) and a message that names how to enable PQ (`PQ is not enabled for this
+wallet. ...`): `getnewpqaddress`, `migratetopq` (also with `dry_run`),
+`spendpqoutput`, `importwallet` of a dump that contains PQ key records, and
+`pq_inputs` values other than `exclude` on `sendtoaddress`, `sendmany`,
+`fundrawtransaction` and `walletcreatefundedpsbt`. The wallet core enforces the
+same rule: no PQ key enters a wallet that did not enable PQ, and a transaction
+with `pq_inputs` other than `exclude` is refused. `planpqmigration` stays
+available because it is read-only and creates no key. Paying someone else's PQ
+address is an ordinary send and does not require the opt-in; it is subject to
+the activation refusal below.
+
+A wallet created by an earlier prototype build of this branch that already holds
+PQ keys, but has no `pq_enabled` flag, is treated as PQ-enabled so that its keys
+remain usable; loading it does not write the flag.
+
+`getwalletinfo` and `getbalances` report `pq_enabled`.
+
 ## 1. Activation safety and the explicit consensus warning
 
 The wallet and RPC transaction builders refuse to create a recognized native PQ
@@ -25,7 +78,12 @@ output until the PQ deployment is ACTIVE for the next block. The refusal is:
 Refusing to create a PQ output before the PQ deployment is ACTIVE: such an output is anyone-can-spend at consensus level
 ```
 
-Wallet paths return `RPC_WALLET_ERROR` (`-4`). Non-wallet raw-transaction
+Wallet paths return `RPC_WALLET_ERROR` (`-4`). The wallet send RPCs
+(`sendtoaddress`, `sendmany`, `fundrawtransaction`, `walletcreatefundedpsbt`)
+append the current deployment state and that nothing was created or sent, for
+example `... at consensus level. The PQ deployment state is started
+(pq_protection=unprotected), so no transaction was created or sent.`
+Non-wallet raw-transaction
 builders and `generatetoaddress`/`generatetodescriptor` return
 `RPC_INVALID_PARAMETER` (`-8`). The mempool independently rejects recognized PQ
 outputs and native or revealed wrapped PQ spends before ACTIVE with
@@ -76,12 +134,36 @@ coin-selection path.
 
 `getwalletinfo` additionally returns:
 
+- `pq_enabled`: whether PQ was enabled for this wallet;
+- `classical_balance` and `pq_protected_balance`: the trusted classical and the
+  trusted protected PQ balance; `balance` is their sum;
 - `pq_protection`: the state at the active tip;
 - `pq_unprotected_outputs`: the number of this wallet's unspent native or known
   wrapped PQ outputs while protection is not ACTIVE;
 - `pq_unprotected_amount`: their total amount;
 - `warnings`, when that count is nonzero: an anyone-can-spend warning, with an
   additional permanent-protection warning for `unprotected_permanent`.
+
+### Three separate balances
+
+The wallet keeps three figures apart and never folds PQ outputs that are not
+protected by active PQ consensus rules into an ordinary total. `getbalances`
+returns, in addition to `mine` (and `watchonly`):
+
+| Field | Meaning |
+|---|---|
+| `pq_enabled` | Whether PQ was enabled for this wallet. |
+| `pq_protection` | `active`, `unprotected` or `unprotected_permanent`, as above. |
+| `classical` | Classical (non-PQ) outputs: `trusted`, `untrusted_pending`, `immature`. |
+| `pq_protected` | PQ outputs protected by active PQ consensus rules (`pq_protection` `active`). |
+| `pq_unprotected` | PQ outputs that are not protected (`unprotected` or `unprotected_permanent`). They are anyone-can-spend at consensus level. |
+| `pq_warning` | Present when `pq_unprotected` is nonzero: the explicit consensus warning. |
+
+`mine` equals `classical` plus `pq_protected`, field by field. It never contains
+`pq_unprotected`; neither do `getbalance`, `getwalletinfo.balance`,
+`unconfirmed_balance`, `immature_balance` or the GUI totals. Because protection
+is a property of the chain state, the same PQ output moves from
+`pq_unprotected` to `pq_protected` when the deployment becomes ACTIVE.
 
 `planpqmigration` reports the same top-level `pq_protection` value and a Boolean
 `pq_active`. It is read-only and may be used to inspect a plan before ACTIVE;
@@ -395,34 +477,54 @@ structured result rather than hiding the partial state: `complete=false`,
 `Migration commit failed after N of M transactions:`. Inspect pending entries,
 back up the new keys and resolve the partial migration explicitly.
 
-## 6. GUI statement and remaining GUI risk
+## 6. GUI behaviour and what is still RPC-only
 
-**Only RPC exists for PQ wallet functions; the GUI has no PQ support and must
-not be used for PQ funds.** The PQ regtest builds use `--without-gui`, and no Qt
-PQ interface is implemented.
+The GUI now shows and refuses the following; everything else about PQ is
+RPC-only.
 
-The existing generic Qt balance code has no PQ/protection distinction. Static
-code inspection shows that its ordinary balance totals come from generic wallet
-credit, not from the PQ-aware `listunspent`/`getwalletinfo` protection summary.
-A future Qt build could therefore include an unprotected PQ output in an
-ordinary-looking balance even though that output is anyone-can-spend and is not
-spendable by the PQ-aware coin-selection path. Do not rely on a Qt balance or
-transaction display to assess PQ safety.
+**What the GUI shows**
 
-A minimal safe future GUI needs, before any PQ send control:
+- *Create Wallet* dialog: the unchecked-by-default *Enable PQ (post-quantum)
+  functions* checkbox with the consequence warning (see
+  [PQ is opt-in per wallet](#pq-is-opt-in-per-wallet)). It is unavailable on
+  chains other than regtest and for wallets with private keys disabled.
+- *Overview* page: when the wallet enabled PQ or holds any PQ output, a *PQ
+  (post-quantum) balances* box shows three labelled figures: *Classical*, *PQ,
+  protected by active consensus rules* and *PQ, NOT protected
+  (anyone-can-spend)*, together with the deployment state. While the deployment
+  is not ACTIVE, or whenever the unprotected figure is nonzero, the
+  anyone-can-spend warning is shown next to the figures. A wallet without PQ
+  shows no PQ box.
+- The ordinary *Available*, *Pending*, *Immature* and *Total* figures use the
+  same wallet balance as `getbalances.mine`. They contain classical and
+  protected PQ funds only and **never** PQ outputs that are not protected by
+  active PQ consensus rules. This fixes the folding that earlier builds had: the
+  generic Qt total used to include such outputs.
 
-1. separate classical, protected-PQ and unprotected-PQ balances, with no single
-   misleading total;
-2. the full `pq_protection` and anyone-can-spend warning wherever PQ outputs or
-   totals are displayed;
-3. explicit PQ input selection, PQ-lane fee display, fresh-PQ-change and backup
-   prompts, and full-versus-staking-only unlock handling;
-4. a guided migration wizard that presents key-complete groups, shared-output
-   deferral, stake opt-in, dry-run review, partial-commit recovery and mandatory
-   post-migration backup;
-5. a verified backup/restore flow that proves a restored-node spend.
+**What the GUI refuses**
 
-Until those exist, use only the documented RPC interfaces on isolated regtest.
+- *Send* dialog: a PQ recipient address while the PQ deployment is not ACTIVE
+  is refused before any transaction is built, with the message *Refused: the
+  recipient is a PQ (post-quantum) address, but the PQ deployment is not ACTIVE
+  on this chain (state: ...). ... Nothing was sent.* No transaction is created,
+  stored or broadcast.
+- The GUI send path always uses classical coin selection (`pq_inputs` is
+  `exclude`). It never spends PQ inputs and therefore never falls back from PQ
+  to classical signing.
+
+**Still RPC-only**
+
+Enabling PQ on an existing wallet (`enablepqwallet`), creating PQ addresses,
+receiving to PQ addresses, PQ input selection and PQ-only sends (`pq_inputs`),
+PQ-lane fee display, PQ change and backup prompts, guided migration
+(`planpqmigration`, `migratetopq`) and PQ key backup or restore checks. The GUI
+has no PQ send, receive or migration controls, and its transaction list has no
+PQ protection column. Use `listunspent`, `getbalances` and `listexposure` to
+inspect PQ outputs.
+
+All texts are in English with Swedish translations. They describe PQ outputs as
+*protected by active consensus rules* or *not protected*; no text claims that
+the chain, the wallet or older holdings resist quantum attacks.
 
 ## 7. Error reference
 
@@ -431,6 +533,11 @@ address, amount, funding and RPC type errors still apply.
 
 | Area | Error text |
 |---|---|
+| PQ disabled for the wallet | `PQ is not enabled for this wallet. PQ is opt-in per wallet and off by default: enable it explicitly with enablepqwallet ... Nothing was created or sent.` |
+| Wrong enable confirmation | `PQ was not enabled. To enable it, confirm explicitly with enablepqwallet "enable-pq-wallet". ...` |
+| PQ opt-in on another chain | `PQ wallet functions are only available on regtest in this beta` |
+| PQ opt-in without private keys | `PQ cannot be enabled for a wallet with private keys disabled` |
+| PQ-only spend cannot be funded | `Insufficient spendable PQ funds for a PQ-only spend (pq_inputs=only). Classical inputs are never used as a fallback, ... Nothing was sent.` |
 | Input option | `Invalid pq_inputs parameter: must be exclude, only or allow` |
 | Explicit PQ input while excluded | `Explicit PQ inputs require pq_inputs=only or pq_inputs=allow` |
 | Classical input in PQ-only mode | `pq_inputs=only does not permit classical inputs` |
@@ -521,6 +628,16 @@ one BDB-log-scan check and one residue check per BDB log file),
 group after consensus, cap, lanes, wallet and phase 0. Every file also accepts
 `run-01 --profile mldsa65|mldsa44` directly with the environment exported by
 `run.sh`.
+
+The opt-in, balance and send behaviour is covered by `src/test/test_bitcoin
+--run_test=pq_optin_tests`, the Qt test class `PqOptInTests` in
+`src/qt/test/test_bitcoin-qt` (run headless with `QT_QPA_PLATFORM=offscreen`)
+and four node-level files run with the same environment as `run.sh`:
+`pq_optin_wallet.py` (opt-in and no fund movement), `pq_optin_send.py`
+(pre-ACTIVE PQ destination refusal and no silent classical fallback),
+`pq_optin_balances.py` (three balances) and `pq_optin_gui.py` (texts,
+translations and, with `PQ_QT_TEST`, the Qt behaviour). A suite that creates PQ
+keys must first enable PQ for every wallet it uses.
 
 Successful completion requires every check, RPC shutdown, loopback-only
 interface checks and zero leftover `scootercoind` processes. Logs and node

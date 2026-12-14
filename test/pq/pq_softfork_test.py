@@ -60,6 +60,18 @@ def set_profile(name):
 
 set_profile(os.environ.get("PQ_PROFILE", "mldsa65"))
 
+PQ_WALLET_CONFIRM = "enable-pq-wallet"
+
+
+def enable_pq_wallet(node):
+    """Explicitly opt a patched suite wallet into PQ without adding check-count changes."""
+    if rpc(node, "getwalletinfo", quiet=True).get("pq_enabled") is True:
+        return
+    result = rpc(node, "enablepqwallet", PQ_WALLET_CONFIRM, quiet=True)
+    if result.get("pq_enabled") is not True or rpc(node, "getwalletinfo", quiet=True).get("pq_enabled") is not True:
+        raise RuntimeError(f"{node} did not enable its PQ wallet flag")
+    log(f"OPT-IN {node}: enablepqwallet confirmation accepted; no key or transaction created")
+
 
 def daemon_for(kind):
     default = HERE / ("pq-scootercoind" if kind == "P" else "base-scootercoind")

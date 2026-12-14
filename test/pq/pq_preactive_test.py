@@ -98,6 +98,8 @@ def start(node, kind, port, vbparams=None, backup=None):
             return False
 
     require(f"{node} wallet RPC ready", base.wait_for("wallet RPC", ready, laps=200, pause=0.25))
+    if kind == "P":
+        pq.enable_pq_wallet(node)
 
 
 def stop(node):

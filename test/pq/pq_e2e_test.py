@@ -103,6 +103,8 @@ def start(node, kind, ordinal, vbparams=VB, staking=False, restart=False, backup
             return False
 
     require(f"{node} wallet RPC ready", base.wait_for(f"{node} RPC", ready, laps=240, pause=0.25))
+    if kind == "P":
+        pq.enable_pq_wallet(node)
     if kind == "P" and vbparams != VB_ALWAYS:
         info = rpc(node, "getblockchaininfo")["softforks"]["pqmldsa"]
         require(f"{node} uses default weight cap", info["pq_cap"]["mode"] == "weight"

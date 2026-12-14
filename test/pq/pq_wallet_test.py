@@ -65,6 +65,8 @@ def start(node, kind, port, staking=False, backup=None, profile=None):
             return False
 
     require(f"{node} getwalletinfo exit=0", base.wait_for("wallet RPC", ready, laps=160, pause=0.25))
+    if kind == "P":
+        pq.enable_pq_wallet(node)
 
 
 def cli(node, method, *args, expected=0, fields=()):

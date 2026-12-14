@@ -104,14 +104,15 @@ each regtest datadir, so keep the fresh, separate workdirs shown above when
 changing profiles. Reusing an existing datadir with another profile requires
 `-reindex`; see `doc/pq-regtest-build.md` for the lock error and limitations.
 `--suite all` runs consensus, the cap suite, all four lane files, wallet, all
-six phase-0 suites, all four PQ-wallet suites and the three readiness suites
-sequentially for the selected profile and cap mode. The cap mode is `weight`
-unless `--cap count` is supplied; count mode additionally runs the staker-retry
-test after the cap suite. Use `--suite consensus`, `--suite cap`, `--suite
-lanes`, `--suite wallet`, `--suite fas0`, `--suite pqwallet` or `--suite
-readiness` for one group. The end-to-end and spam readiness suites require
-weight mode, so use the default weight mode for `--suite readiness` and
-`--suite all`; run the cap and lane groups separately for count mode.
+six phase-0 suites, all four PQ-wallet suites, the five beta opt-in/identity
+checks and the three readiness suites sequentially for the selected profile and
+cap mode. The cap mode is `weight` unless `--cap count` is supplied; count mode
+additionally runs the staker-retry test after the cap suite. Use `--suite
+consensus`, `--suite cap`, `--suite lanes`, `--suite wallet`, `--suite fas0`,
+`--suite pqwallet`, `--suite beta` or `--suite readiness` for one group. The
+end-to-end and spam readiness suites require weight mode, so use the default
+weight mode for `--suite readiness` and `--suite all`; run the cap and lane
+groups separately for count mode.
 `--workdir` must not already exist. CLI paths
 default to `scootercoin-cli` beside each daemon;
 `--u-cli` and `--p-cli` override them. `--build-dir` defaults to `test/pq/build`.
@@ -409,6 +410,40 @@ suites are weight-mode only; the staker-mix suite also supports `--cap count`.
 `PQ_SPAM_ROUNDS` can reduce the spam run for diagnosis, but acceptance requires
 its default of 30 rounds. The full acceptance-item-to-test map is in
 [ACCEPTANCE.md](ACCEPTANCE.md).
+
+## Beta opt-in and identity coverage
+
+PQ wallet functions are an explicit per-wallet opt-in. Existing suites that
+create PQ keys call the shared `pq_softfork_test.enable_pq_wallet` helper when a
+patched wallet node starts. The helper uses the exact `enablepqwallet`
+confirmation and is idempotent across restarts and enabled backup restores. It
+adds no assertions, so the pre-opt-in suite check counts remain unchanged. The
+dedicated opt-in suites retain their own harness and prove that a fresh wallet
+is still disabled by default.
+
+`--suite beta` runs `pq_optin_wallet.py`, `pq_optin_send.py`,
+`pq_optin_balances.py`, `pq_optin_gui.py` and `version_identity_test.py`, and is
+included in `--suite all`. The first four cover disabled-by-default refusals,
+explicit enabling with no fund movement, three-figure balances, PQ-only input
+selection, pre-ACTIVE destination refusal and Swedish GUI text. The identity
+check pins the beta CLI/RPC version and the real loopback P2P handshake.
+
+The GUI suite always performs its static source and translation checks. Without
+a GUI test binary it prints a clear `SKIP` line for the Qt behaviour checks. To
+include those checks, build `src/qt/test/test_bitcoin-qt` with `--with-gui=qt5`
+and `--enable-tests`, then set its absolute path before invoking `run.sh`:
+
+```bash
+export PQ_QT_TEST="$P_SOURCE/src/qt/test/test_bitcoin-qt"
+timeout 900 "$P_SOURCE/test/pq/run.sh" \
+    --u "$PQ_WORK/bin/U/scootercoind" --p "$PQ_WORK/bin/P/scootercoind" \
+    --suite beta --profile mldsa65 --build-dir "$PQ_WORK/harness" \
+    --workdir "$PQ_WORK/beta-65-gui"
+```
+
+The Qt test runs with `QT_QPA_PLATFORM=offscreen`; no window is opened. The
+version/identity framework datadir and log are retained under
+`WORKDIR/beta_version_identity` for inspection.
 
 ## Isolation
 

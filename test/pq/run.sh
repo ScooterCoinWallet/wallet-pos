@@ -29,7 +29,7 @@ verify_bench=${PQ_VERIFY_BENCH:-}
 usage() {
     cat >&2 <<'EOF'
 usage: run.sh --u U_DAEMON --p P_DAEMON --workdir FRESH_DIR
-              [--suite consensus|cap|lanes|wallet|fas0|pqwallet|readiness|mixed-pre|mixed-post|mixed|all] [--profile mldsa65|mldsa44]
+              [--suite consensus|cap|lanes|wallet|fas0|pqwallet|beta|readiness|mixed-pre|mixed-post|mixed|all] [--profile mldsa65|mldsa44]
               [--old R_DAEMON_WRAPPER] [--old-cli R_CLI_WRAPPER]
               [--cap weight|count] [--cap-weight WU] [--cap-count N]
               [--cap-window Y] [--cap-window-max X]
@@ -65,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n $u_daemon && -n $p_daemon && -n $workdir ]] || usage
-[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == pqwallet || $suite == readiness || $suite == mixed-pre || $suite == mixed-post || $suite == mixed || $suite == all ]] || usage
+[[ $suite == consensus || $suite == cap || $suite == lanes || $suite == wallet || $suite == fas0 || $suite == pqwallet || $suite == beta || $suite == readiness || $suite == mixed-pre || $suite == mixed-post || $suite == mixed || $suite == all ]] || usage
 if [[ $suite == mixed-pre || $suite == mixed-post || $suite == mixed ]]; then
     [[ -n $old_daemon ]] || { echo "mixed suites require --old R_DAEMON_WRAPPER" >&2; usage; }
     [[ $p_source_commit =~ ^[0-9a-f]{40}$ ]] || { echo "mixed receipts require PQ_P_SOURCE_COMMIT" >&2; exit 2; }
@@ -186,6 +186,27 @@ run_suite() {
     return "$suite_status"
 }
 
+run_version_identity() {
+    local suite_dir=$workdir/beta_version_identity suite_status=0 config_file run_dir
+    mkdir -m 700 -- "$suite_dir"
+    mkdir -m 700 -- "$suite_dir/run"
+    config_file=$suite_dir/config.ini
+    run_dir=$suite_dir/run/run-01
+    printf '[environment]\nBUILDDIR=%s\nEXEEXT=\nRPCAUTH=\n' "$(cd "$here/../.." && pwd)" >"$config_file"
+    echo "== PQ suite: beta_version_identity profile=$profile cap=$cap =="
+    BITCOIND=$p_daemon BITCOINCLI=$p_cli PQ_WORKDIR=$suite_dir \
+        python3 -B -u "$here/version_identity_test.py" --configfile="$config_file" \
+        --tmpdir="$run_dir" --nocleanup >"$suite_dir/version-identity.log" 2>&1 || suite_status=$?
+    echo "version_identity_test.py exit=$suite_status; log=$suite_dir/version-identity.log"
+    if [[ $suite_status != 0 ]]; then
+        tail -40 "$suite_dir/version-identity.log"
+    fi
+    check_interfaces "after beta_version_identity" || suite_status=1
+    check_daemons "after beta_version_identity" || suite_status=1
+    check_wine "after beta_version_identity" || suite_status=1
+    return "$suite_status"
+}
+
 run_mixed_group() {
     local group=$1 test found=0 test_name
     for test in "$here"/mixed_${group}_*_test.py; do
@@ -232,6 +253,16 @@ if [[ $suite == pqwallet || $suite == all ]]; then
     run_suite pqwallet_preactive pq_preactive_test.py || status=$?
     run_suite pqwallet_spend pq_wallet_spend_test.py || status=$?
     run_suite pqwallet_migration pq_migration_test.py || status=$?
+fi
+if [[ $suite == beta || $suite == all ]]; then
+    run_suite beta_optin_wallet pq_optin_wallet.py || status=$?
+    run_suite beta_optin_send pq_optin_send.py || status=$?
+    run_suite beta_optin_balances pq_optin_balances.py || status=$?
+    if [[ -z ${PQ_QT_TEST:-} ]]; then
+        echo "SKIP beta_optin_gui Qt behaviour: set PQ_QT_TEST to a GUI build's src/qt/test/test_bitcoin-qt"
+    fi
+    run_suite beta_optin_gui pq_optin_gui.py || status=$?
+    run_version_identity || status=$?
 fi
 if [[ $suite == readiness || $suite == all ]]; then
     run_suite readiness_e2e pq_e2e_test.py || status=$?

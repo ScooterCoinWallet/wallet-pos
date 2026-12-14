@@ -23,6 +23,25 @@ sustained-spam scenarios intentionally fix that mode.
 | 7. Reorg across activation and fresh sync from genesis reproduce UTXO state, deployment status, cap accounting and mempool correctly. | **Carried.** The scenarios compare snapshots and independently recounted branches on original, fresh and reindexed nodes, including disconnected side history and reactivation. The activation boundary is derived from RPC status rather than a hard-coded height; cap and deployment marker changes fail closed unless an explicit reindex rebuilds the chain and marker. | `pq_e2e_test.py:main`, `pq_e2e_test.py:compare_snapshots`, `pq_e2e_test.py:recount_branch`, `pq_softfork_test.py:activation_boundary_case`, `pq_cap_test.py:reorg_across_activation`, `pq_cap_test.py:fresh_sync_and_final`, `pq_cap_test.py:cap_marker_case`, `pq_lane_mempool_test.py:reorg_restore_case`, `pq_lane_mempool_test.py:reorg_bypass_fee_case` | Both profiles; end-to-end and activation boundary are weight-only; cap and lane scenarios run in weight and count modes. |
 | 8. Measure 1/2/4/8-input ML-DSA-44/65 transactions to verify or replace the formulas, and prove encrypted backup/restore with mixed migration. | **Partly carried.** The suites measure and log the 1/2/4/8-input matrix, independently compare single-spend serialization with RPC, migrate multiple exposure classes, and restore an encrypted wallet on a fresh node before spending. PSBT coverage also proves that a hash-matching full transaction for another wallet's PQ coin cannot make P sign without its own usable key. The closed-form W(k) comparison is evidence analysis rather than a test assertion for every row. CPU, full-block and sync timing are separate measurements, not claimed by this item's functional runs. | `pq_wallet_spend_test.py:main`, `pq_softfork_test.py:measure`, `pq_e2e_test.py:main`, `pq_e2e_test.py:wallet_spend`, `pq_wallet_keystore_test.py:start_restored`, `pq_migration_test.py:main` | Both profiles; weight mode. |
 
+## Beta opt-in and identity coverage
+
+The `beta` group (also included in `all`) adds explicit per-wallet opt-in and
+beta identity checks without changing the pre-opt-in suites' assertions:
+
+| Behaviour | Suites and test functions | Profile and cap mode |
+|---|---|---|
+| PQ is disabled by default; the exact confirmation enables it without moving funds or creating a key/transaction; the choice persists across restart and older binaries refuse an enabled wallet. | `pq_optin_wallet.py:main`, `pq_optin_wallet.py:old_wallet_phase` | Both profiles; weight mode. |
+| Classical, protected-PQ and unprotected-PQ balances stay separate, and unprotected PQ value never enters the ordinary total. | `pq_optin_balances.py:main` | Both profiles; weight mode. |
+| PQ destinations are refused before ACTIVE; PQ-only spends never fall back to classical inputs. | `pq_optin_send.py:b4_refuse_pq_destination_before_active`, `pq_optin_send.py:b5_no_silent_classical_fallback` | Both profiles; weight mode. |
+| Touched GUI/RPC texts avoid security overclaims, Swedish translations are complete, and a supplied Qt test binary proves the opt-in GUI behaviour. | `pq_optin_gui.py:phrase_sweep`, `pq_optin_gui.py:translations`, `pq_optin_gui.py:qt_tests` | Both profiles; static checks always run, Qt checks require `PQ_QT_TEST`. |
+| Daemon/CLI beta identity and the real P2P version handshake match the beta. | `version_identity_test.py:VersionIdentityTest.run_test` | Both profiles; weight mode. |
+
+Existing suites opt patched wallet nodes in through
+`pq_softfork_test.enable_pq_wallet`; their original check counts are unchanged.
+The dedicated opt-in suites use their own harness so disabled-by-default remains
+covered. Removing the shared opt-in makes the existing PQ-key suites fail at the
+wallet's explicit opt-in refusal, while restoring it returns them to green.
+
 ## Open operator decision: production deployment window and threshold
 
 Regtest deliberately uses a four-block PQ confirmation window with a three-block

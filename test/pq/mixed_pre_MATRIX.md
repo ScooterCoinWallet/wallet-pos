@@ -71,7 +71,8 @@ records are written to `receipts.jsonl`; row outcomes and state snapshots are in
 
 | Rule | Build-copy-only mutation | Measured red and restored-green result |
 |---|---|---|
-| Pre-ACTIVE wallet key-creation refusal | Remove the `getnewpqaddress` activation guard | **PROVEN.** Red `191/193` in STARTED and LOCKED_IN; restored `193/193` |
+| Pre-ACTIVE wallet key-creation refusal | Remove the `getnewpqaddress` activation guard in a private final-P build copy | **PROVEN on a PQ-enabled wallet.** Red `87/88`: key creation unexpectedly succeeds in DEFINED; restored binary is byte-identical to its control and green `88/88`. Earlier STARTED/LOCKED_IN proof was red `191/193`, restored `193/193` |
+| Fixture really enables the wallet | Remove the DEFINED setup's `enable_pq_wallet` call | **PROVEN.** Red `4/4`, exit 1 with the explicit `enablepqwallet` opt-in error; restored `88/88` |
 | Pre-ACTIVE mempool output refusal | Disable the `HasPqOutput` pre-ACTIVE rejection | **PROVEN.** Red `63/64`: P admits the reloaded PQ payment; restored `193/193` |
 | Exact activation boundary | Treat LOCKED_IN as ACTIVE in P's PQ script/policy activation helper | **PROVEN.** Red `40/41`: U accepts the unsigned-spend block, P stays on the parent, and the common-tip check fails; restored `51/51` |
 | R receipt provenance | Supply P as the R launcher | **PROVEN.** The receipt check rejects the substituted launcher before the transaction row; restored `48/48` |
@@ -80,14 +81,41 @@ Mutations are never committed. Each source mutation requires a green control,
 a touched fresh-object rebuild, a red result, then source restoration, rebuild
 and a green rerun. The harness-only R substitution likewise uses a fresh run.
 
-## WP3b final-P rerun
+## WP3b final-P rerun (historical)
 
 With final P, the completed pre-ACTIVE suites were green in both profiles:
 boundary 51/51, stake 159/159, sync 134/134 and transactions 48/48. The two
-refusal suites each stopped at 4/4 when the new wallet correctly required its
-explicit `enablepqwallet` confirmation. Release smoke stopped at 56/56 and
-post-ACTIVE accept at 34/34 for the same fixture reason. The full `mixed`
-runner therefore exited 1 for each profile; these are not green replacements
-for the historical matrix above. No node disagreed on a valid chain before
-those RPC fixture stops. The final runner and count-cap results are recorded
-in [the post-ACTIVE matrix](mixed_post_MATRIX.md).
+refusal suites initially stopped at 4/4 when the new wallet correctly required
+its explicit `enablepqwallet` confirmation. Release smoke stopped at 56/56 and
+post-ACTIVE accept at 34/34 for the same fixture reason. Those were fixture
+stops, not chain splits. WP3c repaired the opt-in setup without changing any
+activation assertion; its complete replacement runs are recorded below and in
+[the post-ACTIVE matrix](mixed_post_MATRIX.md).
+
+## WP3c final-P opt-in completion
+
+PQ wallet RPCs require explicit per-wallet opt-in. The fixtures first inspect
+`getwalletinfo.pq_enabled`, call `enablepqwallet` only when needed, tolerate an
+already-enabled wallet, and explicitly check the enabled state before each
+activation-refusal set. Thus the refusals below are activation-rule results,
+not opt-in errors.
+
+| Final run | Profile and cap | Completed checks | `run.sh` exit |
+|---|---|---|---:|
+| `final-65-weight` | ML-DSA-65, weight | release smoke 69/69; boundary 51/51; STARTED/LOCKED_IN refusals 196/196; DEFINED refusals 88/88; stake 159/159; sync 134/134; transactions 48/48 | 0 |
+| `final-44-weight-rerun` | ML-DSA-44, weight | release smoke 69/69; boundary 51/51; STARTED/LOCKED_IN refusals 196/196; DEFINED refusals 88/88; stake 159/159; sync 134/134; transactions 48/48 | 0 |
+
+Both were complete `test/pq/run.sh --suite mixed` runs; their post-ACTIVE and
+count-cap results are in [the post-ACTIVE matrix](mixed_post_MATRIX.md). Every
+row receipt names final P `1ed29585869f13c6abbd5b62b9c0d68cb4936f0e9e9e75ae76b8b530607c077e`
+at `2142459d2d9d1a40ef63f70708d453141b59fbbc`, U
+`36e10dfe3f60cb66d1d79b1131b0faf6fdcbdb1bc82ece61c80e01e814603038`
+at `72f66387b9282aa4ef6c2e86eeeadcd1b2776445` where PoS is required, and
+released R `7250d76622fa7fad3fc1fac24acb1cde4933f3152a2d921ac78dc73cc60e5cbc`
+from ZIP `266ca41e262ae7929ec36eb7bf963071f606b775f1e1a0ca82d172cd23b65fd9`
+where the row stays at height 110 or below.
+
+An earlier ML-DSA-44 attempt stopped at 6/7 in the risk fixture when P began a
+clean shutdown before R's one-shot connection. The unchanged risk case passed
+82/82 in an isolated diagnostic, and the complete rerun above passed 82/82 and
+exited 0. No assertion was weakened; the failed attempt remains in the evidence.

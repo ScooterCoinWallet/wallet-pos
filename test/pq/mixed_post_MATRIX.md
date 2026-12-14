@@ -114,11 +114,11 @@ The final-P runs are `origin-65-weight`, `origin-44-weight`,
 `1ed29585869f13c6abbd5b62b9c0d68cb4936f0e9e9e75ae76b8b530607c077e`.
 The completed post-ACTIVE rows were green: invalid 99/99, reorg 106/106 and
 risk 82/82 in each weight-mode profile; count-cap was 57/57 in each profile.
-The accept row stopped at 34/34 with the new wallet's explicit
-`enablepqwallet` refusal, so neither full `mixed` runner is green yet. The same
-unrelated opt-in fixture gap stops release smoke and two pre-ACTIVE refusal
-cases. This is a test-fixture blocker, not a chain split or a hard-fork result;
-the historical green rows above are not represented as a green final-P rerun.
+The accept row initially stopped at 34/34 with the new wallet's explicit
+`enablepqwallet` refusal. The same fixture gap stopped release smoke and two
+pre-ACTIVE refusal cases. This was a test-fixture blocker, not a chain split or
+a hard-fork result. WP3c repaired the opt-in setup without changing the rule
+assertions; its complete replacement runs are recorded below.
 
 | Receipt rule | Build-copy-only substitution | Measured red and restored-green result |
 |---|---|---|
@@ -133,3 +133,26 @@ as proof. No substitution or test-only probe is committed here.
 
 No valid chain failed on the provenance-matched U in the completed rows, so the
 campaign stop rule did not trigger.
+
+## WP3c final-P opt-in completion
+
+PQ wallet RPCs require explicit per-wallet opt-in. The accept fixture checks
+`getwalletinfo.pq_enabled` and enables P only if needed before its first PQ
+operation; release smoke does the same for P2. Both are idempotent if shared
+startup helpers have already enabled the wallet. The pre-ACTIVE refusal fixtures
+additionally prove `pq_enabled=true` before asserting the activation reason.
+
+| Final run | Profile, cap and selection | Completed checks | `run.sh` exit |
+|---|---|---|---:|
+| `final-65-weight` | ML-DSA-65, weight, complete `mixed` | release smoke 69/69; accept 123/123; invalid 99/99; reorg 106/106; risk 82/82 | 0 |
+| `final-44-weight-rerun` | ML-DSA-44, weight, complete `mixed` | release smoke 69/69; accept 123/123; invalid 99/99; reorg 106/106; risk 82/82 | 0 |
+| `final-65-count` | ML-DSA-65, count, `PQ_MIXED_POST_CASE=cap` | cap 57/57 | 0 |
+| `final-44-count` | ML-DSA-44, count, `PQ_MIXED_POST_CASE=cap` | cap 57/57 | 0 |
+
+All final rows use the R, U and P identities and hashes pinned above. Receipts
+are written per row to `receipts.jsonl`; post-ACTIVE row summaries are in
+`mixed-post-rows.jsonl`. The two complete `mixed` runs also contain every green
+pre-ACTIVE case listed in [the pre-ACTIVE matrix](mixed_pre_MATRIX.md). One
+preceding ML-DSA-44 attempt had a transient 6/7 R-to-P connection failure after
+P began a clean shutdown. The unchanged isolated risk diagnostic passed 82/82,
+and the complete rerun above passed every case; no assertion was changed.

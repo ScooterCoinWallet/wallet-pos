@@ -31,6 +31,7 @@ VB_ALWAYS = "pqmldsa:-1:-1"
 U_COMMIT = "72f66387b9282aa4ef6c2e86eeeadcd1b2776445"
 U_SHA256 = "36e10dfe3f60cb66d1d79b1131b0faf6fdcbdb1bc82ece61c80e01e814603038"
 FEE = 100_000
+STAKING_PASSPHRASE = "synthetic-mixed-pre-staking-passphrase"
 DEPLOYMENT_ROWS = []
 MATRIX_ROWS = []
 
@@ -160,6 +161,9 @@ def build_pow(old, patched, target=110):
     for node in (old, patched):
         rpc(node, "importprivkey", cap.synthetic_wif(), "synthetic-mixed-pre-staker", False)
         rpc(node, "settxfee", 0.0002)
+        if base.NODES[node]["label"] != "R":
+            rpc(node, "encryptwallet", STAKING_PASSPHRASE)
+            rpc(node, "walletpassphrase", STAKING_PASSPHRASE, 3600)
     old_address = rpc(old, "getnewaddress", "synthetic-old-pow", "legacy")
     first, = rpc(old, "generatetoaddress", 1, old_address)
     agree(first)
@@ -252,6 +256,10 @@ def native_stake(node, kind, ordinal, label, expected_signal, raw_txs=(), vbpara
         connect(node, other)
     for raw in raw_txs:
         ensure_raw(node, raw)
+    # A freshly restarted encrypted wallet cannot stake until every candidate is
+    # queued. This mirrors pq_staker_mix_test's locked-then-unlocked fixture and
+    # prevents an empty first block from winning the race.
+    rpc(node, "walletpassphrase", STAKING_PASSPHRASE, 300, True)
     found = base.wait_for(f"{label} native PoS block",
                           lambda: rpc(node, "getblockcount", quiet=True) > height,
                           laps=240, pause=0.25)
@@ -270,9 +278,11 @@ def native_stake(node, kind, ordinal, label, expected_signal, raw_txs=(), vbpara
         require(f"{label}: native staker confirms {txid[:16]}",
                 txid in {tx["txid"] for tx in data["tx"]})
     prune_stakes(data)
+    rpc(node, "walletlock")
     agree(block_hash)
     stop(node)
     start(node, kind, ordinal, vbparams=vbparams, restart=True)
+    rpc(node, "walletpassphrase", STAKING_PASSPHRASE, 3600)
     for other in running():
         if other != node:
             connect(node, other)
@@ -346,7 +356,9 @@ def refusal_paths(old, own_address, external_address, payment=None, pq_coin=None
     pre.refuses("P", "walletcreatefundedpsbt", "walletcreatefundedpsbt", [], {own_address: 1}, code=-4)
     pre.refuses("P", "signrawtransactionwithwallet", "signrawtransactionwithwallet", raw_u, code=-4)
     pre.refuses("P", "walletprocesspsbt", "walletprocesspsbt", psbt_u, code=-4)
-    pre.refuses("P", "sweepkeyoutputs destination", "sweepkeyoutputs", plain, external_address,
+    classical = next(item for item in rpc("P", "listunspent", 1)
+                     if item.get("spendable") and not item.get("pq_protection"))
+    pre.refuses("P", "sweepkeyoutputs destination", "sweepkeyoutputs", classical["address"], external_address,
                 {"broadcast": False}, code=-4)
     pre.refuses("P", "migratetopq", "migratetopq", {"dry_run": True}, code=-4)
     if payment:
@@ -399,10 +411,16 @@ def refusal_paths(old, own_address, external_address, payment=None, pq_coin=None
         require("P sendrawtransaction refuses a hand-built PQ spend", refuses_send)
 
 
-def hand_built_output_probe(old):
-    coin = base.stake_pool.pop(0)
-    funding = base.make_tx([(coin[0], coin[1], pq.P2PK)],
-                           [(base.COIN, cap.PQ_SCRIPT), (coin[2] - base.COIN - FEE, pq.P2PK)])
+def hand_built_output_probe(old, external_address):
+    # Build and sign externally through the old wallet so both nodes start from
+    # a confirmed UTXO visible to their shared chain. Only P broadcasts nothing.
+    coin = next(item for item in rpc(old, "listunspent", 1) if item.get("spendable"))
+    raw = rpc(old, "createrawtransaction", [{"txid": coin["txid"], "vout": coin["vout"]}],
+              {external_address: 1})
+    funded = rpc(old, "fundrawtransaction", raw, {"feeRate": 0.0002})
+    signed = rpc(old, "signrawtransactionwithwallet", funded["hex"])
+    require("old wallet completely signs the external PQ-output probe", signed["complete"])
+    funding = e2e.tx_from_hex(signed["hex"])
     pre.expect_reason("P", "hand-built PQ output", funding, "pqmldsa-not-active")
     pre.expect_reason(old, "old policy control for PQ output", funding, "accepted")
     pre.refuses("P", "hand-built PQ output sender", "sendrawtransaction", ToHex(funding),

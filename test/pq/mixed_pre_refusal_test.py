@@ -35,7 +35,7 @@ def main():
     mixed.deployment("DEFINED refusal row at 110", "defined")
     before = mixed.old_view("R")
     mixed.refusal_paths("R", own, external, payment=payment, pq_coin=coin)
-    mixed.hand_built_output_probe("R")
+    mixed.hand_built_output_probe("R", external)
     mixed.require("R balances, mempool and tip are unchanged by every P refusal attempt",
                   mixed.old_view("R") == before, repr(mixed.old_view("R")))
     mixed.compare_snapshots("R", ("P",), "refusal-defined-110")

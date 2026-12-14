@@ -33,7 +33,7 @@ def main():
     mixed.deployment("STARTED refusal row", "started")
     before = mixed.old_view("U")
     mixed.refusal_paths("U", own, external, payment=payment, pq_coin=coin)
-    mixed.hand_built_output_probe("U")
+    mixed.hand_built_output_probe("U", external)
     mixed.require("U balances, mempool and tip are unchanged by STARTED refusal attempts",
                   mixed.old_view("U") == before, repr(mixed.old_view("U")))
     mixed.record_row("4b-all-preactive-refusals-started", "STARTED", ["U", "P"],
@@ -47,7 +47,7 @@ def main():
     mixed.deployment("LOCKED_IN refusal row", "locked_in")
     before = mixed.old_view("U")
     mixed.refusal_paths("U", own, external, payment=payment, pq_coin=coin)
-    mixed.hand_built_output_probe("U")
+    mixed.hand_built_output_probe("U", external)
     mixed.require("U balances, mempool and tip are unchanged by LOCKED_IN refusal attempts",
                   mixed.old_view("U") == before, repr(mixed.old_view("U")))
     mixed.compare_snapshots("U", ("P",), "refusal-locked-in-115")

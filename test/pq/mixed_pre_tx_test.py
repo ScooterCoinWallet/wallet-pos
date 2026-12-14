@@ -7,7 +7,7 @@ import mixed_pre_common as mixed
 
 def main():
     mixed.reset()
-    mixed.start("R", "R", 7)
+    mixed.start("R", "R", 11)
     mixed.start("P", "P", 2, vbparams=mixed.VB_DEFINED)
     mixed.connect("R", "P")
     mixed.pq.peers("start", ("R", "P"))

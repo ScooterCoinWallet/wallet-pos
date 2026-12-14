@@ -7,7 +7,7 @@ import mixed_pre_common as mixed
 
 def main():
     mixed.reset()
-    mixed.start("R1", "R", 7)
+    mixed.start("R1", "R", 8)
     mixed.start("P1", "P", 2, vbparams=mixed.VB_DEFINED)
     mixed.connect("R1", "P1")
     mixed.build_pow("R1", "P1")
@@ -16,7 +16,7 @@ def main():
     tip = mixed.rpc("P1", "getbestblockhash")
     # Only one released Windows node may use this job's Wine prefix at a time.
     mixed.stop("R1")
-    mixed.start("R2", "R", 8)
+    mixed.start("R2", "R", 9)
     mixed.connect("R2", "P1")
     mixed.agree(tip, ("R2", "P1"))
     mixed.start("P2", "P", 3, vbparams=mixed.VB_STARTED)
@@ -30,7 +30,7 @@ def main():
                      height=110, fresh_r_peer="P only", fresh_p_peer="R only")
 
     mixed.stop("R2")
-    mixed.start("R2", "R", 8, restart=True, extra_args=("-reindex-chainstate",))
+    mixed.start("R2", "R", 10, restart=True, extra_args=("-reindex-chainstate",))
     mixed.stop("P2")
     mixed.start("P2", "P", 3, vbparams=mixed.VB_STARTED, restart=True,
                 extra_args=("-reindex-chainstate",))

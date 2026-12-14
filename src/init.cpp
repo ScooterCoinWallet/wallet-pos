@@ -1304,6 +1304,8 @@ bool CheckPqProfileDatadir(const fs::path& datadir, uint32_t enabled_profiles, b
         valid = valid && static_cast<bool>(std::getline(file, line));
     }
     valid = valid && !std::getline(file, extra);
+    // Windows cannot replace the marker while this read stream is still open.
+    file.close();
 
     const auto marker_value = [](const std::string& line, const char* key, std::string& value) {
         const std::string prefix = strprintf("%s=", key);

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Start the released R daemon through the adjacent Wine wrapper.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+exec python3 -B "$here/wine_release.py" --daemon "$@"

@@ -119,6 +119,16 @@ The explicit `--oqs-harness` and `--verify-bench` options, and the equivalent
 `PQ_*` environment variables shown in `run.sh`, support other build layouts.
 `PQ_FUNCTIONAL_FRAMEWORK` overrides the default in-repo functional framework.
 
+## Released old-binary and mixed-node suites
+
+The optional R role runs the verified released Windows v0.20.1 daemon in a
+private, headless user-space Wine prefix. See [oldbinary/README.md](oldbinary/README.md)
+for asset verification, Wine setup, receipts and the stock-regtest PoS cutoff.
+Use `--old test/pq/oldbinary/scootercoind` with `--suite mixed-pre`,
+`--suite mixed-post` or `--suite mixed`; the latter also runs the R smoke test.
+These suites require `PQ_P_SOURCE_COMMIT` and are deliberately not part of
+`all`. Their receipts record exact binary and source identities.
+
 Expected successful output includes the 873-check consensus summary for the
 selected profile, a successful wallet summary from the profile-aware wallet
 suite, and zero leftover daemons after each suite and at exit. This example uses

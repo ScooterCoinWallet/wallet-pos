@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Run the released R CLI through the adjacent Wine wrapper.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+exec python3 -B "$here/wine_release.py" --cli "$@"

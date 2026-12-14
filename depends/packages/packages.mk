@@ -1,4 +1,7 @@
 packages:=boost openssl libevent liboqs
+ifeq ($(host_os),linux)
+packages:=boost openssl_linux libevent_linux liboqs
+endif
 ifeq ($(host_os),mingw32)
 packages:=boost openssl_windows libevent liboqs
 endif

@@ -138,6 +138,26 @@ The depends `config.site` supplies `with_liboqs` automatically, so these two
 configure commands need no explicit `--with-liboqs`. Outside depends, omitting
 that option still fails with the mandatory-prefix error shown above.
 
+The Linux `NO_QT=1` package set contains no Qt packages and generates a
+`config.site` that disables the GUI. It still builds OpenSSL because the daemon
+and CLI link libcrypto even without the GUI or BIP70. The Linux recipe uses the
+same verified OpenSSL 3.5.9 archive and SHA-256 as the Windows recipe, as a
+static, feature-minimized build. Linux also uses the verified libevent
+2.1.12 archive from the same local source directory. Its Boost 1.70 recipe
+defines `PTHREAD_STACK_MIN=16384` because glibc 2.34 and later no longer expose
+that value as a preprocessor constant.
+
+To build the Linux daemon, CLI, transaction and wallet tools plus
+`test_bitcoin`, use the following configure command after the depends build:
+
+```bash
+./autogen.sh
+CONFIG_SITE="$PQ_SOURCE/depends/x86_64-pc-linux-gnu/share/config.site" \
+    ./configure --prefix=/ --without-gui --enable-tests --disable-bench \
+    --disable-ccache --disable-maintainer-mode --disable-dependency-tracking
+make -j2
+```
+
 ### Configure-time liboqs validation
 
 `--with-liboqs=PREFIX` prepends `PREFIX/include` to the compiler include path so

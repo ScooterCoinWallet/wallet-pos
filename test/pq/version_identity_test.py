@@ -51,6 +51,13 @@ def daemon_count():
     return int(result.stdout.strip() or "0")
 
 
+class ScooterCoinP2PInterface(P2PInterface):
+    def peer_connect(self, dstaddr, dstport, *, net):
+        connect = super().peer_connect(dstaddr, dstport, net=net)
+        self.magic_bytes = b"\xf1\xed\x86\xc2"
+        return connect
+
+
 class VersionIdentityTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
@@ -85,7 +92,7 @@ class VersionIdentityTest(BitcoinTestFramework):
         assert_equal(network["subversion"], SUBVERSION)
         assert_equal(network["protocolversion"], 70015)
 
-        peer = self.nodes[0].add_p2p_connection(P2PInterface())
+        peer = self.nodes[0].add_p2p_connection(ScooterCoinP2PInterface())
         self.check_loopback_peers("start")
         version_message = peer.last_message["version"]
         assert_equal(version_message.nVersion, 70015)

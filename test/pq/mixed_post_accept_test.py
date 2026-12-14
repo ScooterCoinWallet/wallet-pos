@@ -20,8 +20,11 @@ PASSPHRASE = "synthetic-mixed-post-staking-passphrase"
 
 
 def mine(tag, transactions=(), signal=False):
+    tx_inputs = {(f"{vin.prevout.hash:064x}", vin.prevout.n)
+                 for tx in transactions for vin in tx.vin}
     base.stake_pool = [coin for coin in base.stake_pool
-                       if base.gettxout("P", coin[0], coin[1]) is not None]
+                       if coin[:2] not in tx_inputs
+                       and base.gettxout("P", coin[0], coin[1]) is not None]
     block = cap.accept(rpc("P", "getbestblockhash"), tag, transactions, signal=signal)
     log(f"ACCEPT-BLOCK tag={tag} height={block.height} hash={block.hash}")
     return block

@@ -17,6 +17,7 @@ import pq_softfork_test as pq
 import pq_cap_test as cap
 import pq_e2e_test as e2e
 import oldbinary.oldbinary as oldbinary
+from mixed_pre_common import U_COMMIT, U_SHA256
 from test_framework.messages import (
     CBlock,
     COutPoint,
@@ -35,7 +36,6 @@ base = pq.base
 rpc = base.rpc
 require = pq.require
 log = base.log
-U_SOURCE_COMMIT = "72f66387b9282aa4ef6c2e86eeeadcd1b2776445"
 CASES = {item.strip() for item in os.environ.get("PQ_MIXED_POST_CASE", "").split(",") if item.strip()}
 
 
@@ -74,15 +74,22 @@ def receipt(node, kind, row):
     require("mixed-post receipts carry a full P source commit",
             re.fullmatch(r"[0-9a-f]{40}", p_commit) is not None)
     if kind == "R":
-        item = oldbinary.receipt("R", os.environ["PQ_OLD_DAEMON"])
+        launcher = Path(os.environ["PQ_OLD_DAEMON"]).resolve()
+        require("mixed-post R launcher cannot be silently replaced by the P daemon",
+                launcher != pq.daemon_for("P")
+                and oldbinary.sha256(launcher) != oldbinary.sha256(pq.daemon_for("P")))
+        item = oldbinary.receipt("R", launcher)
+        item["launcher_sha256"] = oldbinary.sha256(launcher)
     else:
-        commit = U_SOURCE_COMMIT if kind == "U" else p_commit
+        commit = U_COMMIT if kind == "U" else p_commit
         item = oldbinary.receipt(node, pq.daemon_for(kind), source_commit=commit,
                                  profile=pq.PROFILE_NAME, cap=cap.CAP["mode"])
     item["matrix_row"] = row
     item["node"] = node
     item["node_kind"] = kind
     if kind == "U":
+        require("mixed-post U binary matches the WP1 provenance build",
+                item["binary_sha256"] == U_SHA256, item["binary_sha256"])
         item["provenance"] = "release plus regtest PoW cutoff only; WP1 object/archive provenance"
     oldbinary.write_receipt(item)
     return item

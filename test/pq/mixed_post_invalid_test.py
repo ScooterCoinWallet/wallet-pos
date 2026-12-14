@@ -38,8 +38,18 @@ def main():
     cap.start("P", "P", 2, cap.CAP)
     pq.add_peer("P", "U")
     pq.peers("start", ("U", "P"))
-    _, blocks = cap.fund_and_activate()
-    tip = blocks[120].hash
+    fund, blocks = cap.fund_and_activate()
+    # The smaller ML-DSA-44 profile needs more individual transactions to cross
+    # 400000 WU. Top up both forms so the fixture never depends on prior cases.
+    change = pq.outpoint(fund, 9100)
+    outputs = [(10_000_000, cap.PQ_SCRIPT)] * 120
+    outputs += [(10_000_000, cap.WRAPPED_SCRIPT)] * 120
+    outputs.append((change[2] - sum(value for value, _ in outputs) - cap.FEE, pq.P2PK))
+    topup = base.make_tx([(change[0], change[1], pq.P2PK)], outputs)
+    topup_block = cap.accept(blocks[120].hash, "invalid-matrix-pq-topup", (topup,))
+    cap.NATIVE.extend(pq.outpoint(topup, index) for index in range(120))
+    cap.WRAPPED.extend(pq.outpoint(topup, index) for index in range(120, 240))
+    tip = topup_block.hash
     executed = []
 
     if common.selected("signature"):

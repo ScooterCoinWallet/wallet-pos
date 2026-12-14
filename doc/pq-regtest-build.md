@@ -121,16 +121,16 @@ CONFIG_SITE="$PQ_SOURCE/depends/x86_64-w64-mingw32/share/config.site" \
 make -j2
 ```
 
-For Linux x86_64 daemon and CLI binaries, use `NO_QT=1` and the corresponding
-host prefix:
+For Linux x86_64 daemon, CLI, transaction and wallet tools plus `test_bitcoin`,
+use `NO_QT=1` and the corresponding host prefix:
 
 ```bash
 make -j2 -C depends HOST=x86_64-pc-linux-gnu NO_QT=1 \
     SOURCES_PATH="$PQ_WORK/depends-sources" BASE_CACHE="$PQ_WORK/depends-cache-linux"
 ./autogen.sh
 CONFIG_SITE="$PQ_SOURCE/depends/x86_64-pc-linux-gnu/share/config.site" \
-    ./configure --without-gui --disable-bench --disable-ccache \
-    --disable-maintainer-mode --disable-dependency-tracking
+    ./configure --prefix=/ --without-gui --enable-tests --disable-bench \
+    --disable-ccache --disable-maintainer-mode --disable-dependency-tracking
 make -j2
 ```
 
@@ -146,17 +146,6 @@ static, feature-minimized build. Linux also uses the verified libevent
 2.1.12 archive from the same local source directory. Its Boost 1.70 recipe
 defines `PTHREAD_STACK_MIN=16384` because glibc 2.34 and later no longer expose
 that value as a preprocessor constant.
-
-To build the Linux daemon, CLI, transaction and wallet tools plus
-`test_bitcoin`, use the following configure command after the depends build:
-
-```bash
-./autogen.sh
-CONFIG_SITE="$PQ_SOURCE/depends/x86_64-pc-linux-gnu/share/config.site" \
-    ./configure --prefix=/ --without-gui --enable-tests --disable-bench \
-    --disable-ccache --disable-maintainer-mode --disable-dependency-tracking
-make -j2
-```
 
 ### Configure-time liboqs validation
 

@@ -1,0 +1,121 @@
+# Ubuntu 20.04 focal x86_64 build environment.
+# The apt metadata is authenticated by Ubuntu's signed repository indexes.
+# Each downloaded archive is additionally checked against the exact hash below.
+base_name ubuntu-base-20.04.5-base-amd64.tar.gz
+base_url https://cdimage.ubuntu.com/ubuntu-base/releases/20.04/release/ubuntu-base-20.04.5-base-amd64.tar.gz
+base_sha256 60e216b60947653dc8989be3821380268315b99b2959c29882781541bfe5a426
+sums_url https://cdimage.ubuntu.com/ubuntu-base/releases/20.04/release/SHA256SUMS
+sums_sha256 0b5eb6463c5b3b83929e64785f19a656ead2a6db0d0e4edffea721f4c6d8dea4
+signature_url https://cdimage.ubuntu.com/ubuntu-base/releases/20.04/release/SHA256SUMS.gpg
+signature_sha256 80a44ced86fddad7dc62bbfe74ceeef22d3a4a3c229f2922fbeac845d957c9fa
+cdimage_key_url https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x843938DF228D22F7B3742BC0D94AA3F0EFE21092
+cdimage_key_sha256 337fa0013bb263aebcef98fa7b7af18e186d89565a5019f7295beb42ebee5290
+cdimage_key_fingerprint 843938DF228D22F7B3742BC0D94AA3F0EFE21092
+package autoconf 2.69-11.1 f554697f01a6267127ef20e6eae4e8ed983507c816475ac72dbb8be26d94c796 autoconf_2.69-11.1_all.deb
+package automake 1:1.16.1-4ubuntu6 a517394d9dce4a4cc734e45d5b9b5f17fe43d6682843f480b942426736d12050 automake_1%3a1.16.1-4ubuntu6_all.deb
+package autotools-dev 20180224.1 716a1922077df772dcd8d4e462e1c5a9570c48871cbee062c23ae348b3a08fa1 autotools-dev_20180224.1_all.deb
+package binutils-common 2.34-6ubuntu1.11 0a0dbd1ab3be5b81bf5cb3c5e4b542f4790d929696274e46e3fafa09bded3a26 binutils-common_2.34-6ubuntu1.11_amd64.deb
+package binutils-x86-64-linux-gnu 2.34-6ubuntu1.11 b9bebd3fe9fde588e181cdc53a0fc0d7f398e9c836b7cfeb3a27fab4cb92204f binutils-x86-64-linux-gnu_2.34-6ubuntu1.11_amd64.deb
+package binutils 2.34-6ubuntu1.11 c88b2acf09b27926756db846cdf16b0b44216a5c890dfcea319a11385fee3112 binutils_2.34-6ubuntu1.11_amd64.deb
+package bsdmainutils 11.1.2ubuntu3 5dcf61a0949d12ad900f62b684aaf429f278a7a418123c91e8839eeb363521e7 bsdmainutils_11.1.2ubuntu3_amd64.deb
+package build-essential 12.8ubuntu1.1 50be2bfb66a8ce034179c7d95e5f177cce714e897028e1f4cacb564997b1c9e6 build-essential_12.8ubuntu1.1_amd64.deb
+package cmake-data 3.16.3-1ubuntu1.20.04.1 c0f255c0330abd8be6ab8d6621ab7d052c74337ac09ec835f51ef2ef993aa557 cmake-data_3.16.3-1ubuntu1.20.04.1_all.deb
+package cmake 3.16.3-1ubuntu1.20.04.1 daccb01e9d01fbf9533fab486319653b9832a7be118b0e57f6b4362e0ad6f6de cmake_3.16.3-1ubuntu1.20.04.1_amd64.deb
+package cpp-9 9.4.0-1ubuntu1~20.04.2 ed10bd0ab893389c21622d01415991466e5b20a0c57732308884180ec1f0a6e8 cpp-9_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package cpp 4:9.3.0-1ubuntu2 6a29410b6f9a6f1f6b3fe93d0b994e56293126962950bb1c9bbf0a8909044b03 cpp_4%3a9.3.0-1ubuntu2_amd64.deb
+package dpkg-dev 1.19.7ubuntu3.2 90ae15545a0c3b8df1a1d7bfd970a975267a2031a6e1da1e8c9c32baf7680a53 dpkg-dev_1.19.7ubuntu3.2_all.deb
+package file 1:5.38-4 01e192c5bf0dd2a2f9ef8065c3c32a79caf61887d5c2a329723f2d8bbbc8b5a8 file_1%3a5.38-4_amd64.deb
+package g++-9 9.4.0-1ubuntu1~20.04.2 2c617ef6d7e1809ded44e5a6d0ea2410ec4ec793765b91e892b6acc9a12ddb3c g++-9_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package g++ 4:9.3.0-1ubuntu2 c613719f24d30e87ed196f27a324a6820032675759330772a1e6620c7662840e g++_4%3a9.3.0-1ubuntu2_amd64.deb
+package gcc-10-base 10.5.0-1ubuntu1~20.04 8fac06791057b1bba6178466e160bb3ec2a795297f10e88e34daf762572ed5c0 gcc-10-base_10.5.0-1ubuntu1~20.04_amd64.deb
+package gcc-9-base 9.4.0-1ubuntu1~20.04.2 7fb8300b83b99d2b65d8ccbf69119829789bc4204c450eb94cc6f666e3b4254e gcc-9-base_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package gcc-9 9.4.0-1ubuntu1~20.04.2 7b6f2e5aa58695b30a5e4d8e1c1e4f39bf5f7b28fc5db1609385e0630eac8c18 gcc-9_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package gcc 4:9.3.0-1ubuntu2 78ab6a8841c68300ba39992e8e33190371e133b3592c601ed3052d54e2ba59ea gcc_4%3a9.3.0-1ubuntu2_amd64.deb
+package libarchive13 3.4.0-2ubuntu1.5 d3cc315a7a3aaa417bc0518d2cd72da8009311449aed7f388045a6bcf398504f libarchive13_3.4.0-2ubuntu1.5_amd64.deb
+package libasan5 9.4.0-1ubuntu1~20.04.2 726990d770038654113040ea5234f27042ef4d61974181b1728c02b15daf9050 libasan5_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package libasn1-8-heimdal 7.7.0+dfsg-1ubuntu1.4 842ee340c571c45164352db09571462deaf7b3d909f8a8e7880e6919fc52a14e libasn1-8-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libatomic1 10.5.0-1ubuntu1~20.04 29b19adba1cb79b0cbf905ee21cc68d3a88eadcd56c39d1a0b29c5a523b60557 libatomic1_10.5.0-1ubuntu1~20.04_amd64.deb
+package libbinutils 2.34-6ubuntu1.11 ac8c221d97e0b2a38235475a2a5c9f6c06e86af14e52b9d16ef6a6cb0169e10f libbinutils_2.34-6ubuntu1.11_amd64.deb
+package libbrotli1 1.0.7-6ubuntu0.1 5b64add5ad40cc69ebb9bc663b7ec39c6ef0a3efb6c283ff8c8e4b84017ead74 libbrotli1_1.0.7-6ubuntu0.1_amd64.deb
+package libbsd0 0.10.0-1 4f668025fe923a372eb7fc368d6769fcfff6809233d48fd20fc072917cd82e60 libbsd0_0.10.0-1_amd64.deb
+package libc-dev-bin 2.31-0ubuntu9.18 fa27f5aaf9f954c706f4f5b8df599c8697f1cf413520abc56d4578dcb50db216 libc-dev-bin_2.31-0ubuntu9.18_amd64.deb
+package libc6-dev 2.31-0ubuntu9.18 11029900f2315b93ce487792ae1bf15f0927e5e50880c091e6a440b14d4e164a libc6-dev_2.31-0ubuntu9.18_amd64.deb
+package libc6 2.31-0ubuntu9.18 1b2281aac4935dfea1f89dfc19e445fdbb45303202af60679ccb8bf035f081a0 libc6_2.31-0ubuntu9.18_amd64.deb
+package libcc1-0 10.5.0-1ubuntu1~20.04 b9b31f671eb35a20235b4478f232c2939a41737d12660b3b38e340b82a25a9b3 libcc1-0_10.5.0-1ubuntu1~20.04_amd64.deb
+package libcrypt-dev 1:4.4.10-10ubuntu4 f0a41d8e8cf379dbbdfc43169f34851ed452b3581e72c6654f2e290caf4e1b20 libcrypt-dev_1%3a4.4.10-10ubuntu4_amd64.deb
+package libctf-nobfd0 2.34-6ubuntu1.11 c787aaa2c066f09ea0c5d2caf100f36aa20af3e703add74402088187f399f771 libctf-nobfd0_2.34-6ubuntu1.11_amd64.deb
+package libctf0 2.34-6ubuntu1.11 7c707710015cd5aacdfc0700caf66bd2630ff3115367f7f8468f7f10b99bf645 libctf0_2.34-6ubuntu1.11_amd64.deb
+package libcurl4 7.68.0-1ubuntu2.25 915e4bcb125fc1dc3c1219b19c5efb478d457cd1702e72b4012aca25d809632c libcurl4_7.68.0-1ubuntu2.25_amd64.deb
+package libdpkg-perl 1.19.7ubuntu3.2 08fddc83221700f2d120d198013b57c2a7f07de97ea3994e69a54171cef66997 libdpkg-perl_1.19.7ubuntu3.2_all.deb
+package libexpat1 2.2.9-1ubuntu0.8 021d56318dba1f753dc8284623161fad3051e4ec2f69ad84c16d649b1ac7d0c0 libexpat1_2.2.9-1ubuntu0.8_amd64.deb
+package libgcc-9-dev 9.4.0-1ubuntu1~20.04.2 f21b9daeefa0712b6c6f035face86f5ae9cef5079ae61570b84ebda0352db77e libgcc-9-dev_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package libgcc-s1 10.5.0-1ubuntu1~20.04 4aa7b9c9f3225df65a750ae0ff5c890fc6108c82a609b3c5abd45d211838bf3c libgcc-s1_10.5.0-1ubuntu1~20.04_amd64.deb
+package libgdbm-compat4 1.18.1-5 4f93394bda7be86b94fb32ac1bdf1a0b7124b8150962b55512371c3a816a382d libgdbm-compat4_1.18.1-5_amd64.deb
+package libgdbm6 1.18.1-5 8ac1108585490fc2321df8d27cc565054003d86fab0ab8b8e2a4a2d050a53098 libgdbm6_1.18.1-5_amd64.deb
+package libglib2.0-0 2.64.6-1~ubuntu20.04.9 459d8f08c5e3e8c0454b1cb16660fc7a11274729c83bd41886e5a1388feeddbd libglib2.0-0_2.64.6-1~ubuntu20.04.9_amd64.deb
+package libgomp1 10.5.0-1ubuntu1~20.04 1748606410f62d406588ff7c84ec6e0664cca48d7ecac0b539fecd51ac2219bd libgomp1_10.5.0-1ubuntu1~20.04_amd64.deb
+package libgssapi-krb5-2 1.17-6ubuntu4.11 08356bc6b140564abeea043b9cc8e9fd395f0775d652be739da2ea8ed0915322 libgssapi-krb5-2_1.17-6ubuntu4.11_amd64.deb
+package libgssapi3-heimdal 7.7.0+dfsg-1ubuntu1.4 424946bdeb726e5829d67a9baf5a81253254c471b9206d5d6a1b7f3d1dfcc7cc libgssapi3-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libhcrypto4-heimdal 7.7.0+dfsg-1ubuntu1.4 8305ccab93c66ed613b8d9328ad2093fc2f79cc1b1db0bffc9deee92b8522a04 libhcrypto4-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libheimbase1-heimdal 7.7.0+dfsg-1ubuntu1.4 8e836ecde0f39591da8f672c0e0c84bee19cc7fe3b7f091fd5670f44ca686f86 libheimbase1-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libheimntlm0-heimdal 7.7.0+dfsg-1ubuntu1.4 4bb09f998d0130b91e3145a09eb53a54ad087f457c47bf147c509332000dadc7 libheimntlm0-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libhx509-5-heimdal 7.7.0+dfsg-1ubuntu1.4 4d33ced52af97d5a5a36b90a559492edfe4c6048087afcde55c3fbd58336a6ab libhx509-5-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libicu66 66.1-2ubuntu2.1 00d0de456134668f41bd9ea308a076bc0a6a805180445af8a37209d433f41efe libicu66_66.1-2ubuntu2.1_amd64.deb
+package libisl22 0.22.1-1 67cadab06a50a29cde11c1c1d02847afbae6f0465686481c9106577777b88a44 libisl22_0.22.1-1_amd64.deb
+package libitm1 10.5.0-1ubuntu1~20.04 e2a4eb079a4df5e29bb07943f54837e706b4c055dd2eab8fed82f51e5006b8d1 libitm1_10.5.0-1ubuntu1~20.04_amd64.deb
+package libjsoncpp1 1.7.4-3.1ubuntu2 b8e09c7b2868cb467d342cf5ff9934b5a5b60ccd21f3800b36697d72e98fd2e6 libjsoncpp1_1.7.4-3.1ubuntu2_amd64.deb
+package libk5crypto3 1.17-6ubuntu4.11 f5cc56017b5714f427b257e46599f5a228821760439f408ebb7de7c01e5b1ab5 libk5crypto3_1.17-6ubuntu4.11_amd64.deb
+package libkeyutils1 1.6-6ubuntu1.1 5a098b2585e549b997a979c38e5bfcc07a5df3efef4753e41ad4dab1122d576c libkeyutils1_1.6-6ubuntu1.1_amd64.deb
+package libkrb5-26-heimdal 7.7.0+dfsg-1ubuntu1.4 4004189e6550a92e912cbffb652d129ae40f7356e1b4211b5858ec3c0c2a2a2c libkrb5-26-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libkrb5-3 1.17-6ubuntu4.11 df7b48565c9304efc382da14d082d66240b4889415c5bf01bfaf8334c60f1d40 libkrb5-3_1.17-6ubuntu4.11_amd64.deb
+package libkrb5support0 1.17-6ubuntu4.11 06eb3024db8d8daba8201329f9c53bb94a1a7c7558c51d24967d88712045087a libkrb5support0_1.17-6ubuntu4.11_amd64.deb
+package libldap-2.4-2 2.4.49+dfsg-2ubuntu1.10 9b4a479d3bd6d0b27226ee737e054abbb99e171af9ebabed5bde0ad4bade8705 libldap-2.4-2_2.4.49+dfsg-2ubuntu1.10_amd64.deb
+package libldap-common 2.4.49+dfsg-2ubuntu1.10 7bf642d7edcf569b9f9c5067377f9d346377c7bc297e131339ff967d65e911c4 libldap-common_2.4.49+dfsg-2ubuntu1.10_all.deb
+package liblsan0 10.5.0-1ubuntu1~20.04 b37c51fc350be9b657147b87be40f9da2e019ba9c1083c4726666b941f969ccb liblsan0_10.5.0-1ubuntu1~20.04_amd64.deb
+package libmagic-mgc 1:5.38-4 5eedb1499739fbc4df22d5347dfac620b919e7c271716f735c78f8f3c3fbd2f0 libmagic-mgc_1%3a5.38-4_amd64.deb
+package libmagic1 1:5.38-4 371fe893393973bf2d0c4cc0cf00a1edce70779f4edbc00e442303db4ddda0eb libmagic1_1%3a5.38-4_amd64.deb
+package libmpc3 1.1.0-1 3c3c45aa50ce1ff753107766c6fea35a82c52ad11afcab0abfd0cd0c76730f87 libmpc3_1.1.0-1_amd64.deb
+package libmpdec2 2.4.2-3 4e624c616de0fa1dea3571291b05b3d6fe5f75d8667b278f9503b1eca36ffbcf libmpdec2_2.4.2-3_amd64.deb
+package libmpfr6 4.0.2-1 d098b67c3e1492a1c21a6a0d9befc88344e59a0d0eb6109384f85d8524a608cb libmpfr6_4.0.2-1_amd64.deb
+package libnghttp2-14 1.40.0-1ubuntu0.3 5ad180d76df7b79927cd7b9c240218bbef75ea49b44d687adfc2e54dbdf48f28 libnghttp2-14_1.40.0-1ubuntu0.3_amd64.deb
+package libperl5.30 5.30.0-9ubuntu0.5 7546cd8f74d9300823c4470a55abf2e6e97be1961e2033cd927e775b774eba3d libperl5.30_5.30.0-9ubuntu0.5_amd64.deb
+package libpsl5 0.21.0-1ubuntu1 650850916833e7776a127a907ea7203f7822b6a11379ddb1f8ce88f0855b5a3c libpsl5_0.21.0-1ubuntu1_amd64.deb
+package libpython3-stdlib 3.8.2-0ubuntu2 70dd9790a31c971699facc7f4da35fb6c24d4e31fc39aedadc4e426164c83304 libpython3-stdlib_3.8.2-0ubuntu2_amd64.deb
+package libpython3.8-minimal 3.8.10-0ubuntu1~20.04.18 9c6f278dbc95c17fa594ab8da3a92c9e92741474170c406c4724ee822447142e libpython3.8-minimal_3.8.10-0ubuntu1~20.04.18_amd64.deb
+package libpython3.8-stdlib 3.8.10-0ubuntu1~20.04.18 2e37173e0f5b8b13e6d3fded96f1b1e32792b673e6cc4e6b0a2e927091e34fd2 libpython3.8-stdlib_3.8.10-0ubuntu1~20.04.18_amd64.deb
+package libquadmath0 10.5.0-1ubuntu1~20.04 f1ea3152a72eee554f71e07a2e7118898a7516eee7fd2c6b24c4b157a9271ba6 libquadmath0_10.5.0-1ubuntu1~20.04_amd64.deb
+package libreadline8 8.0-4 5c0e982098eeb1b69a1360f4dc20553397d0a41240f3b2fc2812ee3f02274a82 libreadline8_8.0-4_amd64.deb
+package librhash0 1.3.9-1 ab7f1e4ddc2945e3911dd08db802e654bc9d2477dfe7d52cada24b5298879f76 librhash0_1.3.9-1_amd64.deb
+package libroken18-heimdal 7.7.0+dfsg-1ubuntu1.4 c66b925a5f2f3dd068780051249bc6a7779862829cf7bf0dc035d367cf2f0720 libroken18-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package librtmp1 2.4+20151223.gitfa8646d.1-2build1 f7f1041501c6f643ffc4824b541bd442a47cd63bde7e1d4f76cef10758a08d80 librtmp1_2.4+20151223.gitfa8646d.1-2build1_amd64.deb
+package libsasl2-2 2.1.27+dfsg-2ubuntu0.1 70ae0b6860eb585ddeddf66dcbbba7a61bf46efae456cdb42ec4fe7d10c03085 libsasl2-2_2.1.27+dfsg-2ubuntu0.1_amd64.deb
+package libsasl2-modules-db 2.1.27+dfsg-2ubuntu0.1 ce29952a8d8b941f4d5bfcdbec3a7c1758ee19a4e6eb9f04d5025c310ee6875a libsasl2-modules-db_2.1.27+dfsg-2ubuntu0.1_amd64.deb
+package libsigsegv2 2.12-2 58279e0a8af9cc299d7195f4b5dc1922f4b0779c1166d3715b335944102f9f7e libsigsegv2_2.12-2_amd64.deb
+package libsqlite3-0 3.31.1-4ubuntu0.7 82555868d913b6a435c64dfd9efdf3eca01d06e4d5bc97425f14a3f00e5edfd7 libsqlite3-0_3.31.1-4ubuntu0.7_amd64.deb
+package libssh-4 0.9.3-2ubuntu2.5 a1a7f1ebb227c7c24c63d448e5b6107893b1747a1a5233f6a85146ea140a68b0 libssh-4_0.9.3-2ubuntu2.5_amd64.deb
+package libssl1.1 1.1.1f-1ubuntu2.24 7cf39d70a639017d1dd7c8d36daa2258063608688e449fddf40ffdd46f992a78 libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb
+package libstdc++-9-dev 9.4.0-1ubuntu1~20.04.2 e8c637e8f5a87f05b3f1dad0e020cc3763c384f5bb0fc159f69277645a2444df libstdc++-9-dev_9.4.0-1ubuntu1~20.04.2_amd64.deb
+package libstdc++6 10.5.0-1ubuntu1~20.04 7f9222342d3551d063bf651319ec397c39278eeeb9ab5950ae0e8c28ef0af431 libstdc++6_10.5.0-1ubuntu1~20.04_amd64.deb
+package libtool 2.4.6-14 5a2b4086ed322ba06fe8fd5deca92cd2485756bf9f2e9db583905cd3d1ac8a6f libtool_2.4.6-14_all.deb
+package libtsan0 10.5.0-1ubuntu1~20.04 beb24444d608f14bb40c36c7e6c100e7fbdf5bff555d32563bd33c2779ebe91a libtsan0_10.5.0-1ubuntu1~20.04_amd64.deb
+package libubsan1 10.5.0-1ubuntu1~20.04 662e52a5e25bea1e1e5ba55a9a96a37aabec554ae997eb41a893f82e1ce1f0c0 libubsan1_10.5.0-1ubuntu1~20.04_amd64.deb
+package libuv1 1.34.2-1ubuntu1.5 ffd4cfb1de012ba44fa0f95a459a432773ee2cb0acff32d33a8b10a6bc6da615 libuv1_1.34.2-1ubuntu1.5_amd64.deb
+package libwind0-heimdal 7.7.0+dfsg-1ubuntu1.4 b6c310db9870b95f5abafc77823cdf954735f8e3a4be094f4c548796181bce68 libwind0-heimdal_7.7.0+dfsg-1ubuntu1.4_amd64.deb
+package libxml2 2.9.10+dfsg-5ubuntu0.20.04.10 90145086978f8eb6253621eea93dd1fb144ff6475a17507e467557d63d427e7f libxml2_2.9.10+dfsg-5ubuntu0.20.04.10_amd64.deb
+package linux-libc-dev 5.4.0-216.236 70c9addd36aabd2d031d5ea0fc444f8b193027aef79ff3d8275d25800aed8ede linux-libc-dev_5.4.0-216.236_amd64.deb
+package m4 1.4.18-4 1ffa955ebb58829f3ab0debf7ad57b150887f6a44769edbaef68b8da9d95f306 m4_1.4.18-4_amd64.deb
+package make 4.2.1-1.2 41e534af98cdb6219bc98fa4276d9c928a0862b8b373d49ee1fbe0ae5db64dc2 make_4.2.1-1.2_amd64.deb
+package mime-support 3.64ubuntu1 b4f73c76fa2abc24562466ec814eb9b6cfe5e030628187bb71b3da1422bda901 mime-support_3.64ubuntu1_all.deb
+package patch 2.7.6-6 e29e780677057f72c82d7dde465fb9d9c3be629c527bcf8174f588232af23872 patch_2.7.6-6_amd64.deb
+package perl-base 5.30.0-9ubuntu0.5 9997a2d7cf8a0ce2270730414c269e04a3ad6457280c21741c9e8f2489b18ba7 perl-base_5.30.0-9ubuntu0.5_amd64.deb
+package perl-modules-5.30 5.30.0-9ubuntu0.5 f2093f468af836518bfe80269a94526c75c9c67582e45adf1ec4ed305fd9ee6e perl-modules-5.30_5.30.0-9ubuntu0.5_all.deb
+package perl 5.30.0-9ubuntu0.5 e98e1122172fe4d32bf45503c2dedf5d4771a2995a7070f19bb8d31e998c0fb5 perl_5.30.0-9ubuntu0.5_amd64.deb
+package pkg-config 0.29.1-0ubuntu4 232d000068dd94274851df482967857fae4613c662c40d6de607f68dd7225f90 pkg-config_0.29.1-0ubuntu4_amd64.deb
+package python3-minimal 3.8.2-0ubuntu2 a5d7a5f8a34faac06706f801ca56f3850454b3f6ebeac9729d0f194763cdb079 python3-minimal_3.8.2-0ubuntu2_amd64.deb
+package python3.8-minimal 3.8.10-0ubuntu1~20.04.18 3fc6e0a03c90a9d2b3cf11bf7a64b548e07e8d20eb5f687c983c026162e5dc5e python3.8-minimal_3.8.10-0ubuntu1~20.04.18_amd64.deb
+package python3.8 3.8.10-0ubuntu1~20.04.18 d5895159a32736faf5068b14ef65b1d8d0f50f0eeee762e1ee9b7b3e2d87ac42 python3.8_3.8.10-0ubuntu1~20.04.18_amd64.deb
+package python3 3.8.2-0ubuntu2 85ca3a12be8b86c5d51b2d65f52dd98660c249761f7f0f073fd7010d82699364 python3_3.8.2-0ubuntu2_amd64.deb
+package readline-common 8.0-4 38c3ac67e2dab4122a2f948f433c4cb5d5653d82b323f3ff30599797b7adee9f readline-common_8.0-4_all.deb
+package tzdata 2025b-0ubuntu0.20.04.1 d63a90a18b7137946897ed893b4981ed7ceeb2e5de91175e6891be98285c3959 tzdata_2025b-0ubuntu0.20.04.1_all.deb
+package unzip 6.0-25ubuntu1.2 5242c148d3f482b9f1f009185e2e323b04b63b40661e3a22c8347fc069953289 unzip_6.0-25ubuntu1.2_amd64.deb
+package xz-utils 5.2.4-1ubuntu1.1 6b192aa8e56c7e16ad7b3f39e6978a8ca899194e4d7af05ca4640170eafa8272 xz-utils_5.2.4-1ubuntu1.1_amd64.deb

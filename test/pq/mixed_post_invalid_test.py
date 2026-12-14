@@ -77,6 +77,7 @@ def main():
             coinstake = block.vtx[1]
             witness = cap.KEY.witness(coinstake, 1, cap.PQ_SCRIPT, coin[2])
             pq.set_witness(coinstake, 1, witness)
+            cap.seal(block)
 
         tip, bad = common.reject_and_repair(
             tip, "pq-stake-input", (), "bad-pqmldsa-coinstake-input", extra=coin,

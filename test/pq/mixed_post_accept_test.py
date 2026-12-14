@@ -101,7 +101,7 @@ def native_wallet_spend():
 
 def wrapped_spend():
     decoded = rpc("U", "decodescript", cap.WRAPPED_SCRIPT.hex())
-    address = decoded["p2sh"]
+    address = decoded["addresses"][0]
     funding_txid = rpc("U", "sendtoaddress", address, 2)
     funding_tx = e2e.tx_from_node("U", funding_txid)
     funding_block = mine("u-wallet-to-wrapped-pq", (funding_tx,))

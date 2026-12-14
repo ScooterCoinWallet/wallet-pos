@@ -17,6 +17,8 @@
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
 #include <key_io.h>
+#include <txmempool.h>
+#include <util/rbf.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 #include <wallet/wallet.h>
@@ -25,6 +27,7 @@
 #include <qt/recentrequeststablemodel.h>
 #include <qt/receiverequestdialog.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <QAbstractButton>
@@ -162,6 +165,14 @@ void TestGUI(interfaces::Node& node)
         QVERIFY(result.last_failed_block.IsNull());
     }
     wallet->SetBroadcastTransactions(true);
+    // A node configures wallet fees in CreateWalletFromFile; this test wallet is
+    // constructed directly. Without a fallback fee (and with no fee estimates)
+    // it would build zero-fee transactions that the mempool rejects as below the
+    // minimum relay fee, leaving their change untrusted and unspendable. Use the
+    // fee setup of a node started with -fallbackfee, so the sends below follow
+    // the user path: accepted into the mempool with a fee.
+    wallet->m_fallback_fee = CFeeRate(20000);
+    wallet->m_allow_fallback_fee = true;
 
     // Create widgets for sending coins and listing transactions.
     std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
@@ -193,8 +204,29 @@ void TestGUI(interfaces::Node& node)
     QVERIFY(FindTx(*transactionTableModel, txid1).isValid());
     QVERIFY(FindTx(*transactionTableModel, txid2).isValid());
 
+    // Both GUI sends were accepted into the mempool. With -avoidpartialspends
+    // enabled by default, the first send spends every mature output of the
+    // single funding key, so the second send must spend the first send's
+    // unconfirmed change: the GUI path for two consecutive sends.
+    QVERIFY(node.context()->mempool->exists(txid1));
+    QVERIFY(node.context()->mempool->exists(txid2));
+    {
+        LOCK(wallet->cs_wallet);
+        const CWalletTx* wtx1 = wallet->GetWalletTx(txid1);
+        const CWalletTx* wtx2 = wallet->GetWalletTx(txid2);
+        QVERIFY(wtx1 != nullptr);
+        QVERIFY(wtx2 != nullptr);
+        QVERIFY(std::any_of(wtx2->tx->vin.begin(), wtx2->tx->vin.end(),
+                            [&txid1](const CTxIn& txin) { return txin.prevout.hash == txid1; }));
+        // The RBF checkbox of each send is reflected in its inputs.
+        QVERIFY(!SignalsOptInRBF(*wtx1->tx));
+        QVERIFY(SignalsOptInRBF(*wtx2->tx));
+    }
+
     // Call bumpfee. Test disabled, canceled, enabled, then failing cases.
-    BumpFee(transactionView, txid1, true /* expect disabled */, "not BIP 125 replaceable" /* expected error */, false /* cancel */);
+    // The first send is refused because the second send spends its change
+    // (bumpfee checks wallet descendants before BIP 125 signalling).
+    BumpFee(transactionView, txid1, true /* expect disabled */, "Transaction has descendants in the wallet" /* expected error */, false /* cancel */);
     BumpFee(transactionView, txid2, false /* expect disabled */, {} /* expected error */, true /* cancel */);
     BumpFee(transactionView, txid2, false /* expect disabled */, {} /* expected error */, false /* cancel */);
     BumpFee(transactionView, txid2, true /* expect disabled */, "already bumped" /* expected error */, false /* cancel */);

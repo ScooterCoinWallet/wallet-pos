@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-from beta_common import (Checks, Node, VB_ALWAYS, VB_DEFINED, canonical,
+from beta_common import (Checks, Node, CONFIRM, VB_ALWAYS, VB_DEFINED, canonical,
                          comparable_state, copy_datadir, state, wallet_path)
 
 PASSPHRASE = "synthetic-beta-backup-passphrase"
@@ -77,6 +77,61 @@ def r4(args):
         checks.check("R4 source node stopped cleanly", source.stop() == 0)
     return checks.receipt(root, backup="R1 classical backup" if not args.mutation_backup else "deliberately wrong backup",
                           spend_txid=locals().get("txid"))["exit"]
+
+
+def r3_windows(args):
+    """Independent Windows beta view: import the encrypted-source PQ dump and spend."""
+    import beta_common as common
+
+    root = Path(args.workdir)
+    if root.exists():
+        raise FileExistsError(f"row workdir must be fresh: {root}")
+    source_row = Path(args.r3_workdir)
+    source = source_row / "data" / "R"
+    datadir = root / "windows-restored"
+    shutil.copytree(source, datadir, ignore=shutil.ignore_patterns(
+        "wallets", "console.log", "debug.log", "db.log"))
+    checks = Checks("R3", "windows-beta-dump-restore")
+    node = Node(args.beta_daemon, datadir, "windows-beta-restore", beta=True, vbparams=VB_DEFINED)
+    try:
+        node.start()
+        identity = node.identity()
+        checks.require("Windows beta identity has no mainparams marker",
+                       "0.21.0" in identity["version"] and "pqmainsched" not in identity["version"], identity)
+        node.isolation(checks, "Windows beta restore start")
+        checks.require("fresh Windows datadir starts with a new disabled wallet",
+                       node.rpc("getbalances")["pq_enabled"] is False)
+        enabled = node.rpc("enablepqwallet", CONFIRM)
+        checks.require("fresh Windows wallet explicitly enables PQ", enabled["pq_enabled"] is True)
+        node.rpc("encryptwallet", PASSPHRASE)
+        node.rpc("walletpassphrase", PASSPHRASE, 120)
+        node.rpc("importwallet", str(source_row / "r3-encrypted-source.dump"))
+        summary = json.loads((source_row / "r3-summary.json").read_text())
+        expected = json.loads((source_row / "r3-restored-final-state.json").read_text())
+        restored = node.rpc("getbalances")
+        checks.require("Windows restored PQ key is owned",
+                       node.rpc("getaddressinfo", summary["pq_address"])["ismine"] is True)
+        checks.require("Windows fresh view has identical three balances",
+                       canonical(restored) == canonical(expected["balances"]),
+                       {"expected": expected["balances"], "restored": restored})
+        candidates = [out for out in node.rpc("listunspent")
+                      if out["scriptPubKey"].startswith("5120") and out.get("spendable") and
+                      out.get("confirmations", 0) > 0]
+        checks.require("Windows restored view has a confirmed spendable PQ output", bool(candidates))
+        coin = candidates[0]
+        destination = node.rpc("getnewaddress", "synthetic-windows-restored-spend", "legacy")
+        txid = node.rpc("spendpqoutput", coin["txid"], coin["vout"], destination, 0.001)
+        decoded = node.rpc("getrawtransaction", txid, True)
+        checks.require("Windows restored node signs and broadcasts a three-item PQ witness",
+                       txid in node.rpc("getrawmempool") and
+                       len(decoded["vin"][0].get("txinwitness", [])) == 3, txid)
+        node.isolation(checks, "Windows beta restore end")
+        save_json(root / "r3-windows-restored-state.json", state(node))
+    finally:
+        checks.check("Windows beta restored node stopped cleanly", node.stop() == 0)
+    return checks.receipt(root, restored_spend_txid=locals().get("txid"),
+                          binary_sha256=common.sha256(node.daemon),
+                          platform_view="fresh Windows beta datadir; encrypted dump import")["exit"]
 
 
 def r3(args):
@@ -254,16 +309,19 @@ def state_from_rpc(node, rpc):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("phase", choices=("r3", "r4"))
+    parser.add_argument("phase", choices=("r3", "r3-windows", "r4"))
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--beta-daemon", required=True)
     parser.add_argument("--r1-workdir", help="R1 row directory for r4")
+    parser.add_argument("--r3-workdir", help="completed R3 row directory for r3-windows")
     parser.add_argument("--mutation-backup", help="deliberately restore the wrong synthetic backup for a red control")
     args = parser.parse_args()
     if args.phase == "r4" and not args.r1_workdir:
         parser.error("r4 requires --r1-workdir")
+    if args.phase == "r3-windows" and not args.r3_workdir:
+        parser.error("r3-windows requires --r3-workdir")
     try:
-        return r3(args) if args.phase == "r3" else r4(args)
+        return {"r3": r3, "r3-windows": r3_windows, "r4": r4}[args.phase](args)
     except Exception:
         traceback.print_exc()
         return 1

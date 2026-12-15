@@ -76,11 +76,21 @@ shared PQ P2P debug-log reader is not intended for actively written logs on a
 Windows-mounted filesystem. Copy the completed JSON receipts to the evidence
 directory afterwards.
 It restores on the same node and on two fresh beta datadirs. The fresh BDB
-restore, not the original wallet, signs and broadcasts a confirmed PQ spend:
+restore, not the original wallet, signs and broadcasts a confirmed PQ spend.
 
 ```bash
 unshare -Urn bash -lc 'ip link set lo up; python3 -B -u test/pq/beta_backup_restore_test.py r3 \
   --workdir "$ROWS/R3" --beta-daemon "$BETA"'
+```
+
+After copying the completed R3 row to the Windows-accessible evidence directory,
+run the independent Windows beta view. It starts with a fresh datadir/no source
+wallet, imports the encrypted-source dump into a newly encrypted wallet, compares
+all three balances, and signs/broadcasts a restored-node PQ spend:
+
+```text
+python test/pq/beta_backup_restore_test.py r3-windows \
+  --workdir ROWS/R3-windows --r3-workdir ROWS/R3 --beta-daemon WINDOWS_BETA_DAEMON
 ```
 
 R5 first attempts the PQ-wallet downgrade with 0.20.1 on Windows, then reopens

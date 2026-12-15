@@ -117,19 +117,24 @@ Restore coverage includes:
 - the BDB backup restored into a fresh beta datadir and synchronized from
   genesis over loopback;
 - the dump imported into a separately encrypted wallet in another fresh beta
-  datadir.
+  datadir;
+- the same encrypted-source dump imported into a fresh Windows beta datadir,
+  where the restored Windows node signs and broadcasts its own PQ spend.
 
-All three balances are compared immediately after restore. The fresh BDB-restored
-node then signs and broadcasts a PQ spend with a three-item witness, and the
-spend is confirmed. A Windows beta was not used for this row; the independent
-view is a fresh Linux beta datadir that had never contained the keys.
+All three balances are compared immediately after restore. The fresh Linux
+BDB-restored node then signs and broadcasts a PQ spend with a three-item witness,
+and the spend is confirmed. The fresh Windows beta independently restores the
+dump with the same three balances and signs/broadcasts a further PQ spend.
 
-Measured result: **PASS — 74/74 checks**. Two pre-ACTIVE wallet outputs totaling
+Measured result: **PASS — 84/84 checks** (74/74 Linux activation/BDB/dump matrix
+and 10/10 fresh Windows beta restore). Two pre-ACTIVE wallet outputs totaling
 5 synthetic coins were marked unprotected and became protected at activation.
 Before restore, trusted classical/protected-PQ/unprotected-PQ balances were
 4000750/5/0; the same-node BDB restore, fresh-datadir BDB restore and fresh
-encrypted dump restore each matched all three figures. The fresh BDB-restored
-node's PQ spend confirmed. Afterwards those trusted figures were
+encrypted dump restore each matched all three figures. The fresh Linux
+BDB-restored node's PQ spend confirmed, and the fresh Windows beta restore also
+matched the balances and signed/broadcast a three-item PQ spend. Afterwards those
+trusted figures were
 4000751.999/3/0, reflecting the spend and its classical destination/change.
 
 ### R4 — old-wallet backup restored into a fresh beta datadir

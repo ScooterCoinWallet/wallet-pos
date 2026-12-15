@@ -47,7 +47,7 @@ opened the old wallet; 0.20.1 subsequently loaded, received and sent, and the
 beta reopened the ordinary wallet after those old-version writes. This does not
 make the two versions' stock regtest chains compatible after height 110.
 
-WP5a receipts: R1 passed 29/29 phase checks, R2 15/15, R3 74/74, R4 20/20,
+WP5a receipts: R1 passed 29/29 phase checks, R2 15/15, R3 84/84, R4 20/20,
 R5 14/14 and R6 19/19. R3/R4 verified encrypted and classical backup/restore;
 R5 verified that 0.20.1 refuses PQ mandatory wallet flags and that the beta
 reopens the refused files intact; R6 verified two chained sends and its red

@@ -227,6 +227,11 @@ run_step build make -j2
 run_step check-security make -C src -j1 check-security
 run_step check-symbols make -C src -j1 check-symbols
 run_step deploy make -j2 deploy
+# install-strip gives the release executables the current time. NSIS stores those
+# mtimes in its solid container, so normalize them and regenerate the installer.
+run_step normalize-release find release -maxdepth 1 -type f -name '*.exe' \
+    -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+run_step nsis-deterministic makensis -V2 share/setup.nsi
 
 upstream_installer=scootercoin-0.21.0-win64-setup-unsigned.exe
 [[ -s $upstream_installer ]] || fail "make deploy did not create $upstream_installer"

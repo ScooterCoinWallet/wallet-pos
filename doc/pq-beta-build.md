@@ -103,8 +103,11 @@ work directory. Each build runs `autogen.sh`, the depends `CONFIG_SITE` configur
 with Qt 5 and tests enabled, a full `make`, `check-security`, `check-symbols`, and
 `make deploy`. `SOURCE_DATE_EPOCH` is the RC commit time, `TZ=UTC`, `LC_ALL=C`, and
 `ZERO_AR_DATE=1`; path-prefix maps remove the per-run work directory. The linker
-uses `--no-insert-timestamp` through `--enable-determinism`, and the ZIP writer uses
-sorted names, fixed modes, fixed commit-time entry timestamps, and no host paths.
+uses `--no-insert-timestamp` through `--enable-determinism`. Because install-strip
+otherwise gives the release executables their packaging-time mtimes, the wrapper
+normalizes those files to `SOURCE_DATE_EPOCH` and reruns `makensis` once. The ZIP
+writer uses sorted names, fixed modes, fixed commit-time entry timestamps, and no
+host paths.
 
 `make deploy` uses the numeric Automake package version and therefore emits
 `scootercoin-0.21.0-win64-setup-unsigned.exe`. The wrapper renames that output,

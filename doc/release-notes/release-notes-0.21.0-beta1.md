@@ -22,6 +22,17 @@ This beta supports only:
 Windows 32-bit and macOS are **not supported** in this beta. No installer or
 binary for either platform should be presented as part of beta 1.
 
+Consecutive sends and fee bumping
+---------------------------------
+
+The phase-0 hardening enables `-avoidpartialspends` by default. A send therefore
+spends every selected coin on an address, and a following send may need to spend
+the first send's unconfirmed change. The two transactions then confirm or wait
+together: if the first stalls, the second waits with it, and `bumpfee` on the
+first is refused while the second spends its change. The isolated regtest receipt
+`test/pq/beta_two_sends.py` proves this behavior with PQ off; the identical test
+with `-spendzeroconfchange=0` fails at the second send.
+
 Data-directory and downgrade compatibility
 ------------------------------------------
 
@@ -29,14 +40,21 @@ The beta uses the same default data directory as 0.20.1. Back up the wallet and
 shut down the old version completely before upgrading. Block and chainstate data
 remain compatible between 0.20.1 and this beta.
 
-An ordinary wallet that has never enabled PQ or contained PQ keys or funds is
-expected to open in 0.20.1 again after a clean shutdown. This expectation must
-be verified by the beta test receipts before it is relied upon.
+An ordinary wallet that has never enabled PQ or contained PQ keys or funds was
+opened by the beta and then opened again by 0.20.1 after a clean shutdown in the
+synthetic R1/R2 rows. Balances, UTXOs and history matched when the beta first
+opened the old wallet; 0.20.1 subsequently loaded, received and sent, and the
+beta reopened the ordinary wallet after those old-version writes. This does not
+make the two versions' stock regtest chains compatible after height 110.
 
-TODO-WP5: Insert the exact beta test receipt references and observed
-install/upgrade/downgrade/backup results here, including the ordinary-wallet
-return to 0.20.1. Until then, this compatibility statement is expected, not
-verified by those receipts.
+WP5a receipts: R1 passed 29/29 phase checks, R2 15/15, R3 74/74, R4 20/20,
+R5 14/14 and R6 19/19. R3/R4 verified encrypted and classical backup/restore;
+R5 verified that 0.20.1 refuses PQ mandatory wallet flags and that the beta
+reopens the refused files intact; R6 verified two chained sends and its red
+`-spendzeroconfchange=0` control. Exact commands, diagnostics, limitations and
+receipt references are in `doc/pq-beta-upgrade.md` and
+`test/pq/beta_README.md`. Installer fresh-install and upgrade-over-0.20.1 rows
+are deferred to WP5b and are not claimed here.
 
 **A wallet containing PQ keys or PQ funds in the new format must NOT be taken
 back to 0.20.1 or another stable version.** Keep such a wallet and its backups

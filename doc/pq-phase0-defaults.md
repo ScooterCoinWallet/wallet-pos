@@ -71,6 +71,24 @@ Staking still reveals that key in the classical PoS input and block signature.
 The default `-addresstype` is unchanged. Address-format selection is separate
 from these exposure rules and should be evaluated with its compatibility impact.
 
+## Consecutive sends and unconfirmed change
+
+Because `-avoidpartialspends` is on by default, a send spends every selected coin
+on an address instead of leaving another output on the same revealed key. When
+those were the wallet's available confirmed coins, the next send chains on the
+first send's unconfirmed change. Both transactions can wait together if the
+first stalls, and `bumpfee` on the first transaction is refused while the second
+spends its change. This is a wallet coin-selection consequence of the phase-0
+hardening, not a consensus or relay-rule change. Disable
+`-spendzeroconfchange` to forbid that chaining; the second send then fails when
+no other confirmed coins are available.
+
+`test/pq/beta_two_sends.py` proves both directions on isolated regtest with PQ
+off: two sends coexist in the mempool, the second spends the first's change,
+`bumpfee` is refused, and both mine together. The same test run with
+`-spendzeroconfchange=0` must fail at the second send. It is intentionally not
+registered in `run.sh`; see `test/pq/beta_README.md` for the direct commands.
+
 ## Regtest coverage
 
 `test/pq/fas0_policy_test.py` checks automatic and RPC-created wallet defaults,

@@ -14,6 +14,12 @@ Set `PQ_SOURCE_REPO` to a clean checkout whose `HEAD` is exactly `RC_COMMIT`.
 `WORK_DIR` must be absent or empty. Use separate clean clones and work directories
 for reproducibility runs; never reuse a depends cache between them.
 
+## Release builds
+
+Never set `PQ_WIN64_OFFLINE=1` or `PQ_LINUX_ROOTFS_SOURCE` when producing or
+verifying release artefacts. They are internal/convenience paths that skip or
+shortcut input verification. The published hashes were reproduced without them.
+
 See [doc/pq-beta-build.md](../../doc/pq-beta-build.md) for prerequisites, pinned
 source hashes, complete commands, release guards, and verification steps. Windows
 32-bit and macOS are not supported in this beta. PQ remains an explicit per-wallet

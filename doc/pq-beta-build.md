@@ -19,10 +19,27 @@ marker (`pqtestnetsched` or `pqmainsched`) occurs in a shipped executable.
 
 ## Prerequisites
 
-Use an unprivileged Ubuntu 20.04 account, either directly or in WSL. Build below
-the Linux home filesystem, never below `/mnt`. Install the general build tools,
-POSIX MinGW cross-compiler, NSIS, CMake, Python 3, archive tools, and namespace
-utilities. On Ubuntu the package set is:
+Use an unprivileged Linux account, either directly or in WSL. Build below the
+Linux home filesystem, never below `/mnt`. The Windows route was tested and
+independently reproduced with an **Ubuntu 22.04.5 LTS userland** (in a WSL
+distribution named `Ubuntu-20.04`) and these exact host tool versions:
+
+| Tool | Version |
+|---|---|
+| Autoconf | 2.71 |
+| Automake | 1.16.5 |
+| Binutils (`ld`) | 2.38 |
+| CMake | 3.22.1 |
+| Libtool (`libtoolize`) | 2.4.6 |
+| MinGW-w64 GCC/G++ POSIX | 10-posix 20220113 |
+| NSIS (`makensis`) | 3.08-2 |
+| Python | 3.10.12 |
+
+The Windows wrapper checks tool presence with `command -v`, not tool versions.
+A reproducer must match the versions above to obtain identical hashes. Install
+the general build tools, POSIX MinGW cross-compiler, NSIS, CMake, Python 3,
+archive tools, and namespace utilities. On that Ubuntu 22.04 host the package
+set is:
 
 ```bash
 sudo apt install build-essential libtool autotools-dev automake pkg-config \
@@ -35,6 +52,15 @@ The Windows route specifically requires
 `/usr/bin/x86_64-w64-mingw32-g++-posix`. It creates private wrappers for those
 compilers rather than changing system alternatives. `make -j2` is the supported
 parallelism on a shared build host.
+
+## Release builds
+
+Never set `PQ_WIN64_OFFLINE=1` or `PQ_LINUX_ROOTFS_SOURCE` when producing or
+verifying release artefacts. `PQ_WIN64_OFFLINE=1` is the Windows wrapper's
+internal re-entry after verification; setting it from the caller skips input
+verification. `PQ_LINUX_ROOTFS_SOURCE` is a convenience rootfs-copy path that
+trusts a marker file instead of rebuilding the rootfs from the lock file. The
+published hashes were reproduced without either variable.
 
 ## Verified local source inputs
 
@@ -149,7 +175,9 @@ build-linux-x86_64.sh RC_COMMIT WORK_DIR DEPENDS_SOURCES_DIR
 It exports exactly `RC_COMMIT`, verifies the same local dependency archives, and
 uses `contrib/pq-beta/linux-rootfs.sh` with `linux-rootfs.lock`. The lock file pins
 the Ubuntu 20.04 base image and every build-package archive by SHA-256; apt's signed
-repository metadata authenticates the initial input retrieval. Compilation then
+repository metadata authenticates the initial input retrieval. The compiler,
+libc, and build tools used for the Linux binaries come from this pinned Ubuntu
+20.04 rootfs regardless of the host distribution or userland. Compilation then
 runs in a private root/chroot and network namespace with no network interfaces.
 The output is independent of the host's newer compiler and glibc.
 

@@ -53,8 +53,10 @@ R5 verified that 0.20.1 refuses PQ mandatory wallet flags and that the beta
 reopens the refused files intact; R6 verified two chained sends and its red
 `-spendzeroconfchange=0` control. Exact commands, diagnostics, limitations and
 receipt references are in `doc/pq-beta-upgrade.md` and
-`test/pq/beta_README.md`. Installer fresh-install and upgrade-over-0.20.1 rows
-are deferred to WP5b and are not claimed here.
+`test/pq/beta_README.md`. Installer rows I1 fresh-install, I2 upgrade-over-0.20.1
+and I3 static NSIS identity passed 36/36, 39/39 and 5/5 checks respectively; see
+`doc/pq-beta-upgrade.md` for the extracted-payload method and the explicit
+limitation that neither interactive installer was executed.
 
 **A wallet containing PQ keys or PQ funds in the new format must NOT be taken
 back to 0.20.1 or another stable version.** Keep such a wallet and its backups

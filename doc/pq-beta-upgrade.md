@@ -180,8 +180,47 @@ run after that mutation passed again.
 
 ## Installer rows
 
-**Installer: fresh install — verified in WP5b**
+### Installer: fresh install
 
-**Installer: upgrade over 0.20.1 — verified in WP5b**
+Measured result: **PASS — 36/36 checks**. The verified beta installer was
+extracted with 7-Zip into a new empty scratch install directory, never executed.
+All 65 portable payload files were byte-identical to the verified beta ZIP. The
+five shipped executables were AMD64 (`0x8664`) and `LARGE_ADDRESS_AWARE`; the
+installer payload contained no runtime DLLs and included its license/readme files
+and generated uninstaller stub. The uninstaller and GUI were not executed.
 
-Those installer rows are intentionally not claimed by this data-test document.
+The extracted daemon and CLI payload created a fresh explicit synthetic regtest
+data directory with listening, outbound connections, discovery and UPnP disabled
+and RPC bound to loopback. It mined synthetic coins, confirmed a classical
+send/receive and produced a real wallet PoS block at height 111. PQ remained off,
+both PQ balance figures remained zero, no PQ output appeared and `getpeerinfo`
+was empty at the start and end. Every daemon was stopped over RPC.
+
+### Installer: upgrade over 0.20.1
+
+Measured result: **PASS — 39/39 checks**. The published 0.20.1 installer payload,
+verified against its published SHA-256, was extracted into a separate scratch
+install directory. The released daemon created a wallet and chain in an explicit
+fresh synthetic regtest data directory, confirmed a classical send/receive and
+stopped. Its bounded native-staker attempt produced no block at height 106, the
+same stock-regtest limitation recorded in R1.
+
+The beta payload was then overlaid exactly by filename: **56 files replaced, 10
+added and 0 left behind**. The beta daemon opened the **same data directory**,
+retaining the exact height-106 tip, every 0.20.1-reported balance, all seven
+UTXOs and every history entry. It confirmed another classical send/receive and
+produced a real beta PoS block at height 111. PQ remained off, both PQ figures
+remained zero and no PQ output appeared. Peers were empty at every start/end
+check and all daemons stopped over RPC.
+
+A separate static NSIS row passed **5/5 checks**. The 0.20.1 and RC templates are
+byte-identical, and the generated RC script retains the same install directory,
+install-path registry key and uninstall registry key. Neither script references
+the wallet data directory. Generated package metadata remains numeric `0.21.0`,
+as documented by the reproducible build.
+
+These rows simulate the installer's file replacement only. The interactive
+installer UI and its registry/Start-menu writes were **not executed or tested**;
+no existing installation or default data directory was used. This is the same
+limitation recorded for the 0.20.1 installer acceptance. The executable runner
+is [`test/pq/beta_installer_rows.ps1`](../test/pq/beta_installer_rows.ps1).

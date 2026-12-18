@@ -144,23 +144,60 @@ WP1b added the opt-in `--enable-pq-testnet-schedule` configure flag and the
 `ENABLE_PQ_TESTNET_SCHEDULE` macro. Without the flag, testnet and mainnet retain
 `DEPLOYMENT_PQ_MLDSA = {3, 0, 0}`. With it, only testnet receives
 `{3, 1596107187, NO_TIMEOUT}` and the `pqtestnetsched` version marker; mainnet
-remains unscheduled. The two final binary identities are listed above.
+remains unscheduled. The P-default/P-scheduled rows above identify only the
+`2049a2b695b26313fb9f4b9390c6969d32129d4a` binaries. Not every suite result
+below was measured with those binaries; each result names its actual source
+revision and job.
 
-The default and scheduled `pq_testnet_schedule_tests` runs passed 150/150 and
-149/149 assertions respectively. `versionbits_tests` passed in both builds, and
-`pq_version_identity_tests` passed 49/49 assertions in both builds.
-`pq_cap_tests` passed 35/35 cases in the default build; in the
-`--enable-pq-testnet-schedule` build,
-`pq_cap_tests/pq_deployment_window_is_per_network` failed its old
-unscheduled-testnet timeout expectation (34/35 cases passed). The full scheduled
-`test_bitcoin` run also failed `pq_mldsa_tests/pqprofile_option` for that same
-pre-existing expectation. The functional
-`test/pq/pq_testnet_schedule_test.py` exited 0 for both builds: it passed
-mainnet/regtest runtime checks and version checks on all three chains, while
-recording an explicit testnet-runtime SKIP that names this genesis defect.
-Four mutations (`default-schedule`, `mainnet-schedule`, `testnet-window` and
-`version-marker`) each had a green control, an expected-red mutant test (exit
-201), and a green restored test (exit 0); see WP1b `mutation-receipts.jsonl`.
+Historical results are attributed individually below. "No receipt found" means
+that no matching receipt was found in the named job's preserved evidence.
+
+| Suite/result | Build | Source commit | Job | Result |
+|---|---|---|---|---|
+| `pq_testnet_schedule_tests` | default | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | Exit 0; 3/3 cases and 150/150 assertions. |
+| `pq_testnet_schedule_tests` | scheduled | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | Exit 0; 3/3 cases and 149/149 assertions. |
+| `versionbits_tests` | default | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | Exit 0; 3/3 cases and 28,432/28,432 assertions. |
+| `versionbits_tests` | scheduled | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | No receipt found. |
+| `pq_version_identity_tests` | default | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | Exit 0; 3/3 cases and 42/42 assertions. |
+| `pq_version_identity_tests` | scheduled | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | No receipt found. |
+| `pq_testnet_schedule_tests` | default | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | Exit 0; 3/3 cases and 150/150 assertions. |
+| `pq_testnet_schedule_tests` | scheduled | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | Exit 0; 3/3 cases and 149/149 assertions. |
+| `pq_version_identity_tests` | default | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | Exit 0; 3/3 cases and 49/49 assertions. |
+| `pq_version_identity_tests` | scheduled | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | Exit 0; 3/3 cases and 49/49 assertions. |
+| `pq_cap_tests` | default | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | 35/35 cases and 3,378/3,378 assertions passed in the full run. |
+| `pq_cap_tests` | scheduled | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | 34/35 cases and 3,377/3,378 assertions passed in the full run; `pq_deployment_window_is_per_network` failed its old unscheduled-testnet timeout expectation. |
+| `versionbits_tests` | default | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | 3/3 cases and 28,230/28,230 assertions passed in the full run. |
+| `versionbits_tests` | scheduled | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | 3/3 cases and 28,390/28,390 assertions passed in the full run. |
+| Full `test_bitcoin` | default | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | Exit 201; 520/522 cases and 5,453,607/5,453,609 assertions passed. The two failures were `miner_tests/CreateNewBlock_validity` and `validation_block_tests/mempool_locks_reorg`. |
+| Full `test_bitcoin` | scheduled | `ac59aba42700209aaf91fbd9790671c9b6ccdbbd` | `20261214193247-f031dabd` | Exit 201; 518/522 cases and 5,548,232/5,548,236 assertions passed. The failures were the same two PoW cases plus `pq_cap_tests/pq_deployment_window_is_per_network` and `pq_mldsa_tests/pqprofile_option`, both with old timeout expectations. |
+| `test/pq/pq_testnet_schedule_test.py` | default | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | Exit 0; mainnet/regtest runtime checks and version checks on all three chains passed, with an explicit testnet-runtime SKIP naming the genesis defect. |
+| `test/pq/pq_testnet_schedule_test.py` | scheduled | `2049a2b695b26313fb9f4b9390c6969d32129d4a` | `20261214155545-6084e1fd` | Exit 0; the same checks and explicit testnet-runtime SKIP passed. |
+| Mutation `default-schedule` | default | `0faa40b241176e4bc2a998a7cd8a73a93e70edff` | `20261214155545-6084e1fd` | Green control exit 0, expected-red mutant exit 201, green restored test exit 0. |
+| Mutations `mainnet-schedule`, `testnet-window`, `version-marker` | scheduled | `0faa40b241176e4bc2a998a7cd8a73a93e70edff` | `20261214155545-6084e1fd` | Each had green control exit 0, expected-red mutant exit 201 and green restored test exit 0. |
+
+Job `20261218203909-205fe75b` then measured branch-head commit
+`b6fd0b171902bfd585eaa25053cbc880a69bc174` in new default and scheduled build
+copies, without changing source code. Every targeted suite exited 0. The full
+runs exited 201 as detailed below.
+
+| Suite/result | Build | Source commit | Job | Result |
+|---|---|---|---|---|
+| `pq_version_identity_tests` | default | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 3/3 cases and 49/49 assertions. |
+| `pq_version_identity_tests` | scheduled | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 3/3 cases and 49/49 assertions. |
+| `pq_testnet_schedule_tests` | default | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 3/3 cases and 150/150 assertions. |
+| `pq_testnet_schedule_tests` | scheduled | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 3/3 cases and 149/149 assertions. |
+| `pq_cap_tests` | default | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 35/35 cases and 3,378/3,378 assertions. |
+| `pq_cap_tests` | scheduled | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 35/35 cases and 3,379/3,379 assertions. |
+| `versionbits_tests` | default | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 3/3 cases and 28,302/28,302 assertions. |
+| `versionbits_tests` | scheduled | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 0; 3/3 cases and 28,208/28,208 assertions. |
+| Full `test_bitcoin` | default | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 201; 524/526 cases and 5,328,254/5,328,256 assertions passed. |
+| Full `test_bitcoin` | scheduled | `b6fd0b171902bfd585eaa25053cbc880a69bc174` | `20261218203909-205fe75b` | Exit 201; 524/526 cases and 5,351,099/5,351,101 assertions passed. |
+
+Each `b6fd0b171902bfd585eaa25053cbc880a69bc174` full run had exactly the two
+KNOWN `nLastPOWBlock`-related failures `miner_tests/CreateNewBlock_validity`
+and `validation_block_tests/mempool_locks_reorg`, both rejecting proof-of-work
+at height 111. No NEW failure occurred. The scheduled-only `pq_cap_tests` and
+`pq_mldsa_tests` failures recorded at `ac59aba` no longer appeared at `b6fd0b1`.
 
 The option is off by default. A grep of the release/beta build paths for
 `--enable-pq-testnet-schedule` found no matches (expected no-match exit 1), as

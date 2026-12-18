@@ -66,6 +66,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <set>
+#include <sstream>
 
 #ifndef WIN32
 #include <attributes.h>
@@ -492,6 +493,17 @@ void SetupServerArgs()
     gArgs.AddArg("-zmqpubrawblockhwm=<n>", strprintf("Set publish raw block outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     gArgs.AddArg("-zmqpubrawtxhwm=<n>", strprintf("Set publish raw transaction outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
 #else
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    // Keep these registered and visible to the prefix scan below even when ZMQ
+    // support is not compiled in, so the private build fails closed with its
+    // own clear error instead of silently accepting a hidden compatibility arg.
+    for (const char* name : {"-zmqpubhashblock=<address>", "-zmqpubhashtx=<address>",
+                             "-zmqpubrawblock=<address>", "-zmqpubrawtx=<address>",
+                             "-zmqpubhashblockhwm=<n>", "-zmqpubhashtxhwm=<n>",
+                             "-zmqpubrawblockhwm=<n>", "-zmqpubrawtxhwm=<n>"}) {
+        gArgs.AddArg(name, "ZeroMQ support is not compiled in; all -zmqpub options are refused by the private main-parameter guard.", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
+    }
+#else
     hidden_args.emplace_back("-zmqpubhashblock=<address>");
     hidden_args.emplace_back("-zmqpubhashtx=<address>");
     hidden_args.emplace_back("-zmqpubrawblock=<address>");
@@ -500,6 +512,7 @@ void SetupServerArgs()
     hidden_args.emplace_back("-zmqpubhashtxhwm=<n>");
     hidden_args.emplace_back("-zmqpubrawblockhwm=<n>");
     hidden_args.emplace_back("-zmqpubrawtxhwm=<n>");
+#endif
 #endif
 
     gArgs.AddArg("-checkblocks=<n>", strprintf("How many blocks to check at startup (default: %u, 0 = all)", DEFAULT_CHECKBLOCKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
@@ -999,6 +1012,25 @@ bool CheckPqPrivateMainParamsArgs(const ArgsManager& args, const std::string& ch
         error = prefix + "this test-only build schedules DEPLOYMENT_PQ_MLDSA on main-chain parameters and must never join the public network; "
                 "start it only on an isolated private chain with -pqprivatemainparams and a loopback-only, connect-only network configuration";
         return false;
+    }
+    // Scan the registered argument names exposed by ArgsManager rather than a
+    // fixed list: every current and future publisher, including HWM variants,
+    // is dangerous because its endpoint need not be loopback. IsArgSet checks
+    // the effective command-line/config setting and remains true for empty and
+    // negated values. The flagged no-ZMQ build registers these as visible args
+    // above for the same prefix scan. AppInitParameterInteraction is called at
+    // src/bitcoind.cpp:110, before AppInitMain at src/bitcoind.cpp:146 and thus
+    // before ZMQ notification or P2P network initialization.
+    std::istringstream registered_args(args.GetHelpMessage());
+    std::string line;
+    while (std::getline(registered_args, line)) {
+        if (line.rfind("  -zmqpub", 0) != 0) continue;
+        const size_t value_separator = line.find('=', 2);
+        const std::string name = line.substr(2, value_separator == std::string::npos ? std::string::npos : value_separator - 2);
+        if (args.IsArgSet(name)) {
+            error = prefix + name + " is not allowed in the private main-parameter build";
+            return false;
+        }
     }
     const std::vector<std::string> connect = args.GetArgs("-connect");
     if (args.IsArgNegated("-connect") || connect.empty()) {

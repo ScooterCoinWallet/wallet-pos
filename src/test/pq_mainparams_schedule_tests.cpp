@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -289,21 +290,35 @@ ThresholdState PqState(const CBlockIndex* tip, const Consensus::Params& params)
 }
 
 #ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
-//! Parse argv into a fresh manager that knows every option the guard reads.
-std::unique_ptr<ArgsManager> GuardArgs(const std::vector<std::string>& argv)
+class GuardArgsManager : public ArgsManager
 {
-    std::unique_ptr<ArgsManager> args(new ArgsManager());
+public:
+    bool ReadConfig(const std::string& config, std::string& error)
+    {
+        std::istringstream stream(config);
+        return ReadConfigStream(stream, "guard-test.conf", error);
+    }
+};
+
+//! Parse argv and optional config text into a fresh manager known to the guard.
+std::unique_ptr<ArgsManager> GuardArgs(const std::vector<std::string>& argv, const std::string& config = "")
+{
+    std::unique_ptr<GuardArgsManager> args(new GuardArgsManager());
     for (const char* name : {"-pqprivatemainparams", "-connect", "-addnode", "-seednode",
                              "-externalip", "-proxy", "-onion", "-dnsseed", "-forcednsseed",
                              "-discover", "-upnp", "-listen", "-listenonion", "-bind",
-                             "-whitebind"}) {
+                             "-whitebind", "-zmqpubhashblock", "-zmqpubhashtx",
+                             "-zmqpubrawblock", "-zmqpubrawtx", "-zmqpubhashblockhwm",
+                             "-zmqpubhashtxhwm", "-zmqpubrawblockhwm", "-zmqpubrawtxhwm",
+                             "-zmqpubsequence", "-zmqpubfuture"}) {
         args->AddArg(name, "", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     }
     std::vector<const char*> raw{"scootercoind"};
     for (const std::string& arg : argv) raw.push_back(arg.c_str());
     std::string error;
     BOOST_REQUIRE_MESSAGE(args->ParseParameters(raw.size(), raw.data(), error), error);
-    return args;
+    if (!config.empty()) BOOST_REQUIRE_MESSAGE(args->ReadConfig(config, error), error);
+    return std::unique_ptr<ArgsManager>(args.release());
 }
 
 const std::vector<std::string> ISOLATED{
@@ -334,9 +349,10 @@ void CheckAccepted(const std::vector<std::string>& argv, const std::string& chai
     BOOST_CHECK_MESSAGE(CheckPqPrivateMainParamsArgs(*args, chain, error), chain + ": " + error);
 }
 
-void CheckRefused(const std::vector<std::string>& argv, const std::string& chain, const std::string& reason)
+void CheckRefused(const std::vector<std::string>& argv, const std::string& chain, const std::string& reason,
+                  const std::string& config = "")
 {
-    const auto args = GuardArgs(argv);
+    const auto args = GuardArgs(argv, config);
     std::string error;
     const bool accepted = CheckPqPrivateMainParamsArgs(*args, chain, error);
     std::string joined;
@@ -538,6 +554,25 @@ BOOST_AUTO_TEST_CASE(guard_refuses_every_routed_or_discovering_configuration)
     CheckRefused(Isolated({"-listen=1", "-bind=127.0.0.1:41004", "-bind=[::]:41005"}), main, "-bind must be");
     CheckRefused(Isolated({"-listen=1", "-whitebind=noban@0.0.0.0:41005"}), main, "-whitebind must be");
     CheckRefused(Isolated({"-listen=1", "-whitebind=192.0.2.1:41005"}), main, "-whitebind must be");
+}
+
+BOOST_AUTO_TEST_CASE(guard_refuses_every_zmq_publisher_setting)
+{
+    const std::string main = CBaseChainParams::MAIN;
+    const std::string suffix = " is not allowed in the private main-parameter build";
+    CheckAccepted(ISOLATED, main);
+    for (const char* option : {"-zmqpubhashblock", "-zmqpubhashtx", "-zmqpubrawblock",
+                               "-zmqpubrawtx", "-zmqpubhashblockhwm", "-zmqpubhashtxhwm",
+                               "-zmqpubrawblockhwm", "-zmqpubrawtxhwm", "-zmqpubsequence",
+                               "-zmqpubfuture"}) {
+        CheckRefused(Isolated({std::string(option) + "=tcp://192.0.2.1:41490"}), main,
+                     std::string(option) + suffix);
+    }
+    CheckRefused(Isolated({"-zmqpubrawblock="}), main, "-zmqpubrawblock" + suffix);
+    CheckRefused(Isolated({"-nozmqpubrawblock"}), main, "-zmqpubrawblock" + suffix);
+    CheckRefused(ISOLATED, main, "-zmqpubhashtx" + suffix,
+                 "zmqpubhashtx=tcp://192.0.2.1:41491\n");
+    CheckRefused(ISOLATED, main, "-zmqpubrawtx" + suffix, "nozmqpubrawtx=1\n");
 }
 #endif
 

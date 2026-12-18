@@ -53,6 +53,7 @@ values below are the effective values:
 | at least one `-connect`, not `-noconnect` | `at least one -connect=<loopback address> is required` |
 | every `-connect`, `-addnode`, `-seednode`, `-externalip` is a numeric 127.0.0.0/8 or `::1` address (host names are never resolved and are refused; `0.0.0.0` is refused) | `-connect must be a numeric 127.0.0.0/8 or ::1 address, got '...'` (likewise for the other options) |
 | no `-proxy` and no `-onion` (a proxy can relay to a routed network even from loopback) | `-proxy is not allowed` / `-onion is not allowed` |
+| no `-zmqpub*` argument from the command line or config file, including empty, negated, high-water-mark and future publisher names (an endpoint need not be loopback) | `-zmqpub<name> is not allowed in the private main-parameter build` |
 | `-dnsseed`, `-discover`, `-upnp`, `-listenonion` are effectively 0; `-forcednsseed` is not 1 | `-dnsseed=0 is required` (likewise) |
 | `-listen=0`, or every `-bind`/`-whitebind` is a numeric loopback address and at least one is given | `-listen=0 or a loopback -bind/-whitebind is required`, `-bind must be ...`, `-whitebind must be ...` |
 
@@ -62,7 +63,9 @@ When the guard passes, the node logs a startup warning naming the test-only buil
 
 The guard is a startup check. It does not filter the `addnode` RPC: the private
 chain must additionally run in a network namespace whose only interface is
-loopback, as the test below does, and RPC must stay bound to loopback.
+loopback, as the test below does, and RPC must stay bound to loopback. The
+reviewed proposal to filter the `addnode` RPC was rejected by the operator;
+namespace isolation, rather than RPC filtering, is the defence.
 
 In a **default build** `-pqprivatemainparams` is not a registered option. On the
 command line it is rejected (`Error parsing command line arguments: Invalid
@@ -161,8 +164,9 @@ configuration file, and that the deployment is unscheduled on a fresh main-chain
 datadir at height 0. The flagged run proves each refusal (no flag, flag set to 0,
 non-loopback or `0.0.0.0` `-connect`, missing `-connect`, `-dnsseed=1`,
 `-discover=1`, `-upnp=1`, `-listenonion=1`, non-loopback `-bind`, `-listen=1`
-without a bind, `-proxy`, the flag on regtest) with exit status 1 and the
-documented error. It then starts two flagged nodes connected to each other over
+without a bind, `-proxy`, `-zmqpubrawblock` on the command line,
+`zmqpubhashtx` in the config file, the flag on regtest) with exit status 1 and
+the documented error. It then starts two flagged nodes connected to each other over
 loopback and checks the scheduled deployment and the marker in both version
 outputs, `getnetworkinfo` and the peer's user agent. Finally it compares the
 consensus view and version text with the default run. Testnet runtime is an

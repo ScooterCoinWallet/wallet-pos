@@ -65,6 +65,7 @@ OPTION_REASONS = {
     "-pqprivatemainparams": "runtime opt-in required by the flagged build",
     "-regtest": "row checks the chain restriction of the runtime flag",
     "-proxy": "row checks the proxy refusal",
+    "-zmqpubrawblock": "row checks that every ZMQ publisher is refused",
 }
 
 
@@ -381,6 +382,14 @@ def run_scheduled(rig, observations):
     ]
     for row, extra, error in refusals:
         expect_refusal(rig, row, extra, error)
+    zmq_error = "is not allowed in the private main-parameter build"
+    expect_refusal(rig, "flagged-zmqpub-command-line-refused",
+                   flag + [loop, "-listen=0", "-zmqpubrawblock=tcp://192.0.2.1:41490"]
+                   + ISOLATED_NET, "-zmqpubrawblock " + zmq_error)
+    expect_refusal(rig, "flagged-zmqpub-config-refused",
+                   flag + [loop, "-listen=0"] + ISOLATED_NET,
+                   "-zmqpubhashtx " + zmq_error,
+                   "zmqpubhashtx=tcp://192.0.2.1:41491\n")
 
     # Two flagged nodes, each listening on loopback and connect-only to the other.
     p2p = [rig.port(), rig.port()]

@@ -1,3 +1,44 @@
+# WP3a live long-run start
+
+The WP3a P daemon was built from `3f0c058ac7c53a03fbc7ccfa56ea755ac55439b0`
+with `--enable-pq-mainparams-schedule`. Its ELF SHA-256 is
+`a05bdb71b8d2c633ce610015b38f2c7b297fc15bd920ef113212771065c884ba`; the CLI
+SHA-256 is `ee318e323883f436cf8f84182cecc97eaef6c597c26fd788d5aa36731e2e954c`.
+Both version outputs and P's network user agent carry `pqmainsched`. The focused
+`pq_mainparams_schedule_tests` C++ suite passed all seven cases.
+
+R and fresh P first synchronized at the 2500-block snapshot's own mock time and
+agreed on its best hash and serialized UTXO hash. Segment mock time then follows
+the segment target. Main parameters cap effective `nMaxTipAge` at
+`0.8 * 150 * 100 = 12000` seconds, so the two-node driver uses 64-block (9600
+second) clean-stop segments. An attempted 500-block segment left R in IBD and
+unable to serve headers; R itself accepted the submitted block. This was a test
+setup error, not a released-binary rejection, and the attempt was discarded from
+the resumed chain and its throughput rows.
+
+The first 64-block segment stopped and restarted cleanly at height 2564. The
+external `stop` command then stopped both nodes cleanly at height 2611. `resume`
+re-verified height, best hash, chainwork and the complete UTXO comparison at that
+tip and advanced to 2612. The first 112 resumed-chain rows measured:
+
+| Measurement | Value |
+|---|---:|
+| Total hash rate, four workers | 6699.701445 H/s |
+| Mining + `submitblock`, per block | 0.775358 s |
+| Projection excluding segment restart overhead | 3.431 days |
+
+The restart overhead is measured separately by the live status/receipts and is
+not hidden in the per-block mining figure. At the first checkpoint, height 5000,
+R and P both left IBD and agreed on best hash
+`719c6252c9514ff40aa25e62d7c86999a13ce3a38ccda2f0e0ef18b3edadd55d`,
+chainwork `0000000000000000000000000000000000000000000000000000000001488010`
+and serialized UTXO hash
+`f58aa137093b82cbde87d5674f1ab76fdc6073b6f8e7a07785cef001f211274b`.
+P reported DEPLOYMENT_PQ_MLDSA `started`. Both nodes stopped cleanly, the R/P
+snapshot recorded their identities and agreement, and the detached supervisor
+then resumed above 5000. The full PoW run remains in progress under the later
+watch jobs; this is not a completion or activation result.
+
 # FIX-A measured result: 2500-block powLimit chain
 
 ## Decision

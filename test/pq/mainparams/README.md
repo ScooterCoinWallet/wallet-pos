@@ -204,11 +204,108 @@ When the persisted tip already equals the target, `--snapshot-out` permits a
 snapshot-only clean start/stop without mining a duplicate block; otherwise an
 already-complete target is refused.
 
-For a multi-day WP3 run, a future driver should keep one detached process in one
-long-lived namespace, append progress to a log, and make clean-stop snapshots at
-regular heights. After any interruption, resume only from a clean snapshot (or
-from the datadir after a verified clean RPC stop), never from a live or copied
-in-use datadir.
+## Long run (WP3)
+
+`longrun.py` extends the measurement rig with a detached, resumable R/P run to
+the last PoW height 385021. R is still the only authority for released-binary
+claims. P must be built from a recorded source commit with
+`--enable-pq-mainparams-schedule`; its ELF hash and the `pqmainsched` version and
+user-agent markers are checked. P uses `-pqprivatemainparams` and connects only
+to R. After every mined block the supervisor waits for P to accept the same tip.
+It never stakes.
+
+The first checkpoint is 5000. Later checkpoints are every 25000 blocks and the
+final height 385021, so 100000 (BIP34) is included. A checkpoint waits for P,
+compares height, best hash, chainwork, serialized UTXO hash, amount, transaction
+count and UTXO count, writes a receipt, stops both nodes over RPC, re-verifies
+both binary identities, and only then copies the R/P datadirs and synthetic seed
+into a clean snapshot. Mining is divided into clean-stop segments of at most 64
+blocks inside each checkpoint interval. Every segment starts with
+`mocktime = 1477265354 + segment_target * 150 + 16`. Main parameters cap the
+effective maximum tip age at `0.8 * 150 * 100 = 12000` seconds; a 64-block
+segment spans 9600 seconds, so R can serve P at segment start and ends out of
+IBD. This applies FIX-A's startup mock-time rule with the shorter segments needed
+for a two-node run. A fresh P first synchronizes at the snapshot tip's mock time
+and is then restarted with the first segment's mock time.
+
+Milestone snapshots 100000 and 385021 plus the latest two periodic snapshots are
+retained. With the FIX-A marginal disk projection, two live datadirs approach
+2.98 GiB at the final tip. Live data plus the retained snapshots and the 100000
+milestone are expected to remain around 13 GiB; the private build and Wine prefix
+are additional. Snapshots and `unclean-*` preservation directories are private,
+copy-on-use chain data and are never committed.
+
+Start the detached supervisor with a fresh copy of the FIX-A snapshot:
+
+```bash
+test/pq/mainparams/run.sh --mode longrun --action start \
+  --workdir "$PQ_WORK/longrun" \
+  --release-root "$RELEASE_BIN" --release-zip "$RELEASE_ZIP" \
+  --wine-root "$WINE_ROOT" --wine-prefix-template "$WINE_PREFIX_TEMPLATE" \
+  --p-daemon "$PQ_WORK/build-F/src/scootercoind" \
+  --p-source-commit FULL_40_HEX_COMMIT --p-sha256 FULL_64_HEX_SHA256 \
+  --snapshot-source "$FIX_A_SNAPSHOT_2500" \
+  --evidence-copy "$PUBLIC_EVIDENCE_DIRECTORY" --workers 4
+```
+
+The controller starts one persistent `unshare -Urnpf --mount-proc` namespace and
+returns after the initial R/P agreement. It refuses to start any node unless the
+namespace has only loopback, no routes and no external connectivity. The same
+isolation check runs around every node restart and after cleanup; peer checks
+allow only the two fixed loopback endpoints 39010/39011. RPC uses 39020/39021.
+The miner and both nodes run at nice 10, with at most four miner workers.
+
+The machine-readable `status.json` contains height, best hash, measured hash
+rate, ETA, namespace PIDs, checkpoint agreement, clean-shutdown state and the
+last error. `evidence/receipts.jsonl` records every non-default option and its
+reason, all R/P identities, chain state and the powLimit deviation. Sanitized
+receipts, progress and status are copied to the requested evidence directory.
+Control commands need only the run directory:
+
+```bash
+test/pq/mainparams/run.sh --mode longrun --action status --workdir "$PQ_WORK/longrun"
+test/pq/mainparams/run.sh --mode longrun --action stop   --workdir "$PQ_WORK/longrun"
+test/pq/mainparams/run.sh --mode longrun --action resume --workdir "$PQ_WORK/longrun"
+```
+
+An `flock`-held lock prevents two supervisors. Repeating `start` or `resume`
+while running is a no-op. `stop` creates a request file and waits for clean RPC
+shutdown. A clean `resume` reopens the datadirs and re-verifies R/P agreement at
+the resume tip before mining. After an unclean interruption it preserves any
+old nodes directory as `unclean-*`, restores the newest valid clean snapshot
+(or the original 2500 snapshot before the first checkpoint), and then performs
+the same resume agreement check. A terminal R rejection writes
+`STOP / RELEASED BINARY REJECTS` to the log/status, preserves the datadirs and
+refuses automatic resume. R/P disagreement similarly stops with
+`STOP / R-P STATE DISAGREEMENT`.
+
+WSL can stop a distro when its last client session exits. Keep the distro alive
+without a service, scheduled task, administrator rights or a visible window by
+starting a hidden Windows process and recording its PID in the private evidence:
+
+```powershell
+$p = Start-Process -FilePath wsl.exe -WindowStyle Hidden -PassThru `
+  -ArgumentList @('-d','Ubuntu-20.04','--exec','sleep','infinity')
+$p.Id
+# Stop only after the long-run supervisor itself has stopped:
+Stop-Process -Id $p.Id
+```
+
+Measure survival by ending every other WSL client session, waiting at least
+three minutes, and checking from a new session that the height advanced. Do not
+stop this keep-alive while the detached run is active.
+
+Run the supervisor unit tests with:
+
+```bash
+test/pq/mainparams/run.sh --self-test longrun-unit
+```
+
+They cover checkpoint selection, green agreement, best-hash and UTXO-hash
+negative comparisons, lock exclusion and snapshot retention. The release run
+additionally performs a mutation in a private copy of `longrun.py`: ignoring
+comparison differences must make the unit suite red; restoring the copy must
+make it green again. No mutation is committed.
 
 The quick native sanity check starts a fresh R-src with `-assumevalid=0` and
 connects it only to the snapshot's R:

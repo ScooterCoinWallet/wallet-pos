@@ -147,6 +147,15 @@ static void *search_worker(void *opaque) {
         int any = atomic_load(&state->failed);
         for (int i = 0; i < state->workers; ++i) any |= state->found[i];
         if (any) break;
+        /* Keep every found flag stable until all workers have observed it.
+         * Without this second barrier a fast worker could clear its proof at
+         * the next round before a slower worker read it, losing the solution
+         * and leaving the workers searching different logical rounds. */
+        barrier_result = pthread_barrier_wait(&state->barrier);
+        if (barrier_result != 0 && barrier_result != PTHREAD_BARRIER_SERIAL_THREAD) {
+            atomic_store(&state->failed, 1);
+            return NULL;
+        }
     }
     return NULL;
 }

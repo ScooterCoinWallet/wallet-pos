@@ -9,6 +9,16 @@ The source audit is in [PARAMETER_AUDIT.md](PARAMETER_AUDIT.md).
 The external miner uses deterministic 150-second block times, a synthetic
 coinbase key held by R's fresh wallet, Scrypt-1024/1/1, and one to four worker
 threads. Every nonce is independently verified in Python before submission.
+`--difficulty-mode=retarget` preserves WP1's intended retarget schedule.
+`--difficulty-mode=powlimit` instead sets every PoW header to `1f0fffff`, the
+compact encoding of main `powLimit`. The latter is an explicit measurement
+shortcut, not the intended schedule: release commit 82ff8754 has the contextual
+retarget-equality checks commented out at `src/validation.cpp:3865-3866` and
+`4012-4013`, while `CheckProofOfWork` still requires a valid target no greater
+than `powLimit` (`src/pow.cpp:159-175`). The same checks are commented out in
+pq-wallet-dev at `src/validation.cpp:4292-4293` and `4439-4440`; its PoW range
+check is also `src/pow.cpp:159-175`. Every block row, receipt and snapshot names
+the selected mode and this deviation.
 The driver reuses `verify_release` and `isolation_snapshot` from
 `test/pq/releasenet/releasenet_common.py`; it does not modify that rig or the
 old-binary wrappers.
@@ -30,9 +40,12 @@ Isolation is checked at start, before and after every node start/restart, at the
 end, and after cleanup. Nodes use `-dnsseed=0 -discover=0 -upnp=0
 -listenonion=0 -onlynet=ipv4` and explicit `-connect=0` or the other private
 node. Nodes run at nice level 10 with one script-validation thread. The miner
-runs at nice level 10 and defaults to four cores. Every normal command should
-be bounded externally with `timeout 540`; a longer mining run can be continued
-from its snapshot rather than sharing a live datadir.
+runs at nice level 10 and defaults to four cores. Bound every foreground tool
+call with `timeout 540`. A long run may be detached inside its own persistent
+private namespace with output appended to a log, then polled by bounded calls.
+After a clean RPC stop, `--resume-workdir` explicitly reopens that same private
+workdir and continues from R's datadir tip; alternatively copy a snapshot and
+use `--resume-from`. Never share a live datadir.
 
 Use fresh private paths outside `/mnt`. Never pass an installed system daemon,
 an existing wallet, public chain data, or a public-network datadir. The release
@@ -106,7 +119,8 @@ block validity.
 ## Mine and snapshot
 
 ```bash
-timeout 540 test/pq/mainparams/run.sh --mode mine --target-height 2500 --workers 4 \
+timeout 540 test/pq/mainparams/run.sh --mode mine --difficulty-mode powlimit \
+  --target-height 2500 --workers 4 \
   --release-root RELEASE_BIN --release-zip RELEASE_ZIP --wine-root WINE_ROOT \
   --wine-prefix-template PREFIX_TEMPLATE --r-src R_SRC --workdir WORK_MINE \
   --snapshot-out SNAPSHOT_2500
@@ -134,7 +148,8 @@ neither is supplied, the driver creates a random synthetic seed and stores it as
 mode-600 `private-seed` in the private workdir. The seed and derived private key never enter evidence or committed
 files. Reusing the seed reproduces the coinbase key, block assembly and block
 times. For an ordinary measurement run, omitting it is safer than placing key
-material in shell history.
+material in shell history. A resume requires the original seed and datadir;
+`--resume-workdir` finds both in the existing private run directory.
 
 For repeated option controls, `--proof-cache` may name a prior `blocks.jsonl`
 from the same seed. A cached nonce is accepted only after independent Scrypt
@@ -145,11 +160,15 @@ hashes/time and cannot be used for a throughput projection.
 The miner includes BIP34 height encoding from block 1 and uses the release
 subsidy, including the special height-2 subsidy. Its C worker threads search
 consecutive nonce chunks in lockstep; the first solution-bearing round selects
-the lowest nonce in that round independent of thread scheduling. The release
-retarget calculation is applied at every 2016-block boundary.
+the lowest nonce in that round independent of thread scheduling. In `retarget`
+mode the release calculation is applied at every 2016-block boundary. In
+`powlimit` mode those boundaries deliberately do not change `1f0fffff`.
 
 `evidence/blocks.jsonl` records each block's nonce, bits, hashes, total/per-core
-hash rate, mining time, `submitblock` time and tip. Milestone receipts add full
+hash rate, mining time, `submitblock` time and tip. R's `debug=bench`
+`Connect block` interval is recorded separately as `r_validation_seconds`; it is
+a subset of the `submitblock` RPC interval and is not added a second time in the
+combined mining-plus-submission total. Milestone receipts add full
 sanitized argv and a reason for every option, R/R-src binary identities, chain
 height/hash/work, IBD and deployment state where exposed, memory and datadir
 size. Exact local argv is retained separately as private receipts. The driver
@@ -157,27 +176,46 @@ prints only milestone summaries; full diagnostics stay in log files.
 
 After clean RPC shutdown, the snapshot contains the R datadir, synthetic seed,
 final height/hash/work, option set and binary/miner identities. Treat it as
-private and copy-on-use. Never start two nodes on the same live datadir. A fresh
-mining run whose projection exceeds seven days writes `STOP / INFEASIBLE
-PROJECTION`, preserves its summary and requested snapshot, and returns exit 4;
-this is a campaign decision result, not a node-validation failure.
+private and copy-on-use. Never start two nodes on the same live datadir. The
+summary prices both the untouched retarget schedule from genesis and a complete
+powLimit chain. The cheapest result produces an exact `DECISION: CONTINUE ...`
+or `DECISION: STOP / INFEASIBLE PROJECTION ...` line. A projection above seven
+days returns exit 4; this is a campaign decision result, not a validation
+failure.
 
 ## Resume and native fresh-sync control
 
-A later PoW phase can resume a snapshot copy without re-mining earlier blocks:
+A later PoW phase resumes a **copy** of the 2500-block snapshot without
+re-mining earlier blocks. Copy `SNAPSHOT_2500` to a private staging path, then
+run each bounded segment in a fresh workdir:
 
 ```bash
-timeout 540 test/pq/mainparams/run.sh --mode mine --resume-from SNAPSHOT_2500 \
-  --target-height 385021 --workers 4 [same input arguments] \
-  --workdir WORK_RESUMED --snapshot-out SNAPSHOT_385021
+timeout 540 test/pq/mainparams/run.sh --mode mine --difficulty-mode powlimit \
+  --resume-from SNAPSHOT_2500 --target-height 10000 --workers 4 \
+  [same input arguments] --workdir WORK_10000 --snapshot-out SNAPSHOT_10000
 ```
+
+Repeat with the previous snapshot as `--resume-from`, increasing the target and
+using a new workdir/snapshot pair. For each target, startup mock time is exactly
+`1477265354 + target * 150 + 16`; do not carry an earlier target's mock time into
+a later segment. A clean stop followed by `--resume-workdir` can instead extend
+the same private workdir, and its summary includes earlier `blocks.jsonl` rows.
+When the persisted tip already equals the target, `--snapshot-out` permits a
+snapshot-only clean start/stop without mining a duplicate block; otherwise an
+already-complete target is refused.
+
+For a multi-day WP3 run, a future driver should keep one detached process in one
+long-lived namespace, append progress to a log, and make clean-stop snapshots at
+regular heights. After any interruption, resume only from a clean snapshot (or
+from the datadir after a verified clean RPC stop), never from a live or copied
+in-use datadir.
 
 The quick native sanity check starts a fresh R-src with `-assumevalid=0` and
 connects it only to the snapshot's R:
 
 ```bash
-timeout 540 test/pq/mainparams/run.sh --mode sync --snapshot-from SNAPSHOT_2500 \
-  [same input arguments] --workdir WORK_SYNC
+timeout 540 test/pq/mainparams/run.sh --mode sync --difficulty-mode powlimit \
+  --snapshot-from SNAPSHOT_2500 [same input arguments] --workdir WORK_SYNC
 ```
 
 It requires identical height, best hash, chainwork, serialized UTXO hash,
@@ -185,8 +223,9 @@ amount and UTXO counts. `sync-summary.json` records native fresh-sync wall time
 and seconds per block. R remains the authority for released-binary claims;
 R-src is only a comparison/control.
 
-## Measured WP1 result
+## Measured results
 
-The executed measurements and projection are recorded in
+The FIX-A 2500-block powLimit measurement and both full-chain projections,
+followed by the retained WP1 retarget measurement, are recorded in
 [MEASUREMENTS.md](MEASUREMENTS.md). Evidence and chain data are intentionally
 not committed to this public repository.

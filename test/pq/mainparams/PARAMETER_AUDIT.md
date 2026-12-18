@@ -69,17 +69,35 @@ first interval and 2016 blocks thereafter (`src/pow.cpp:77-87`).
 Consequently the deterministic 150-second schedule does **not** stay exactly at
 `1e0fffff`. Its first two retargets are `1e104dc8` and `1e109d1a`. The initial
 `1e0ffff0` target requires about 1,048,592 expected hashes per block. The
-configured `powLimit` itself compacts to `1f0fffff` (about 4,096 hashes), but
-using that easier value before the schedule reaches it would bypass the
-intended retarget rule even though the released equality check is commented
-out. The miner does not do that. The projection sums
-`2^256 / target(nBits)` at every future height rather than using a constant
-minimum-difficulty estimate.
+configured `powLimit` itself compacts to `1f0fffff` (about 4,096 hashes).
 
 The release has the contextual `nBits == GetNextWorkRequired(...)` checks
-commented out at `src/validation.cpp:3863-3866` and `src/validation.cpp:4011-4013`.
-The miner nevertheless implements and records the release schedule. The WP1
-measurement is not represented as proof that R enforces retarget equality.
+commented out at `src/validation.cpp:3865-3866` and `4012-4013`.
+`AcceptBlockHeader` calls this contextual check and then `CheckBlockHeader`
+(`src/validation.cpp:3679-3702` and `4065-4183`); neither adds a retarget
+comparison. `UpdateHashProof` separately permits PoW through `nLastPOWBlock`,
+computes its proof hash and does not compare against the retarget schedule
+(`src/validation.cpp:3998-4054`). `CheckProofOfWork` accepts any nonzero,
+nonnegative, non-overflowing target at most `powLimit` whose Scrypt digest meets
+that target (`src/pow.cpp:159-175`). Chainwork merely accumulates the work
+represented by each header's bits; it selects the most-work chain rather than
+requiring a particular retarget value. IBD's minimum-work threshold is a
+separate node-state gate, measured by the option experiment rather than a block
+validity rule. The unconditional synchronized-checkpoint call selects an
+ancestor of the active private tip and permits extension above it.
+
+pq-wallet-dev has the same commented comparisons at
+`src/validation.cpp:4292-4293` and `4439-4440`, and the same PoW range check at
+`src/pow.cpp:159-175`. Its WP2 schedule option changes only PQ deployment times,
+not these PoW rules.
+
+The driver now exposes both modes. `retarget` retains WP1's intended schedule
+and exact-boundary self-tests. `powlimit` deliberately emits `1f0fffff` for
+every PoW block, deviating from `GetNextWorkRequired`; every receipt and block
+row records that deviation. This runtime acceptance is not represented as proof
+that either binary enforces retarget equality. The retarget projection still
+sums `2^256 / target(nBits)` from genesis, while the powLimit projection uses
+4,096 expected hashes per block.
 
 ## Time rules and IBD
 

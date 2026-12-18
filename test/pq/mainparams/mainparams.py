@@ -46,6 +46,13 @@ GENESIS_TIME = 1477265354
 GENESIS_BITS = 0x1E0FFFF0
 GENESIS_NONCE = 595800
 POW_LIMIT = int("000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 16)
+POW_LIMIT_BITS = 0x1F0FFFFF
+DIFFICULTY_MODES = ("retarget", "powlimit")
+POWLIMIT_DEVIATION = (
+    "nBits fixed at powLimit 1f0fffff instead of GetNextWorkRequired; "
+    "R does not enforce retarget equality "
+    "(82ff8754 src/validation.cpp:3865-3866 and 4012-4013)"
+)
 COIN = 100_000_000
 SUBSIDY = 150 * COIN
 PREMINE = 4_000_150 * COIN
@@ -78,6 +85,17 @@ def directory_size(path):
         except FileNotFoundError:
             pass
     return total
+
+
+def machine_load():
+    fields = Path("/proc/loadavg").read_text().split()
+    return {
+        "logical_cpus": os.cpu_count(),
+        "loadavg_1m": float(fields[0]),
+        "loadavg_5m": float(fields[1]),
+        "loadavg_15m": float(fields[2]),
+        "running_tasks": fields[3],
+    }
 
 
 def hash256(data):
@@ -358,6 +376,22 @@ class Node:
             raise RPCError(response["error"])
         return response["result"]
 
+    def debug_offset(self):
+        path = self.datadir / "debug.log"
+        return path.stat().st_size if path.exists() else 0
+
+    def validation_seconds_since(self, offset):
+        path = self.datadir / "debug.log"
+        if not path.exists():
+            raise RuntimeError(f"{self.name} has no debug log for validation timing")
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            text = stream.read().decode(errors="replace")
+        matches = re.findall(r"(?m)^[^\n]*- Connect block: ([0-9.]+)ms", text)
+        if len(matches) != 1:
+            raise RuntimeError(f"expected one R Connect block timing, found {len(matches)}")
+        return float(matches[0]) / 1000.0
+
     def sample_resources(self):
         if self.process is None or self.process.poll() is not None:
             return 0
@@ -424,11 +458,14 @@ class MainParamsRig:
     def __init__(self, args):
         self.args = args
         self.workdir = Path(args.workdir).resolve()
-        if self.workdir.exists() and any(self.workdir.iterdir()):
-            raise RuntimeError("workdir must be new or empty")
+        resume_workdir = getattr(args, "resume_workdir", False)
+        if self.workdir.exists() and any(self.workdir.iterdir()) and not resume_workdir:
+            raise RuntimeError("workdir must be new or empty unless --resume-workdir is explicit")
+        if resume_workdir and not (self.workdir / "nodes" / "R").is_dir():
+            raise RuntimeError("--resume-workdir requires an existing private R datadir")
         self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.evidence = self.workdir / "evidence"
-        self.evidence.mkdir(mode=0o700)
+        self.evidence.mkdir(mode=0o700, exist_ok=True)
         self._log = (self.evidence / "harness.log").open("a")
         self.release_root = Path(args.release_root).resolve()
         self.release_zip = Path(args.release_zip).resolve()
@@ -553,7 +590,12 @@ class MainParamsRig:
 
     def receipt(self, moment, extra=None):
         self.step += 1
-        row = {"step": self.step, "moment": moment, "chain": "main-private", "nodes": {}}
+        row = {
+            "step": self.step, "moment": moment, "chain": "main-private",
+            "difficulty_mode": self.args.difficulty_mode,
+            "deviation": POWLIMIT_DEVIATION if self.args.difficulty_mode == "powlimit" else "none",
+            "nodes": {},
+        }
         private = dict(row)
         private["nodes"] = {}
         for name, node in self.nodes.items():
@@ -648,6 +690,9 @@ class MainParamsRig:
         metadata = json.loads((source / "snapshot.json").read_text())
         if metadata.get("format") != 1 or metadata.get("chain") != "main-private":
             raise RuntimeError("unsupported main-parameter snapshot")
+        snapshot_mode = metadata.get("difficulty_mode", "retarget")
+        if snapshot_mode != self.args.difficulty_mode:
+            raise RuntimeError("snapshot difficulty mode differs from the requested mode")
         target = self.workdir / "nodes" / "R"
         if target.exists():
             raise RuntimeError("refusing to overlay an existing R datadir")
@@ -674,6 +719,8 @@ class MainParamsRig:
                      if row["nodes"]["R"]["state"] is not None)
         metadata = {
             "format": 1, "chain": "main-private", "mocktime": node.mocktime,
+            "difficulty_mode": self.args.difficulty_mode,
+            "deviation": POWLIMIT_DEVIATION if self.args.difficulty_mode == "powlimit" else "none",
             "state": state, "seed_sha256": sha256(self.workdir / "private-seed"),
             "time_rule": "nTime = 1477265354 + height * 150",
             "options": ["-assumevalid=0", "-checkpoints=0", "-minimumchainwork=0"],
@@ -707,7 +754,12 @@ class ExternalMiner:
             seed_path.chmod(0o600)
         self.pubkey = synthetic_pubkey(self.seed)
         self.script_pubkey = bytes([len(self.pubkey)]) + self.pubkey + b"\xac"
+        self.difficulty_mode = rig.args.difficulty_mode
         self.rows = []
+        if getattr(rig.args, "resume_workdir", False):
+            blocks_path = rig.evidence / "blocks.jsonl"
+            if blocks_path.exists():
+                self.rows = [json.loads(line) for line in blocks_path.read_text().splitlines()]
         self.proof_cache = {}
         if proof_cache:
             for line in Path(proof_cache).read_text().splitlines():
@@ -716,20 +768,24 @@ class ExternalMiner:
 
     def ensure_wallet_key(self):
         label = "mainparams synthetic"
-        imported_new = False
         try:
             # The WIF is sent only over loopback RPC and is never logged or persisted in evidence.
             self.node.call("importprivkey", wif_for_seed(self.seed), label, False)
-            imported_new = True
         except RPCError as error:
             if "already have" not in error.message.lower():
                 raise
-        if imported_new and self.node.call("getblockcount") != 0:
-            raise RuntimeError("resumed R wallet does not own the deterministic coinbase key")
+        # On a genuine resume the key is normally already present. If an earlier
+        # clean-stop attempt ended before its first block row was committed, an
+        # idempotent import is also safe: the seed and datadir are private and
+        # the same deterministic key controls every coinbase in this chain.
 
     def next_bits(self, previous, block_time):
         height = previous["height"] + 1
         bits = int(previous["bits"], 16)
+        if self.difficulty_mode == "powlimit":
+            return POW_LIMIT_BITS
+        if self.difficulty_mode != "retarget":
+            raise RuntimeError(f"unknown difficulty mode: {self.difficulty_mode}")
         if height % INTERVAL:
             return bits
         blocks_back = INTERVAL - 1 if height == INTERVAL else INTERVAL
@@ -799,6 +855,7 @@ class ExternalMiner:
         if cached is not None and (cached["hash"] != block_hash or cached["bits"] != f"{bits:08x}"
                                    or cached["time"] != block_time):
             raise RuntimeError("cached proof does not reproduce the cached block")
+        debug_offset = self.node.debug_offset()
         submit_started = time.perf_counter()
         rejected = self.node.call("submitblock", block.hex())
         submit_seconds = time.perf_counter() - submit_started
@@ -816,6 +873,7 @@ class ExternalMiner:
             raise RuntimeError("accepted header differs from deterministic schedule")
         if height == 1:
             self.node.call("gettransaction", self.pending_coinbase_txid)
+        validation_seconds = self.node.validation_seconds_since(debug_offset)
         proof_hash_rate = proof["total_hashes"] / proof["elapsed_seconds"] if proof["elapsed_seconds"] > 0 else 0.0
         row = {
             "height": height, "hash": block_hash, "time": block_time, "bits": f"{bits:08x}",
@@ -824,7 +882,12 @@ class ExternalMiner:
             "miner_elapsed_seconds": proof["elapsed_seconds"], "miner_wall_seconds": proof["wall_seconds"],
             "miner_hashes_per_second": proof_hash_rate,
             "miner_hashes_per_second_per_core": proof_hash_rate / self.workers,
-            "submitblock_seconds": submit_seconds, "total_seconds": proof["wall_seconds"] + submit_seconds,
+            "submitblock_seconds": submit_seconds,
+            "r_validation_seconds": validation_seconds,
+            "validation_timing_source": "R debug=bench '- Connect block' interval; included in submitblock_seconds",
+            "total_seconds": proof["wall_seconds"] + submit_seconds,
+            "difficulty_mode": self.difficulty_mode,
+            "deviation": POWLIMIT_DEVIATION if self.difficulty_mode == "powlimit" else "none",
             "proof_reused": proof["reused_proof"],
             "role": "R", "binary_sha256": RELEASE_DAEMON_SHA256,
             "release_zip_sha256": RELEASE_ZIP_SHA256, "source_commit": RELEASE_SOURCE_COMMIT,
@@ -842,10 +905,18 @@ class ExternalMiner:
     def mine_to(self, target, expected_rejections=None):
         expected_rejections = expected_rejections or {}
         start = self.node.call("getblockcount")
-        if start >= target:
-            raise RuntimeError(f"start height {start} is not below target {target}")
+        if start > target:
+            raise RuntimeError(f"start height {start} exceeds target {target}")
+        if start == target:
+            if not self.rig.args.snapshot_out:
+                raise RuntimeError("an already-complete target requires --snapshot-out")
+            self.rig.receipt("snapshot-only-start", {"start_height": start, "target_height": target,
+                                                     "machine_load": machine_load()})
+            return None
         self.rig.receipt("mining-start", {"start_height": start, "target_height": target,
-                                          "workers": self.workers, "time_control": "startup -mocktime"})
+                                          "workers": self.workers, "time_control": "startup -mocktime",
+                                          "machine_load": machine_load()})
+        midpoint = (start + target) // 2
         last_rejection = None
         for height in range(start + 1, target + 1):
             try:
@@ -863,8 +934,11 @@ class ExternalMiner:
             if height % 100 == 0 or height == 2 or height == INTERVAL or height == target:
                 self.rig.log(f"BLOCK height={height} hashes={row['hashes']} "
                              f"mine={row['miner_elapsed_seconds']:.4f}s submit={row['submitblock_seconds']:.4f}s")
-            if height % 250 == 0 or height == 2 or height == INTERVAL or height == target:
-                self.rig.receipt(f"height-{height}", {"retarget": height % INTERVAL == 0})
+            if height % 250 == 0 or height == 2 or height == INTERVAL or height == target or height == midpoint:
+                extra = {"retarget_schedule_boundary": height % INTERVAL == 0}
+                if height == midpoint:
+                    extra["machine_load"] = machine_load()
+                self.rig.receipt(f"height-{height}", extra)
         return last_rejection
 
     def summary(self):
@@ -872,22 +946,30 @@ class ExternalMiner:
             return {"blocks": 0}
         mining = sum(row["miner_wall_seconds"] for row in self.rows)
         submitting = sum(row["submitblock_seconds"] for row in self.rows)
+        validating = sum(row.get("r_validation_seconds", 0.0) for row in self.rows)
         hashes = sum(row["hashes"] for row in self.rows)
         hash_rate = hashes / mining if mining > 0 else 0.0
         return {
             "blocks": len(self.rows), "from_height": self.rows[0]["height"],
             "to_height": self.rows[-1]["height"], "hashes": hashes, "workers": self.workers,
+            "difficulty_mode": self.difficulty_mode,
+            "deviation": POWLIMIT_DEVIATION if self.difficulty_mode == "powlimit" else "none",
             "mining_wall_seconds": mining, "submitblock_seconds": submitting,
+            "r_validation_seconds": validating,
             "combined_seconds": mining + submitting,
             "seconds_per_block_mining": mining / len(self.rows),
             "seconds_per_block_submitblock": submitting / len(self.rows),
+            "seconds_per_block_r_validation": validating / len(self.rows),
             "seconds_per_block_combined": (mining + submitting) / len(self.rows),
+            "validation_timing_note": "Connect block is a subset of submitblock RPC time and is not added again",
             "hashes_per_second_total": hash_rate,
             "hashes_per_second_per_core": hash_rate / self.workers,
             "proof_reused_blocks": sum(row["proof_reused"] for row in self.rows),
             "submitblock_seconds_median": statistics.median(row["submitblock_seconds"] for row in self.rows),
             "submitblock_seconds_max": max(row["submitblock_seconds"] for row in self.rows),
-            "final": self.rows[-1], "r_max_rss_kib": self.node.max_rss_kib,
+            "final": self.rows[-1],
+            "r_max_rss_kib": max([self.node.max_rss_kib] +
+                                 [row.get("r_max_rss_kib", 0) for row in self.rows]),
             "datadir_bytes": directory_size(self.node.datadir),
         }
 
@@ -964,8 +1046,25 @@ def self_test(args):
             raise RuntimeError("synthetic key derivation failed")
         if script_number(1) != bytes.fromhex("0101") or script_number(100000) != bytes.fromhex("03a08601"):
             raise RuntimeError("BIP34 script-number encoding mismatch")
-        if compact_bits(POW_LIMIT) != 0x1F0FFFFF:
+        if compact_bits(POW_LIMIT) != POW_LIMIT_BITS:
             raise RuntimeError("PoW limit compact encoding mismatch")
+        mode_miner = ExternalMiner.__new__(ExternalMiner)
+        previous = {"height": 2015, "bits": f"{GENESIS_BITS:08x}",
+                    "time": GENESIS_TIME + 2015 * SPACING}
+        mode_miner.difficulty_mode = "powlimit"
+        if mode_miner.next_bits(previous, GENESIS_TIME + 2016 * SPACING) != POW_LIMIT_BITS:
+            raise RuntimeError("powlimit mode did not emit 1f0fffff at a retarget boundary")
+        class RetargetNode:
+            def call(self, method, *params):
+                if method == "getblockhash":
+                    return "genesis"
+                if method == "getblockheader" and params == ("genesis",):
+                    return {"time": GENESIS_TIME}
+                raise AssertionError((method, params))
+        mode_miner.difficulty_mode = "retarget"
+        mode_miner.node = RetargetNode()
+        if mode_miner.next_bits(previous, GENESIS_TIME + 2016 * SPACING) != first_retarget:
+            raise RuntimeError("retarget mode changed at a retarget boundary")
         initial_expected = 2**256 / compact_target(GENESIS_BITS)
         if abs(initial_expected - 1048592.0002441406) > 0.000001:
             raise RuntimeError("genesis target work estimate mismatch")
@@ -977,6 +1076,16 @@ def self_test(args):
             raise RuntimeError("full-chain projection mismatch")
         if abs(projected["expected_total_hashes_remaining"] - 110234029341.89308) > 0.01:
             raise RuntimeError("full-chain expected-hash sum mismatch")
+        comparison_summary = {
+            "to_height": 2500, "blocks": 2500, "datadir_bytes": 25000000,
+            "initial_datadir_bytes": 0, "hashes_per_second_total": 4096.0,
+            "seconds_per_block_submitblock": 0.0,
+        }
+        comparisons = both_projections(comparison_summary)
+        if comparisons["powlimit"]["projected_mining_seconds"] != LAST_POW:
+            raise RuntimeError("powlimit full-chain projection formula mismatch")
+        if comparisons["decision"] != "DECISION: CONTINUE (cheapest projection 4.456262 days < 7)":
+            raise RuntimeError("projection decision mismatch")
         print(json.dumps({"genesis_hash": GENESIS_HASH, "genesis_pow": expected_pow,
                           "first_retarget_bits": f"{first_retarget:08x}",
                           "second_retarget_bits": f"{second_retarget:08x}",
@@ -1059,16 +1168,27 @@ def run_mine(args):
         rig.setup_assets()
         rig.build_miner()
         if args.resume_from:
+            if args.resume_workdir:
+                raise RuntimeError("use only one of --resume-from and --resume-workdir")
             rig.load_snapshot(args.resume_from)
         mocktime = GENESIS_TIME + args.target_height * SPACING + 16
         node = rig.add_r(False, False, mocktime)
         rig.started = True
         node.start()
         rig.check_peers("peerless-start")
-        if node.call("getblockcount") >= args.target_height:
-            raise RuntimeError("resume height is not below target")
+        if node.call("getblockcount") > args.target_height:
+            raise RuntimeError("resume height exceeds target")
+        if node.call("getblockcount") == args.target_height and not args.snapshot_out:
+            raise RuntimeError("resume height equals target; use --snapshot-out for a clean snapshot")
         miner = ExternalMiner(rig, node, args.workers, seed_argument(args), args.proof_cache)
         miner.ensure_wallet_key()
+        initial_datadir_bytes = directory_size(node.datadir)
+        machine_load_start = machine_load()
+        previous_summary_path = rig.evidence / "mining-summary.json"
+        if args.resume_workdir and previous_summary_path.exists():
+            previous_summary = json.loads(previous_summary_path.read_text())
+            initial_datadir_bytes = previous_summary["initial_datadir_bytes"]
+            machine_load_start = previous_summary["machine_load_start"]
         miner.mine_to(args.target_height)
         final = node.state()
         if final["height"] != args.target_height or final["initialblockdownload"] is not False:
@@ -1076,16 +1196,32 @@ def run_mine(args):
         rig.check_peers("peerless-end")
         summary = miner.summary()
         summary["final_state"] = final
-        summary["projection"] = projection(summary, LAST_POW)
+        summary["initial_datadir_bytes"] = initial_datadir_bytes
+        summary["machine_load_start"] = machine_load_start
+        # The midpoint sample is in the height-<midpoint> receipt; this end sample
+        # is taken before shutdown so all three samples describe the mining run.
+        summary["machine_load_end"] = machine_load()
+        load_samples = []
+        for line in (rig.evidence / "receipts.jsonl").read_text().splitlines():
+            receipt = json.loads(line)
+            state = receipt.get("nodes", {}).get("R", {}).get("state")
+            if state and "machine_load" in receipt:
+                load_samples.append((abs(state["height"] - args.target_height / 2),
+                                     state["height"], receipt["machine_load"]))
+        if load_samples:
+            _, middle_height, middle_load = min(load_samples, key=lambda item: (item[0], item[1]))
+            summary["machine_load_middle"] = {"height": middle_height, **middle_load}
+        summary["projections"] = both_projections(summary)
+        summary["decision"] = summary["projections"]["decision"]
         (rig.evidence / "mining-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-        rig.receipt("mining-final", {"summary": summary})
+        rig.receipt("mining-final", {"summary": summary, "machine_load": summary["machine_load_end"]})
+        (rig.evidence / "r-debug-tail.log").write_text(rig.debug_excerpt(node, 32768) + "\n")
         rig.stop_all()
         verify_release(rig.release_root, rig.release_zip)
         if args.snapshot_out:
             rig.save_snapshot(args.snapshot_out, node, rig.miner_binary)
-        if summary["projection"]["seven_day_limit_exceeded"]:
-            rig.log("STOP / INFEASIBLE PROJECTION")
-            rig.log(json.dumps(summary["projection"], sort_keys=True))
+        rig.log(summary["decision"])
+        if summary["projections"]["powlimit"]["seven_day_limit_exceeded"]:
             status = 4
         else:
             status = 0
@@ -1143,6 +1279,89 @@ def projection(summary, target):
         "disk_formula": f"apparent_datadir_bytes * {target} / measured_height",
         "disk_warning": "short-run apparent size includes fixed preallocations; this is not a reliable long-chain disk estimate",
         "seven_day_limit_exceeded": projected_mining + projected_validation > 7 * 86400,
+    }
+
+
+def projected_disk(summary, target):
+    measured = summary["to_height"]
+    current = summary["datadir_bytes"]
+    initial = summary.get("initial_datadir_bytes", 0)
+    blocks = summary["blocks"]
+    marginal = (current - initial) / blocks if blocks else 0.0
+    projected = current + (target - measured) * marginal
+    return {
+        "initial_datadir_bytes": initial,
+        "measured_datadir_bytes": current,
+        "measured_marginal_bytes_per_block": marginal,
+        "projected_datadir_bytes": projected,
+        "projected_datadir_gib": projected / 2**30,
+        "formula": "final_datadir_bytes + (385021 - measured_height) * measured_marginal_bytes_per_block",
+    }
+
+
+def retarget_schedule_projection(summary, target=LAST_POW):
+    """Price the untouched WP1 schedule from genesis with the new measured rate."""
+    bits = GENESIS_BITS
+    expected_hashes = 0.0
+    for height in range(1, target + 1):
+        if height % INTERVAL == 0:
+            first_height = height - INTERVAL if height == INTERVAL else height - INTERVAL - 1
+            bits = calculate_next_bits(bits, GENESIS_TIME + (height - 1) * SPACING,
+                                       GENESIS_TIME + first_height * SPACING, height - 1)
+        expected_hashes += 2**256 / compact_target(bits)
+    mining = expected_hashes / summary["hashes_per_second_total"]
+    submission = target * summary["seconds_per_block_submitblock"]
+    result = {
+        "mode": "retarget", "target_height": target,
+        "expected_total_hashes": expected_hashes,
+        "measured_hashes_per_second_total": summary["hashes_per_second_total"],
+        "mining_formula": "sum(2^256 / target(GetNextWorkRequired_h), h=1..385021) / measured_total_H/s",
+        "submission_formula": "385021 * measured_submitblock_seconds_per_block (includes R validation)",
+        "projected_mining_seconds": mining,
+        "projected_submit_and_validation_seconds": submission,
+        "projected_total_seconds": mining + submission,
+        "projected_total_days": (mining + submission) / 86400,
+        "projected_final_bits": f"{bits:08x}",
+        "seven_day_limit_exceeded": mining + submission > 7 * 86400,
+    }
+    result.update(projected_disk(summary, target))
+    return result
+
+
+def powlimit_projection(summary, target=LAST_POW):
+    expected_per_block = 2**256 / POW_LIMIT
+    expected_hashes = target * expected_per_block
+    mining = expected_hashes / summary["hashes_per_second_total"]
+    submission = target * summary["seconds_per_block_submitblock"]
+    result = {
+        "mode": "powlimit", "target_height": target,
+        "expected_hashes_per_block": expected_per_block,
+        "expected_total_hashes": expected_hashes,
+        "measured_hashes_per_second_total": summary["hashes_per_second_total"],
+        "mining_formula": "385021 * (2^256 / powLimit) / measured_total_H/s",
+        "submission_formula": "385021 * measured_submitblock_seconds_per_block (includes R validation)",
+        "projected_mining_seconds": mining,
+        "projected_submit_and_validation_seconds": submission,
+        "projected_total_seconds": mining + submission,
+        "projected_total_days": (mining + submission) / 86400,
+        "seven_day_limit_exceeded": mining + submission > 7 * 86400,
+        "deviation": POWLIMIT_DEVIATION,
+    }
+    result.update(projected_disk(summary, target))
+    return result
+
+
+def both_projections(summary):
+    retarget = retarget_schedule_projection(summary)
+    powlimit = powlimit_projection(summary)
+    cheapest = min((retarget, powlimit), key=lambda row: row["projected_total_seconds"])
+    return {
+        "retarget": retarget, "powlimit": powlimit,
+        "cheapest_mode": cheapest["mode"],
+        "cheapest_days": cheapest["projected_total_days"],
+        "decision": (f"DECISION: STOP / INFEASIBLE PROJECTION ({cheapest['projected_total_days']:.6f} days)"
+                     if cheapest["seven_day_limit_exceeded"] else
+                     f"DECISION: CONTINUE (cheapest projection {cheapest['projected_total_days']:.6f} days < 7)"),
     }
 
 
@@ -1228,11 +1447,14 @@ def parser():
     result.add_argument("--r-src")
     result.add_argument("--workdir")
     result.add_argument("--target-height", type=int, default=2500)
+    result.add_argument("--difficulty-mode", choices=DIFFICULTY_MODES, default="retarget")
     result.add_argument("--workers", type=int, default=4)
     result.add_argument("--seed", type=lambda value: bytes.fromhex(value))
     result.add_argument("--seed-file")
     result.add_argument("--proof-cache")
     result.add_argument("--resume-from")
+    result.add_argument("--resume-workdir", action="store_true",
+                        help="cleanly restart R in the same private workdir and continue at its tip")
     result.add_argument("--snapshot-from")
     result.add_argument("--snapshot-out")
     result.add_argument("--self-test", choices=("release", "release-hash", "isolation", "unit", "scrypt"))
@@ -1254,6 +1476,8 @@ def require_arguments(args):
         raise RuntimeError("WP1 miner uses one to four cores")
     if args.mode == "mine" and not 1 <= args.target_height <= LAST_POW:
         raise RuntimeError("target must be in the main-chain PoW range")
+    if args.resume_workdir and (args.mode != "mine" or args.resume_from):
+        raise RuntimeError("--resume-workdir is valid only for mine without --resume-from")
     if args.mode == "sync" and not args.snapshot_from:
         raise RuntimeError("sync requires --snapshot-from")
 

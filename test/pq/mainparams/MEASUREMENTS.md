@@ -1,3 +1,147 @@
+# FIX-A measured result: 2500-block powLimit chain
+
+## Decision
+
+DECISION: CONTINUE (cheapest projection 3.467756 days < 7)
+
+The checksum-verified, unmodified released R binary accepted 2500 freshly mined
+PoW blocks with `nBits = 1f0fffff`. It finished as a working node out of IBD.
+Fresh native R-src synchronized the same chain and agreed on height, best hash,
+chainwork and serialized UTXO state. No block was rejected for a non-setup
+reason. The optional WP2 P sync was not run; R and R-src carry this measurement.
+
+Every block used the deliberate `powlimit` deviation rather than
+`GetNextWorkRequired`. In release commit 82ff8754 the retarget-equality checks
+are commented out at `src/validation.cpp:3865-3866` and `4012-4013`.
+`CheckProofOfWork` still enforces a valid target no greater than main powLimit
+and a digest meeting that target (`src/pow.cpp:159-175`). The same omissions and
+range rule are present in pq-wallet-dev at `src/validation.cpp:4292-4293`,
+`4439-4440`, and `src/pow.cpp:159-175`. This is not evidence of intended
+retarget-schedule enforcement; every block row, receipt and snapshot records
+`difficulty_mode: powlimit` and the deviation with those source lines.
+
+All rows used `-assumevalid=0 -checkpoints=0 -minimumchainwork=0`, deterministic
+`nTime = 1477265354 + height * 150`, and startup mock time at the segment target
+plus 16 seconds. The reasons are the measured historical-checkpoint, script and
+IBD requirements documented by WP1. No other consensus override was used. The
+chain crossed height 2016 without changing `1f0fffff`.
+
+## Rate, validation and resource measurements
+
+Four C miner threads ran at nice 10. R also ran at nice 10 with one validation
+worker. The final chain was built in clean-stop segments of at most 500 blocks;
+each resume continued from the persisted datadir tip. All 2500 rows are fresh
+proofs (`proof_reused_blocks = 0`). The one-minute load averages include other
+jobs compiling on the shared eight-logical-CPU machine.
+
+| Measurement | Result |
+|---|---:|
+| Blocks / total candidate hashes | 2500 / 11196329 |
+| Mining wall time | 2102.616657 s |
+| `submitblock` RPC time, including R validation | 22.417426 s |
+| R `Connect block` time, included in the preceding row | 4.603000 s |
+| Combined mining + `submitblock` | 2125.034083 s |
+| Mining seconds/block | 0.841046663 |
+| `submitblock` seconds/block | 0.008966970 |
+| R validation seconds/block | 0.001841200 |
+| Combined seconds/block | 0.850013633 |
+| Total hash rate | 5324.950205 H/s |
+| Per-core hash rate | 1331.237551 H/s |
+| Median / maximum `submitblock` | 0.008522618 / 0.049200652 s |
+| R maximum RSS while mining | 122680 KiB |
+| R maximum RSS in the two-node sync | 125980 KiB |
+| R-src maximum RSS | 58468 KiB |
+
+`r_validation_seconds` comes from R's `debug=bench` `Connect block` interval.
+It is a subset of the RPC interval, not an additional component to add twice.
+
+| Load sample | Height | 1 min | 5 min | 15 min |
+|---|---:|---:|---:|---:|
+| Start | 0 | 5.83 | 7.49 | 6.88 |
+| Middle | 1250 | 8.82 | 8.57 | 8.17 |
+| End | 2500 | 0.75 | 2.98 | 5.30 |
+
+The final measured R datadir contained 28177969 bytes. That is 11271.1876
+apparent bytes per chain block; the marginal increase from the 17902100-byte
+fresh datadir was 4110.3476 bytes per mined block. The marginal figure is used
+below instead of extrapolating fixed preallocation as though it recurred at
+every block.
+
+## Fresh R-src agreement
+
+R-src ELF SHA-256 was
+`3646224cec90d3358cc864dd5e2da6daa262542a805d0cf4986a9e4b0719d935`,
+and both roles identify release source commit
+`82ff8754c25d549ad866a3bcbe9116f93919ea76`. R-src connected only to R over
+loopback and reached the same state in 13.379229 seconds including startup:
+
+- height 2500, best hash
+  `8b9ce0a183fe808be95e85b3b50095e43208514359faff90413ab26b3912c252`;
+- chainwork `0000000000000000000000000000000000000000000000000000000000ac4010`;
+- serialized UTXO hash
+  `71c7b41378c16b703b0b0402aca594a10b0a90c88c40d27ce008ec986c672885`;
+- total amount 4375000.0, 2500 transactions and 2500 UTXOs.
+
+R does not report `DEPLOYMENT_PQ_MLDSA`; receipts record
+`not-reported-by-release`. This run does not reach PoS or PQ activation.
+
+## Both full-chain projections
+
+The retarget alternative prices the untouched WP1 schedule **from genesis** at
+the new measured rate. Its expected work is 110237175117.89383 hashes and its
+projected final bits remain `1f023bef`:
+
+```text
+retarget_mining_seconds = 110237175117.89383 / 5324.950204895572
+                        = 20702010.512050543
+retarget_submit_validation_seconds = 385021 * 0.008966970311210026
+                                   = 3452.4718761923955
+retarget_total = 20705462.983926736 seconds = 239.646562 days
+```
+
+The powLimit alternative uses exactly 4096 expected hashes per block:
+
+```text
+powlimit_mining_seconds = 385021 * 4096 / 5324.950204895572
+                        = 296161.6457089344
+powlimit_submit_validation_seconds = 385021 * 0.008966970311210026
+                                   = 3452.4718761923955
+powlimit_total = 299614.1175851268 seconds = 3.467756 days
+```
+
+For both, projected disk is:
+
+```text
+28177969 + (385021 - 2500) * 4110.3476
+= 1600472243.30 bytes = 1.490556 GiB
+```
+
+Thus the intended retarget schedule remains infeasible, while the explicitly
+deviating powLimit construction is below the seven-day threshold.
+
+## Isolation, controls and snapshot
+
+Every segment checked loopback-only interfaces, an empty route table and failed
+external TEST-NET-1 connection at start, around every R restart and after
+cleanup. Peerless mining had no peers. Sync had only the two intended fixed
+loopback endpoints and their loopback ephemeral reverse connections. R and
+R-src stopped over RPC with exit 0, and release/R-src identities were checked
+again after shutdown.
+
+The new mode unit check went green, went red with the expected `powlimit mode
+did not emit 1f0fffff` error after changing only a private build copy to emit
+genesis bits, and returned green after restoration. The retarget boundary
+vectors stayed green. A race in the inherited C searcher's solution-flag reset
+was fixed with a second worker barrier before the final run; the diagnostic
+attempt was discarded and is not part of these 2500 rows. No mutation was
+committed.
+
+The clean-stop snapshot records height, tip, chainwork, mock time 1477640370,
+the three-option set, difficulty deviation and all binary/miner identities. The
+clean-stop snapshot's R directory occupies 27168300 bytes of file content. Its
+private copy-on-use WSL path is in the preserved job report. It contains only
+the synthetic chain and key material and is not committed.
+
 # WP1 measured result: private main-parameter chain
 
 ## Decision

@@ -264,7 +264,10 @@ BOOST_AUTO_TEST_CASE(mempool_locks_reorg)
         funded_block->vtx.push_back(funding_tx);
         const auto main_block = FinalizeBlock(funded_block);
         BOOST_REQUIRE(ProcessBlock(main_block));
-        constexpr size_t reorg_depth = 12;
+        // One main extension and a two-block competing fork are sufficient to
+        // exercise the atomic reorg. Three iterations then remain in the PoW
+        // era instead of incorrectly creating PoW blocks above height 110.
+        constexpr size_t reorg_depth = 1;
         std::shared_ptr<const CBlock> main_tip = main_block;
         for (size_t depth = 1; depth < reorg_depth; ++depth) {
             main_tip = GoodBlock(main_tip->GetHash());

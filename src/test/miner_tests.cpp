@@ -230,12 +230,13 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
     // Simple block creation, nothing special yet:
     BOOST_CHECK(pblocktemplate = AssemblerForTest(chainparams).CreateNewBlock(scriptPubKey));
 
-    // We can't make transactions until we have inputs
-    // Therefore, load 110 blocks :)
+    // Mature all four ordinary funding coinbases while keeping every PoW
+    // template at or below regtest's nLastPOWBlock (110).
     static_assert(sizeof(blockinfo) / sizeof(*blockinfo) == 110, "Should have 110 blocks to import");
+    constexpr unsigned int pow_blocks = COINBASE_MATURITY + 5;
     int baseheight = 0;
     std::vector<CTransactionRef> txFirst;
-    for (unsigned int i = 0; i < sizeof(blockinfo)/sizeof(*blockinfo); ++i)
+    for (unsigned int i = 0; i < pow_blocks; ++i)
     {
         CBlock *pblock = &pblocktemplate->block; // pointer for convenience
         {
@@ -400,7 +401,10 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
         next->BuildSkip();
         ::ChainActive().SetTip(next);
     }
-    BOOST_CHECK(pblocktemplate = AssemblerForTest(chainparams).CreateNewBlock(scriptPubKey));
+    // Height 150 is beyond regtest's PoW era, so check the actual subsidy
+    // transition directly rather than asking for an invalid PoW template.
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(halving_height - 1, chainparams.GetConsensus()), BLOCKSUBSIDY);
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(halving_height, chainparams.GetConsensus()), BLOCKSUBSIDY / 2);
     while (::ChainActive().Tip()->nHeight < halving_height) {
         CBlockIndex* prev = ::ChainActive().Tip();
         CBlockIndex* next = new CBlockIndex();
@@ -411,7 +415,16 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
         next->BuildSkip();
         ::ChainActive().SetTip(next);
     }
-    BOOST_CHECK(pblocktemplate = AssemblerForTest(chainparams).CreateNewBlock(scriptPubKey));
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(::ChainActive().Height() + 1, chainparams.GetConsensus()), BLOCKSUBSIDY / 2);
+
+    // Delete the dummy blocks before returning to PoW template validation.
+    while (::ChainActive().Tip()->nHeight > nHeight) {
+        CBlockIndex* del = ::ChainActive().Tip();
+        ::ChainActive().SetTip(del->pprev);
+        ::ChainstateActive().CoinsTip().SetBestBlock(del->pprev->GetBlockHash());
+        delete del->phashBlock;
+        delete del;
+    }
 
     // invalid p2sh txn in *m_node.mempool, template creation fails
     tx.vin[0].prevout.hash = txFirst[0]->GetHash();
@@ -430,15 +443,6 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
     // Should throw block-validation-failed
     BOOST_CHECK_EXCEPTION(AssemblerForTest(chainparams).CreateNewBlock(scriptPubKey), std::runtime_error, HasReason("block-validation-failed"));
     m_node.mempool->clear();
-
-    // Delete the dummy blocks again.
-    while (::ChainActive().Tip()->nHeight > nHeight) {
-        CBlockIndex* del = ::ChainActive().Tip();
-        ::ChainActive().SetTip(del->pprev);
-        ::ChainstateActive().CoinsTip().SetBestBlock(del->pprev->GetBlockHash());
-        delete del->phashBlock;
-        delete del;
-    }
 
     // non-final txs in mempool
     SetMockTime(::ChainActive().Tip()->GetMedianTimePast()+1);

@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <chain.h>
 #include <chainparams.h>
 #include <chainparamsbase.h>
@@ -21,8 +25,10 @@
 
 namespace {
 
+constexpr int64_t MAIN_GENESIS_TIME = 1477265354;
 constexpr int64_t TESTNET_GENESIS_TIME = 1596107187;
 constexpr const char* SCHEDULE_MARKER = "pqtestnetsched";
+constexpr const char* MAINPARAMS_SCHEDULE_MARKER = "pqmainsched";
 
 void CheckDeployment(const Consensus::BIP9Deployment& actual,
                      const Consensus::BIP9Deployment& expected)
@@ -97,7 +103,12 @@ Consensus::Params ExpectedMainConsensus()
     expected.nPqMldsaConfirmationWindow = 576;
     expected.nPqMldsaActivationThreshold = 432;
     expected.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY] = {28, 1199145601, 1230767999};
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    expected.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {
+        3, MAIN_GENESIS_TIME, Consensus::BIP9Deployment::NO_TIMEOUT};
+#else
     expected.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA] = {3, 0, 0};
+#endif
     expected.pqEnabledProfiles = 4;
     expected.pqCapMode = Consensus::PqCapMode::WEIGHT;
     expected.pqCapWeight = 400000;
@@ -283,7 +294,11 @@ BOOST_AUTO_TEST_CASE(versionbits_states_match_the_build_variant)
     const MockChain main_before_boundary(574, TESTNET_GENESIS_TIME);
     const MockChain main_at_boundary(575, TESTNET_GENESIS_TIME);
     BOOST_CHECK(PqState(main_before_boundary.Tip(), main_params->GetConsensus()) == ThresholdState::DEFINED);
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    BOOST_CHECK(PqState(main_at_boundary.Tip(), main_params->GetConsensus()) == ThresholdState::STARTED);
+#else
     BOOST_CHECK(PqState(main_at_boundary.Tip(), main_params->GetConsensus()) == ThresholdState::FAILED);
+#endif
 
     const MockChain test_before_boundary(2014, TESTNET_GENESIS_TIME);
     const MockChain test_at_boundary(2015, TESTNET_GENESIS_TIME);
@@ -305,18 +320,27 @@ BOOST_AUTO_TEST_CASE(version_identity_marks_only_the_scheduled_build)
 {
     const std::string full_version = FormatFullVersion();
     const std::string subversion = FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {});
-#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    BOOST_CHECK(full_version.find(MAINPARAMS_SCHEDULE_MARKER) != std::string::npos);
+    BOOST_CHECK(full_version.find(SCHEDULE_MARKER) == std::string::npos);
+    BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1-pqmainsched");
+    BOOST_CHECK_EQUAL(subversion, "/Scootercoin:0.21.0(beta1; pqmainsched)/");
+#elif defined(ENABLE_PQ_TESTNET_SCHEDULE)
     BOOST_CHECK(full_version.find(SCHEDULE_MARKER) != std::string::npos);
+    BOOST_CHECK(full_version.find(MAINPARAMS_SCHEDULE_MARKER) == std::string::npos);
     BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1-pqtestnetsched");
     BOOST_CHECK_EQUAL(subversion, "/Scootercoin:0.21.0(beta1; pqtestnetsched)/");
 #else
     BOOST_CHECK(full_version.find(SCHEDULE_MARKER) == std::string::npos);
     BOOST_CHECK(subversion.find(SCHEDULE_MARKER) == std::string::npos);
+    BOOST_CHECK(full_version.find(MAINPARAMS_SCHEDULE_MARKER) == std::string::npos);
+    BOOST_CHECK(subversion.find(MAINPARAMS_SCHEDULE_MARKER) == std::string::npos);
     BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1");
     BOOST_CHECK_EQUAL(subversion, "/Scootercoin:0.21.0(beta1)/");
 #endif
-    // A different numeric client version must not acquire the build marker.
+    // A different numeric client version must not acquire either build marker.
     BOOST_CHECK(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION - 1, {}).find(SCHEDULE_MARKER) == std::string::npos);
+    BOOST_CHECK(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION - 1, {}).find(MAINPARAMS_SCHEDULE_MARKER) == std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

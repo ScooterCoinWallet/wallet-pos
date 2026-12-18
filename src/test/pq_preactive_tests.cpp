@@ -4,6 +4,10 @@
 
 // Pre-ACTIVE PQ policy: the shared predicate and the mempool rules that use it.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <chain.h>
 #include <chainparams.h>
 #include <coins.h>
@@ -218,7 +222,13 @@ BOOST_AUTO_TEST_CASE(protection_follows_deployment_state)
     BOOST_CHECK(ProtectionAt(&history[0], params) == PqProtection::UNPROTECTED_PERMANENT);
     BOOST_CHECK(ProtectionAt(&history[11], params) == PqProtection::UNPROTECTED_PERMANENT);
     const Consensus::Params main_params = CreateChainParams(CBaseChainParams::MAIN)->GetConsensus();
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    // The synthetic history predates the main-genesis start time, so the
+    // scheduled deployment is defined but not yet active or permanently failed.
+    BOOST_CHECK(ProtectionAt(&history[11], main_params) == PqProtection::UNPROTECTED);
+#else
     BOOST_CHECK(ProtectionAt(&history[11], main_params) == PqProtection::UNPROTECTED_PERMANENT);
+#endif
 
     // FAILED: the timeout passes before lock-in. Still unprotected while
     // DEFINED, permanently unprotected once the first period has FAILED.

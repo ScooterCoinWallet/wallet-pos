@@ -51,7 +51,15 @@ BOOST_AUTO_TEST_CASE(beta_version_and_user_agent)
     BOOST_CHECK_EQUAL(CLIENT_VERSION_BUILD, 0);
     BOOST_CHECK_EQUAL(CLIENT_VERSION, 210000);
     BOOST_CHECK_EQUAL(CLIENT_NAME, "Scootercoin");
-#ifdef ENABLE_PQ_TESTNET_SCHEDULE
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1-pqmainsched");
+    BOOST_CHECK_EQUAL(BetaWarning(), BETA_WARNING);
+    BOOST_CHECK_EQUAL(FormatFullVersion(), CLIENT_BUILD + "\n\n" + BETA_WARNING);
+    BOOST_CHECK_EQUAL(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {}),
+                      "/Scootercoin:0.21.0(beta1; pqmainsched)/");
+    BOOST_CHECK_EQUAL(FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, {"synthetic"}),
+                      "/Scootercoin:0.21.0(beta1; pqmainsched; synthetic)/");
+#elif defined(ENABLE_PQ_TESTNET_SCHEDULE)
     BOOST_CHECK_EQUAL(CLIENT_BUILD, "v0.21.0-beta1-pqtestnetsched");
     BOOST_CHECK_EQUAL(BetaWarning(), BETA_WARNING);
     BOOST_CHECK_EQUAL(FormatFullVersion(), CLIENT_BUILD + "\n\n" + BETA_WARNING);
@@ -104,8 +112,13 @@ BOOST_AUTO_TEST_CASE(chain_identity_and_pq_deployments_are_unchanged)
 
     const auto& pq = main_params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA];
     BOOST_CHECK_EQUAL(pq.bit, 3);
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    BOOST_CHECK_EQUAL(pq.nStartTime, 1477265354);
+    BOOST_CHECK(pq.nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
+#else
     BOOST_CHECK_EQUAL(pq.nStartTime, 0);
     BOOST_CHECK_EQUAL(pq.nTimeout, 0);
+#endif
     BOOST_CHECK_EQUAL(main_params->GetConsensus().pqEnabledProfiles, 4U);
 
     const uint256 expected_test_genesis =

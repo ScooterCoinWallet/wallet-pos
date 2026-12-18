@@ -523,8 +523,14 @@ BOOST_AUTO_TEST_CASE(pqprofile_option)
         BOOST_CHECK_EQUAL(params->GetConsensus().pqEnabledProfiles, bit65);
         BOOST_CHECK_EQUAL(PqProfileScriptFlags(params->GetConsensus().pqEnabledProfiles), (unsigned int)SCRIPT_VERIFY_PQ_PROFILE_MLDSA65);
     }
-    // Mainnet stays unscheduled; the testnet schedule depends on the build option.
+    // Mainnet and testnet schedules depend on their mutually exclusive build options.
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit, 3);
+    BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime, 1477265354);
+    BOOST_CHECK(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
+#else
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::MAIN)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+#endif
 #ifdef ENABLE_PQ_TESTNET_SCHEDULE
     BOOST_CHECK(CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
     BOOST_CHECK_EQUAL(CreateChainParams(CBaseChainParams::TESTNET)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime, 1596107187);

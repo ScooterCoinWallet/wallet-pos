@@ -311,7 +311,13 @@ BOOST_AUTO_TEST_CASE(pq_deployment_window_is_per_network)
                 BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
 #endif
             } else {
+#ifdef ENABLE_PQ_MAINPARAMS_SCHEDULE
+                BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit, 3);
+                BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime, 1477265354);
+                BOOST_CHECK(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout == Consensus::BIP9Deployment::NO_TIMEOUT);
+#else
                 BOOST_CHECK_EQUAL(params.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout, 0);
+#endif
             }
             BOOST_CHECK_EQUAL(params.nPqMldsaConfirmationWindow, params.nMinerConfirmationWindow);
             BOOST_CHECK_EQUAL(params.nPqMldsaActivationThreshold, params.nRuleChangeActivationThreshold);

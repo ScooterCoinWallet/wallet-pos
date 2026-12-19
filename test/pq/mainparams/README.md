@@ -271,6 +271,20 @@ rate, ETA, namespace PIDs, checkpoint agreement, clean-shutdown state and the
 last error. `evidence/receipts.jsonl` records every non-default option and its
 reason, all R/P identities, chain state and the powLimit deviation. Sanitized
 receipts, progress and status are copied to the requested evidence directory.
+
+RPC transport recovery is deliberately bounded. Every RPC attempt uses a fresh
+HTTP connection; after `RemoteDisconnected`, `ConnectionResetError`,
+`ConnectionRefusedError`, `socket.timeout` or `BrokenPipeError`, the driver makes
+at most five total attempts with 0.25, 0.5, 1 and 2 second backoff intervals.
+Each scheduled retry is logged once with its attempt number, appended to
+`evidence/rpc-retries.jsonl`, and included in the next receipt's `rpc_retries`
+field. A JSON-RPC error response, a `submitblock` rejection, a chain/UTXO
+disagreement, and checksum or isolation failures are never retried or swallowed.
+Because a disconnected `submitblock` may already have been accepted, the driver
+checks R's tip before resubmitting. It treats `duplicate` as success only when
+R's best hash is exactly the submitted block hash; every other rejection keeps
+the existing fail-closed path. Exhausted retries or an exited node still cause
+the existing clean stop with `state=error`, allowing the documented resume.
 Control commands need only the run directory:
 
 ```bash
@@ -314,9 +328,15 @@ test/pq/mainparams/run.sh --self-test longrun-unit
 
 They cover checkpoint and legacy-segment selection, the checkpoint-only future
 PoW guard, green agreement, best-hash and UTXO-hash negative comparisons, lock
-exclusion and snapshot retention. The WP3b release run additionally performs a
-mutation in a private copy of `longrun.py`: restoring an intermediate 64-block
-stop as the default must make the segment-selection test red; restoring the copy
+exclusion and snapshot retention. Fake loopback RPC servers cover successful
+transport retry, bounded exhaustion, an exited process, non-retried JSON-RPC
+errors and block rejections, tip-checked disconnected/duplicate submissions, and
+receipt propagation. The suite itself enters a fresh loopback-only namespace.
+The WP3b release run additionally performs a mutation in a private copy of
+`longrun.py`: restoring an intermediate 64-block stop as the default must make
+the segment-selection test red; restoring the copy must make it green again.
+WP3d's mutation instead adds `RPCError` to the private copy's transport-error
+filter, which must make the non-retried JSON-RPC test red. Restoring the copy
 must make it green again. No mutation is committed.
 
 The quick native sanity check starts a fresh R-src with `-assumevalid=0` and

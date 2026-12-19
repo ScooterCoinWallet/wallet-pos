@@ -8,16 +8,22 @@ external control commands exchange files with the supervisor in its run dir.
 
 import argparse
 import fcntl
+import http.client
+import http.server
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+import types
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -29,6 +35,8 @@ from mainparams import (  # noqa: E402
     MainParamsRig,
     Node,
     POWLIMIT_DEVIATION,
+    RPC_MAX_ATTEMPTS,
+    RPCError,
     R_P2P,
     R_RPC,
     R_SRC_P2P,
@@ -420,7 +428,7 @@ class LongRun:
         self.evidence_copy.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not status_only:
             names = ("harness.log", "receipts.jsonl", "isolation.jsonl", "peers.jsonl",
-                     "agreement.jsonl", "blocks.jsonl", "rejections.jsonl")
+                     "agreement.jsonl", "blocks.jsonl", "rejections.jsonl", "rpc-retries.jsonl")
             for name in names:
                 source = self.rig.evidence / name
                 if source.exists():
@@ -921,6 +929,192 @@ def self_tests():
                 nodes.mkdir()
                 with self.assertRaises(RuntimeError):
                     restore_snapshot(Path(directory) / "missing", directory)
+
+        def rpc_node(self, rpc_port):
+            class Rig:
+                def __init__(self):
+                    self.logs = []
+                    self.rows = []
+
+                def log(self, message):
+                    self.logs.append(str(message))
+
+                def jsonl(self, name, row):
+                    self.rows.append((name, row))
+
+            node = Node.__new__(Node)
+            node.rig = Rig()
+            node.name = "R"
+            node.rpc_port = rpc_port
+            node.password = "synthetic-test-only"
+            node.process = None
+            node.rpc_timeout = 2
+            node.rpc_retry_backoff = (0, 0, 0, 0)
+            node.rpc_retries = []
+            node.rpc_retry_sequence = 0
+            return node
+
+        def rpc_server(self, callback):
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    request = json.loads(self.rfile.read(length))
+                    self.server.requests.append(request)
+                    self.server.client_ports.append(self.client_address[1])
+                    action, value = callback(self.server, request, len(self.server.requests))
+                    self.close_connection = True
+                    if action == "close":
+                        try:
+                            self.connection.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        self.connection.close()
+                        return
+                    response = {"result": None, "error": None, "id": request.get("id")}
+                    if action == "error":
+                        response["error"] = value
+                    else:
+                        response["result"] = value
+                    raw = json.dumps(response).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.daemon_threads = True
+            server.requests = []
+            server.client_ports = []
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def cleanup():
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+            self.addCleanup(cleanup)
+            return server
+
+        def test_rpc_transport_retry_succeeds_with_fresh_connections(self):
+            def callback(_server, _request, ordinal):
+                return ("close", None) if ordinal <= 2 else ("result", 7)
+
+            server = self.rpc_server(callback)
+            node = self.rpc_node(server.server_port)
+            self.assertEqual(node.call("getblockcount"), 7)
+            self.assertEqual(len(server.requests), 3)
+            self.assertEqual(len(set(server.client_ports)), 3)
+            self.assertEqual([event["next_attempt"] for event in node.rpc_retries], [2, 3])
+            self.assertEqual(len([line for line in node.rig.logs if line.startswith("RPC-RETRY")]), 2)
+            self.assertEqual(len(set(node.rig.logs)), len(node.rig.logs))
+
+        def test_rpc_transport_retries_are_bounded(self):
+            server = self.rpc_server(lambda _server, _request, _ordinal: ("close", None))
+            node = self.rpc_node(server.server_port)
+            with self.assertRaises(http.client.RemoteDisconnected):
+                node.call("getbestblockhash")
+            self.assertEqual(len(server.requests), RPC_MAX_ATTEMPTS)
+            self.assertEqual(len(node.rpc_retries), RPC_MAX_ATTEMPTS - 1)
+
+        def test_rpc_json_error_is_never_retried(self):
+            server = self.rpc_server(lambda _server, _request, _ordinal: (
+                "error", {"code": -1, "message": "synthetic RPC failure"}))
+            node = self.rpc_node(server.server_port)
+            with self.assertRaises(RPCError):
+                node.call("getblockcount")
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(node.rpc_retries, [])
+
+        def test_rpc_exited_process_is_not_retried(self):
+            class Exited:
+                @staticmethod
+                def poll():
+                    return 0
+
+            server = self.rpc_server(lambda _server, _request, _ordinal: ("close", None))
+            node = self.rpc_node(server.server_port)
+            node.process = Exited()
+            with self.assertRaises(http.client.RemoteDisconnected):
+                node.call("getblockcount")
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(node.rpc_retries, [])
+
+        def test_submitblock_disconnect_after_accept_checks_tip_without_resubmit(self):
+            block_hash = "ab" * 32
+
+            def callback(server, request, _ordinal):
+                if request["method"] == "submitblock":
+                    server.tip = block_hash
+                    return ("close", None)
+                self.assertEqual(request["method"], "getbestblockhash")
+                return ("result", server.tip)
+
+            server = self.rpc_server(callback)
+            node = self.rpc_node(server.server_port)
+            self.assertIsNone(node.submit_block("00", block_hash, 7))
+            self.assertEqual([request["method"] for request in server.requests],
+                             ["submitblock", "getbestblockhash"])
+            self.assertEqual(len(node.rpc_retries), 1)
+
+        def test_submitblock_duplicate_requires_the_exact_tip(self):
+            block_hash = "cd" * 32
+
+            def callback(server, request, _ordinal):
+                if request["method"] == "submitblock":
+                    return ("result", "duplicate")
+                return ("result", server.tip)
+
+            server = self.rpc_server(callback)
+            server.tip = block_hash
+            node = self.rpc_node(server.server_port)
+            self.assertIsNone(node.submit_block("00", block_hash, 7))
+            server.tip = "00" * 32
+            self.assertEqual(node.submit_block("00", block_hash, 8), "duplicate")
+            self.assertEqual([request["method"] for request in server.requests],
+                             ["submitblock", "getbestblockhash", "submitblock", "getbestblockhash"])
+            self.assertEqual(node.rpc_retries, [])
+
+        def test_submitblock_rejection_is_not_retried(self):
+            server = self.rpc_server(lambda _server, _request, _ordinal: ("result", "bad-test-block"))
+            node = self.rpc_node(server.server_port)
+            self.assertEqual(node.submit_block("00", "ef" * 32, 7), "bad-test-block")
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(node.rpc_retries, [])
+
+        def test_rpc_retries_are_carried_by_the_next_receipt(self):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                node = self.rpc_node(39020)
+                node.kind = "test"
+                node.argv = []
+                node.datadir = root
+                node.max_rss_kib = 0
+                node.nice_level = 10
+                node.state = lambda: None
+                node.option_reasons = lambda: {}
+                node.sample_resources = lambda: 0
+                event = {"node": "R", "method": "getbestblockhash", "failed_attempt": 1,
+                         "next_attempt": 2, "error_type": "RemoteDisconnected"}
+                node.rpc_retries = [event]
+                rig = MainParamsRig.__new__(MainParamsRig)
+                rig.args = types.SimpleNamespace(difficulty_mode="powlimit")
+                rig.workdir = root
+                rig.evidence = root / "evidence"
+                rig.evidence.mkdir()
+                rig._log = io.StringIO()
+                rig.redact = lambda value: str(value)
+                rig.identity = lambda _node: {"role": "test"}
+                rig.nodes = {"R": node}
+                rig.step = 0
+                first = rig.receipt("retry-receipt")
+                self.assertEqual(first["rpc_retries"], {"R": [event]})
+                second = rig.receipt("next-receipt")
+                self.assertEqual(second["rpc_retries"], {"R": []})
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

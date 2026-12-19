@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -233,6 +234,19 @@ class RPCError(RuntimeError):
         self.message = error.get("message")
 
 
+RPC_MAX_ATTEMPTS = 5
+RPC_RETRY_BACKOFF = (0.25, 0.5, 1.0, 2.0)
+# A JSON-RPC error is a definitive response, not a transient transport failure.
+# Keep this filter limited to errors where no HTTP response was available.
+TRANSIENT_RPC_ERRORS = (
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    ConnectionRefusedError,
+    socket.timeout,
+    BrokenPipeError,
+)
+
+
 class Node:
     def __init__(self, rig, name, kind, p2p, rpc_port, checkpoints, minimum_work, mocktime, connect):
         self.rig = rig
@@ -251,6 +265,10 @@ class Node:
         self.argv = []
         self.max_rss_kib = 0
         self.nice_level = None
+        self.rpc_timeout = 3600
+        self.rpc_retry_backoff = RPC_RETRY_BACKOFF
+        self.rpc_retries = []
+        self.rpc_retry_sequence = 0
 
     def write_config(self):
         self.datadir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -362,19 +380,88 @@ class Node:
             self.ready_error = repr(error)
             return False
 
-    def call(self, method, *params, quiet=False):
-        connection = http.client.HTTPConnection("127.0.0.1", self.rpc_port, timeout=3600)
+    def _rpc_request(self, method, params, quiet):
+        """Make exactly one attempt on a fresh HTTP connection."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.rpc_port, timeout=self.rpc_timeout)
         auth = base64.b64encode(f"mainparams:{self.password}".encode()).decode()
         body = json.dumps({"jsonrpc": "1.0", "id": method, "method": method, "params": list(params)})
-        connection.request("POST", "/", body, {"Authorization": "Basic " + auth,
-                                               "Content-Type": "application/json"})
-        response = json.loads(connection.getresponse().read().decode())
-        connection.close()
+        try:
+            connection.request("POST", "/", body, {"Authorization": "Basic " + auth,
+                                                   "Content-Type": "application/json"})
+            raw = connection.getresponse().read()
+        finally:
+            connection.close()
+        # JSON decoding and JSON-RPC errors are deliberately outside the
+        # transport retry path: an HTTP response is a definitive server reply.
+        response = json.loads(raw.decode())
         if response.get("error"):
             if not quiet:
                 self.rig.log(f"RPC {self.name} {method} error={response['error']}")
             raise RPCError(response["error"])
         return response["result"]
+
+    def _can_retry_rpc(self, attempt):
+        if attempt >= RPC_MAX_ATTEMPTS:
+            return False
+        return self.process is None or self.process.poll() is None
+
+    def _record_rpc_retry(self, method, attempt, error):
+        self.rpc_retry_sequence += 1
+        event = {
+            "unix_time": int(time.time()), "node": self.name, "method": method,
+            "retry_sequence": self.rpc_retry_sequence,
+            "failed_attempt": attempt, "next_attempt": attempt + 1,
+            "maximum_attempts": RPC_MAX_ATTEMPTS, "error_type": type(error).__name__,
+            "error": str(error), "backoff_seconds": self.rpc_retry_backoff[attempt - 1],
+        }
+        self.rpc_retries.append(event)
+        self.rig.jsonl("rpc-retries.jsonl", event)
+        # Per-node sequence and attempt numbers make every retry line unique,
+        # including in the ordinary WP1 logger with no long-run prefix.
+        self.rig.log("RPC-RETRY " + json.dumps(event, sort_keys=True))
+
+    def drain_rpc_retries(self):
+        events = self.rpc_retries
+        self.rpc_retries = []
+        return events
+
+    def call(self, method, *params, quiet=False):
+        for attempt in range(1, RPC_MAX_ATTEMPTS + 1):
+            try:
+                return self._rpc_request(method, params, quiet)
+            except TRANSIENT_RPC_ERRORS as error:
+                if not self._can_retry_rpc(attempt):
+                    raise
+                self._record_rpc_retry(method, attempt, error)
+                time.sleep(self.rpc_retry_backoff[attempt - 1])
+        raise AssertionError("unreachable RPC retry state")
+
+    def submit_block(self, block_hex, block_hash, height):
+        """Retry transport failures without accepting a block rejection.
+
+        A disconnected submit may already have activated the block. Check the
+        exact tip before every resubmission. A duplicate result is success only
+        after that same independent tip check; all other results are returned
+        unchanged for the miner's fail-closed rejection handling.
+        """
+        for attempt in range(1, RPC_MAX_ATTEMPTS + 1):
+            try:
+                rejected = self._rpc_request("submitblock", (block_hex,), False)
+            except TRANSIENT_RPC_ERRORS as error:
+                if not self._can_retry_rpc(attempt):
+                    raise
+                self._record_rpc_retry("submitblock", attempt, error)
+                if self.call("getbestblockhash", quiet=True) == block_hash:
+                    self.rig.log(f"RPC-RECOVERED {self.name} submitblock height={height} "
+                                 f"hash={block_hash} already-active")
+                    return None
+                time.sleep(self.rpc_retry_backoff[attempt - 1])
+                continue
+            if rejected == "duplicate" and self.call("getbestblockhash", quiet=True) == block_hash:
+                self.rig.log(f"RPC-DUPLICATE-ACTIVE {self.name} height={height} hash={block_hash}")
+                return None
+            return rejected
+        raise AssertionError("unreachable submitblock retry state")
 
     def debug_offset(self):
         path = self.datadir / "debug.log"
@@ -594,6 +681,7 @@ class MainParamsRig:
             "step": self.step, "moment": moment, "chain": "main-private",
             "difficulty_mode": self.args.difficulty_mode,
             "deviation": POWLIMIT_DEVIATION if self.args.difficulty_mode == "powlimit" else "none",
+            "rpc_retries": {name: node.drain_rpc_retries() for name, node in self.nodes.items()},
             "nodes": {},
         }
         private = dict(row)
@@ -860,7 +948,7 @@ class ExternalMiner:
             raise RuntimeError("cached proof does not reproduce the cached block")
         debug_offset = self.node.debug_offset()
         submit_started = time.perf_counter()
-        rejected = self.node.call("submitblock", block.hex())
+        rejected = self.node.submit_block(block.hex(), block_hash, height)
         submit_seconds = time.perf_counter() - submit_started
         if rejected is not None:
             detail = {"producer": "external-miner", "observer": self.node.name, "height": height,

@@ -78,10 +78,38 @@ self-tests also passed.
 |---|---|---|---|
 | Unit suite exit 0 | Make the default segment target an intermediate 64-block stop | Exit 1 in `test_segment_selection` | Exit 0 |
 
-No mutation was committed. Live WP3a wall time had been measured at 1.449
-seconds/block (height 5576 to 5872 in 429 seconds), projecting about 6.4 more
-days; the live four-worker rate after switching to this driver is recorded
-below after its measurement window.
+No mutation was committed.
+
+## Live four-worker switch and rate
+
+Live WP3a wall time had been measured at 1.449 seconds/block (height 5576 to
+5872 in 429 seconds), projecting about 6.4 more days. The old supervisor stopped
+cleanly at height 8392. Its driver was preserved alongside the new committed
+driver before resume. The new driver re-verified the complete R/P chain and UTXO
+comparison at that tip and resumed with startup mock time 1478524170,
+`segment_blocks=0` and target 25000.
+
+The subsequent measurement covered 1826 blocks, from height 8403 to 10229, in
+1245.948976 seconds (more than twenty minutes). R and P retained the same
+process IDs throughout, proving that no intermediate restart occurred. There
+was exactly one new start receipt and nine checkpoint-only receipts by the end;
+all reported both nodes out of IBD. The final five startup isolation rows and
+the latest intended-peer row passed independent validation. The supervisor was
+left running.
+
+| Live measurement | WP3a | WP3b checkpoint-only |
+|---|---:|---:|
+| Wall seconds/block | 1.449 | **0.682337884** |
+| Projected remaining time | about 6.4 days | **2.959893 days** |
+| Measured height interval | 5576-5872 | 8403-10229 |
+| Worker count | 4 | 4 |
+
+The WP3b ETA uses `(385021 - 10229) * 1245.948976 / 1826`, or 255734.780093
+seconds. At the measurement end the best hash was
+`5c489c25a0ed9576d4e181e79c7f4b52045bedacee87f22f9b3b015f1b7ae387`, the
+maximum block-time lead was 275534 seconds, and no error or rejection was
+present. This is a throughput and setup result only; it does not schedule or
+approve activation on any public network.
 
 # WP3a live long-run start
 

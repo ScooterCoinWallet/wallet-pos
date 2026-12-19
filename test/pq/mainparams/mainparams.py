@@ -298,7 +298,7 @@ class Node:
             "-txindex": "support chain measurements",
             "-persistmempool": "do not retain synthetic mempool state",
             "-printtoconsole": "write node diagnostics to the private debug log",
-            "-mocktime": "deterministic block schedule; every block is behind node time",
+            "-mocktime": "deterministic startup node time with a recent persisted tip; checkpoint-only PoW may later run ahead after IBD latches false",
             "-staking": "WP1 measures PoW only",
             "-wallet": "fresh default synthetic wallet",
             "-fallbackfee": "synthetic-wallet operation only",
@@ -755,6 +755,7 @@ class ExternalMiner:
         self.pubkey = synthetic_pubkey(self.seed)
         self.script_pubkey = bytes([len(self.pubkey)]) + self.pubkey + b"\xac"
         self.difficulty_mode = rig.args.difficulty_mode
+        self.allow_future_pow = False
         self.rows = []
         if getattr(rig.args, "resume_workdir", False):
             blocks_path = rig.evidence / "blocks.jsonl"
@@ -799,8 +800,10 @@ class ExternalMiner:
         previous = self.node.call("getblockheader", previous_hash)
         height = previous["height"] + 1
         block_time = GENESIS_TIME + height * SPACING
-        if block_time <= previous.get("mediantime", 0) or block_time > self.node.mocktime + 15:
-            raise RuntimeError("deterministic block time violates the node's time window")
+        if block_time <= previous.get("mediantime", 0):
+            raise RuntimeError("deterministic block time violates the median-time window")
+        if not self.allow_future_pow and block_time > self.node.mocktime + 15:
+            raise RuntimeError("deterministic block time exceeds this mode's startup-mocktime window")
         bits = self.next_bits(previous, block_time)
         extra = hashlib.sha256(b"mainparams-coinbase-extra\0" + self.seed).digest()[:8]
         script_sig = script_number(height) + b"\x00" + bytes([len(extra)]) + extra

@@ -49,7 +49,8 @@ from releasenet.releasenet_common import (  # noqa: E402
 FORMAT = 1
 FIRST_CHECKPOINT = 5000
 CHECKPOINT_INTERVAL = 25000
-SEGMENT_BLOCKS = 64  # 9600 s < effective main nMaxTipAge = 0.8 * 150 * 100 = 12000 s
+LEGACY_SEGMENT_BLOCKS = 64  # Optional WP3a mode: 9600 s < effective nMaxTipAge 12000 s.
+CHECKPOINT_RESTARTS = 0  # Default: keep latched-out-of-IBD nodes running between checkpoints.
 MILESTONES = frozenset((100000, LAST_POW))
 STOP_HEADING = "STOP / RELEASED BINARY REJECTS"
 DISAGREEMENT_HEADING = "STOP / R-P STATE DISAGREEMENT"
@@ -76,9 +77,15 @@ def next_checkpoint(height):
     return min(candidate, LAST_POW)
 
 
-def segment_target(height, checkpoint):
-    """FIX-A segments stay below max-tip age at startup and end with a recent tip."""
-    return min(height + SEGMENT_BLOCKS, checkpoint)
+def segment_target(height, checkpoint, segment_blocks=CHECKPOINT_RESTARTS):
+    """Select the next clean stop; zero means the checkpoint itself.
+
+    The default relies on the node's latched successful IBD exit, not on a
+    future startup mock time. The optional 64-block mode retains WP3a behavior.
+    """
+    if segment_blocks < 0:
+        raise ValueError("segment block count cannot be negative")
+    return checkpoint if segment_blocks == CHECKPOINT_RESTARTS else min(height + segment_blocks, checkpoint)
 
 
 def normalized_state(info, utxo):
@@ -354,6 +361,8 @@ class LongRun:
         self.last_agreement = None
         self.started_monotonic = time.monotonic()
         self.clean_shutdown = False
+        self.startup_mocktime = None
+        self.max_block_time_lead = 0
 
     def status(self, state, error=None, **extra):
         previous = read_json(self.status_path, {})
@@ -369,6 +378,11 @@ class LongRun:
             "difficulty_mode": "powlimit", "deviation": POWLIMIT_DEVIATION,
             "workers": self.args.workers, "ports": {"R_p2p": R_P2P, "R_rpc": R_RPC,
                                                      "P_p2p": R_SRC_P2P, "P_rpc": R_SRC_RPC},
+            "segment_blocks": self.args.segment_blocks,
+            "startup_mocktime": self.startup_mocktime or previous.get("startup_mocktime"),
+            "max_observed_block_time_lead_seconds": max(
+                self.max_block_time_lead,
+                previous.get("max_observed_block_time_lead_seconds", 0)),
         }
         if self.r is not None:
             r_live = self.r.process is not None and self.r.process.poll() is None
@@ -435,6 +449,10 @@ class LongRun:
         self.p = PNode(self.rig, 0)
         self.rig.nodes["P"] = self.p
         self.miner = ExternalMiner(self.rig, self.r, self.args.workers)
+        # PoW has no future-drift rejection in either validated source tree.
+        # The default checkpoint policy deliberately lets block times advance
+        # beyond the fixed startup mock time after both nodes latch out of IBD.
+        self.miner.allow_future_pow = self.args.segment_blocks == CHECKPOINT_RESTARTS
 
     def wait_for_stopped_listeners(self):
         ports = (R_P2P, R_SRC_P2P, R_RPC, R_SRC_RPC)
@@ -450,9 +468,11 @@ class LongRun:
             time.sleep(0.25)
         raise RuntimeError("previous R/P listeners did not release their fixed ports")
 
-    def start_nodes(self, target):
+    def start_nodes(self, startup_tip_height):
         self.wait_for_stopped_listeners()
-        mocktime = GENESIS_TIME + target * SPACING + 16
+        mocktime = GENESIS_TIME + startup_tip_height * SPACING + 16
+        self.startup_mocktime = mocktime
+        self.max_block_time_lead = 0
         self.r.mocktime = mocktime
         self.p.mocktime = mocktime
         self.rig.started = True
@@ -478,8 +498,29 @@ class LongRun:
             laps=240, pause=0.25)
         self.rig.check_peers("longrun-connected")
         network = self.p.call("getnetworkinfo")
-        self.rig.receipt("longrun-start", {"segment_target": target,
-                                           "p_subversion": network["subversion"]})
+        self.receipt("longrun-start", {"startup_tip_height": startup_tip_height,
+                                       "p_subversion": network["subversion"]})
+
+    def receipt(self, moment, extra=None):
+        row = {
+            "startup_mocktime": self.startup_mocktime,
+            "max_observed_block_time_lead_seconds": self.max_block_time_lead,
+            "segment_blocks": self.args.segment_blocks,
+            "restart_policy": ("checkpoint-only" if self.args.segment_blocks == CHECKPOINT_RESTARTS
+                               else "bounded-segments"),
+        }
+        if extra:
+            row.update(extra)
+        return self.rig.receipt(moment, row)
+
+    def assert_out_of_ibd(self, height):
+        states = {name: node.call("getblockchaininfo") for name, node in (("R", self.r), ("P", self.p))}
+        if any(info["initialblockdownload"] for info in states.values()):
+            detail = {"height": height, "states": states,
+                      "startup_mocktime": self.startup_mocktime,
+                      "max_observed_block_time_lead_seconds": self.max_block_time_lead}
+            self.rig.jsonl("rejections.jsonl", detail)
+            raise AgreementError("R or P re-entered IBD: " + json.dumps(detail, sort_keys=True))
 
     def wait_for_p(self, block_hash, height):
         deadline = time.monotonic() + 120
@@ -534,6 +575,9 @@ class LongRun:
         metadata = {
             "format": FORMAT, "chain": "main-private", "difficulty_mode": "powlimit",
             "deviation": POWLIMIT_DEVIATION, "mocktime": self.r.mocktime,
+            "startup_mocktime": self.startup_mocktime,
+            "max_observed_block_time_lead_seconds": self.max_block_time_lead,
+            "segment_blocks": self.args.segment_blocks,
             "state": states, "seed_sha256": sha256(self.workdir / "private-seed"),
             "time_rule": "nTime = 1477265354 + height * 150",
             "options": ["-assumevalid=0", "-checkpoints=0", "-minimumchainwork=0"],
@@ -569,16 +613,18 @@ class LongRun:
                     if target is None:
                         self.status("completed")
                         return 0
-                    # A fresh P cannot fetch headers from an R whose old snapshot tip
-                    # makes R remain in IBD at the future segment mock time. First use
-                    # the snapshot-tip mock time, then restart at the segment target.
+                    # Always start at the persisted tip's recent mock time. R can
+                    # then serve a fresh P and both nodes latch out of IBD. Only
+                    # the optional WP3a mode restarts a fresh P at a segment's
+                    # future mock time; checkpoint mode never needs that restart.
                     fresh_p = not (self.workdir / "nodes" / "P").exists()
-                    target_for_segment = segment_target(current, target)
-                    self.start_nodes(current if fresh_p else target_for_segment)
+                    target_for_segment = segment_target(current, target, self.args.segment_blocks)
+                    self.start_nodes(current)
                     self.miner.ensure_wallet_key()
                     self.wait_for_p(self.r.call("getbestblockhash"), self.r.call("getblockcount"))
                     states = self.agreement("initial-tip" if fresh_p else "resume-tip")
-                    if fresh_p:
+                    self.assert_out_of_ibd(current)
+                    if fresh_p and self.args.segment_blocks != CHECKPOINT_RESTARTS:
                         self.stop_nodes()
                         self.start_nodes(target_for_segment)
                         self.wait_for_p(self.r.call("getbestblockhash"),
@@ -587,19 +633,22 @@ class LongRun:
                     current = states["R"]["height"]
                     self.status("running", resume_agreement=self.last_agreement,
                                 segment_target=target_for_segment)
-                    self.rig.receipt("longrun-resume-agreement", {"agreement": self.last_agreement})
+                    self.receipt("longrun-resume-agreement", {"agreement": self.last_agreement})
                     while current < target_for_segment:
                         self.check_stop()
                         row = self.miner.mine_one()
                         current = row["height"]
+                        self.max_block_time_lead = max(self.max_block_time_lead,
+                                                       row["time"] - self.startup_mocktime)
                         self.wait_for_p(row["hash"], current)
+                        self.assert_out_of_ibd(current)
                         if current % 100 == 0 or current == target_for_segment:
                             self.rig.log(f"LONG-BLOCK height={current} hashes={row['hashes']} "
                                          f"mine={row['miner_elapsed_seconds']:.4f}s "
                                          f"submit={row['submitblock_seconds']:.4f}s")
                         if current % 250 == 0 or current == target_for_segment:
                             self.rig.check_peers(f"longrun-height-{current}")
-                            self.rig.receipt(f"longrun-height-{current}")
+                            self.receipt(f"longrun-height-{current}")
                             self.copy_public_evidence()
                         self.status("running")
                     if current < target:
@@ -610,7 +659,7 @@ class LongRun:
                     if any(states[name]["initialblockdownload"] for name in ("R", "P")):
                         raise AgreementError("R or P is still in IBD at a checkpoint")
                     self.last_checkpoint = current
-                    self.rig.receipt(f"checkpoint-{current}", {"agreement": self.last_agreement})
+                    self.receipt(f"checkpoint-{current}", {"agreement": self.last_agreement})
                     self.status("checkpoint", checkpoint_agreement=self.last_agreement)
                     self.stop_nodes()
                     self.save_snapshot(current, states)
@@ -649,7 +698,8 @@ def control_config_from_args(args):
     names = ("release_root", "release_zip", "wine_root", "wine_prefix_template",
              "p_daemon", "p_source_commit", "p_sha256", "snapshot_source", "evidence_copy")
     row = {name: getattr(args, name) for name in names}
-    row.update({"workers": args.workers, "difficulty_mode": "powlimit", "resume_workdir": True,
+    row.update({"workers": args.workers, "segment_blocks": args.segment_blocks,
+                "difficulty_mode": "powlimit", "resume_workdir": True,
                 "snapshot_out": None, "r_src": None})
     return row
 
@@ -780,9 +830,43 @@ def self_tests():
             self.assertIsNone(next_checkpoint(LAST_POW))
 
         def test_segment_selection(self):
-            self.assertEqual(segment_target(2500, 5000), 2564)
-            self.assertEqual(segment_target(4992, 5000), 5000)
+            self.assertEqual(segment_target(2500, 5000), 5000)
+            self.assertEqual(segment_target(5000, 25000), 25000)
+            self.assertEqual(segment_target(24999, 25000), 25000)
             self.assertEqual(segment_target(385000, LAST_POW), LAST_POW)
+
+        def test_legacy_segment_selection(self):
+            self.assertEqual(segment_target(2500, 5000, LEGACY_SEGMENT_BLOCKS), 2564)
+            self.assertEqual(segment_target(4992, 5000, LEGACY_SEGMENT_BLOCKS), 5000)
+            self.assertEqual(segment_target(385000, LAST_POW, LEGACY_SEGMENT_BLOCKS), LAST_POW)
+            with self.assertRaises(ValueError):
+                segment_target(2500, 5000, -1)
+
+        def test_checkpoint_mode_allows_only_pow_future_lead(self):
+            class Tip:
+                mocktime = GENESIS_TIME + 5000 * SPACING + 16
+
+                def call(self, method, *params):
+                    if method == "getbestblockhash":
+                        return "ab" * 32
+                    if method == "getblockheader":
+                        return {"height": 5000, "time": GENESIS_TIME + 5000 * SPACING,
+                                "mediantime": GENESIS_TIME + 4999 * SPACING,
+                                "bits": "1f0fffff"}
+                    raise AssertionError((method, params))
+
+            miner = ExternalMiner.__new__(ExternalMiner)
+            miner.node = Tip()
+            miner.seed = bytes(range(32))
+            miner.script_pubkey = b"\x51"
+            miner.difficulty_mode = "powlimit"
+            miner.allow_future_pow = True
+            height, block_time, _, _, _ = miner.assemble()
+            self.assertEqual(height, 5001)
+            self.assertGreater(block_time, miner.node.mocktime + 15)
+            miner.allow_future_pow = False
+            with self.assertRaisesRegex(RuntimeError, "startup-mocktime window"):
+                miner.assemble()
 
         def states(self):
             row = {"height": 5000, "bestblockhash": "ab" * 32, "chainwork": "cd" * 32,
@@ -858,6 +942,8 @@ def parser():
     result.add_argument("--snapshot-source")
     result.add_argument("--evidence-copy")
     result.add_argument("--workers", type=int, default=4)
+    result.add_argument("--segment-blocks", type=int, default=CHECKPOINT_RESTARTS,
+                        help="clean-stop segment size; 0 restarts only at checkpoints (default)")
     result.add_argument("--difficulty-mode", default="powlimit")
     result.add_argument("--resume-workdir", action="store_true")
     result.add_argument("--snapshot-out")
@@ -874,6 +960,8 @@ def main():
         raise RuntimeError("--workdir is required")
     if not 1 <= args.workers <= 4:
         raise RuntimeError("long-run miner uses one to four cores")
+    if args.segment_blocks < 0:
+        raise RuntimeError("--segment-blocks cannot be negative")
     if args.difficulty_mode != "powlimit":
         raise RuntimeError("WP3 longrun deliberately uses powlimit mode")
     if args.action == "status":

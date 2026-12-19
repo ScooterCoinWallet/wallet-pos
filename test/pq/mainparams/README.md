@@ -219,14 +219,25 @@ final height 385021, so 100000 (BIP34) is included. A checkpoint waits for P,
 compares height, best hash, chainwork, serialized UTXO hash, amount, transaction
 count and UTXO count, writes a receipt, stops both nodes over RPC, re-verifies
 both binary identities, and only then copies the R/P datadirs and synthetic seed
-into a clean snapshot. Mining is divided into clean-stop segments of at most 64
-blocks inside each checkpoint interval. Every segment starts with
-`mocktime = 1477265354 + segment_target * 150 + 16`. Main parameters cap the
-effective maximum tip age at `0.8 * 150 * 100 = 12000` seconds; a 64-block
-segment spans 9600 seconds, so R can serve P at segment start and ends out of
-IBD. This applies FIX-A's startup mock-time rule with the shorter segments needed
-for a two-node run. A fresh P first synchronizes at the snapshot tip's mock time
-and is then restarted with the first segment's mock time.
+into a clean snapshot. By default, mining continues through each checkpoint interval without an
+intermediate restart. Every start or resume uses
+`mocktime = 1477265354 + persisted_tip_height * 150 + 16`, so R can serve a
+fresh P and both nodes leave IBD before mining. Their successful IBD exit is
+latched: release commit 82ff8754 implements the early return and store at
+`src/validation.cpp:1349-1368`; pq-wallet-dev does so at
+`src/validation.cpp:1500-1519`. The driver checks after every block that both
+nodes remain out of IBD. Block times may therefore advance beyond the fixed
+startup mock time only in this checkpoint-only PoW mode. The future-drift
+rejections are PoS-only in both source trees (release
+`src/validation.cpp:3891-3897` and `4190-4194`; pq-wallet-dev
+`src/validation.cpp:4318-4324` and `4617-4621`). The ordinary mining modes keep
+their stricter client-side startup-mocktime guard.
+
+Receipts and status record the startup mock time and maximum observed block-time
+lead over that node time. The optional `--segment-blocks=64` retains WP3a's
+bounded clean-stop segments for diagnosis; the default `--segment-blocks=0`
+restarts only at checkpoints and on resume or error. All checkpoint, isolation,
+identity, agreement, rejection, snapshot and retention checks are unchanged.
 
 Milestone snapshots 100000 and 385021 plus the latest two periodic snapshots are
 retained. With the FIX-A marginal disk projection, two live datadirs approach
@@ -301,11 +312,12 @@ Run the supervisor unit tests with:
 test/pq/mainparams/run.sh --self-test longrun-unit
 ```
 
-They cover checkpoint selection, green agreement, best-hash and UTXO-hash
-negative comparisons, lock exclusion and snapshot retention. The release run
-additionally performs a mutation in a private copy of `longrun.py`: ignoring
-comparison differences must make the unit suite red; restoring the copy must
-make it green again. No mutation is committed.
+They cover checkpoint and legacy-segment selection, the checkpoint-only future
+PoW guard, green agreement, best-hash and UTXO-hash negative comparisons, lock
+exclusion and snapshot retention. The WP3b release run additionally performs a
+mutation in a private copy of `longrun.py`: restoring an intermediate 64-block
+stop as the default must make the segment-selection test red; restoring the copy
+must make it green again. No mutation is committed.
 
 The quick native sanity check starts a fresh R-src with `-assumevalid=0` and
 connects it only to the snapshot's R:

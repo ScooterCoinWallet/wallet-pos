@@ -1,3 +1,88 @@
+# WP3b checkpoint-only restart probe
+
+## Source analysis
+
+The WP3a 64-block segments were a test-setup workaround, not a node requirement
+once a node had successfully left IBD. Both source trees latch that successful
+exit and return false before re-evaluating tip age:
+
+- release commit `82ff8754c25d549ad866a3bcbe9116f93919ea76`:
+  `src/validation.cpp:1349-1368`;
+- pq-wallet-dev: `src/validation.cpp:1500-1519`.
+
+The future-time checks do not reject PoW headers or blocks. In R,
+`ContextualCheckBlockHeader` guards both time checks with `IsProofOfStake()` at
+`src/validation.cpp:3891-3897`; `CheckBlock` does the same at `3704-3705`, and
+the multi-header check at `4190-4194` also applies only to PoS.
+`AcceptBlockHeader` supplies adjusted time at `4113-4114`. In pq-wallet-dev the
+corresponding lines are `src/validation.cpp:4318-4324`, `4131-4132`,
+`4617-4621`, and `4540-4541`. Although `src/chain.h:22` defines
+`MAX_FUTURE_BLOCK_TIME`, these PoW paths do not use it. R ignores `getheaders`
+only while in IBD (`src/net_processing.cpp:2604-2607`; pq-wallet-dev
+`2765-2768`), and a future tip satisfies rather than fails `CanDirectFetch`
+(R `725-727`; pq-wallet-dev `830-832`).
+
+## Copy-only 2,000-block experiment
+
+The experiment restored a copy of the clean height-5000 R/P snapshot into a new
+private workdir, used ports 39100/39101 for P2P and 39120/39121 for RPC, and ran
+exactly two miner workers at nice 10. It used the same pinned binaries as WP3a:
+R ZIP `266ca41e262ae7929ec36eb7bf963071f606b775f1e1a0ca82d172cd23b65fd9`,
+daemon `7250d76622fa7fad3fc1fac24acb1cde4933f3152a2d921ac78dc73cc60e5cbc`,
+CLI `e6b991065109badffa8d23dda673251922a852e421939d69ce2a497c8d3d5344`,
+and P ELF `a05bdb71b8d2c633ce610015b38f2c7b297fc15bd920ef113212771065c884ba`
+from `3f0c058ac7c53a03fbc7ccfa56ea755ac55439b0` with the WP2 option on.
+No node option was added or removed. Both nodes started once with
+`-mocktime=1478015370`, exactly the height-5000 tip time plus 16 seconds, then
+mined 2,000 consecutive blocks without a restart. Every submission activated on
+R, P fetched every tip from R, and the driver required both nodes to report IBD
+false after every block.
+
+| Measurement | Result |
+|---|---:|
+| Blocks / fresh proofs / node starts | 2000 / 2000 / 1 |
+| Final height | 7000 |
+| Maximum block-time lead over startup mock time | 299984 s |
+| Overall wall time, including startup, agreement, shutdown and snapshot | 2423.425912 s |
+| Overall wall seconds/block | 1.211712956 |
+| Mining + `submitblock` seconds/block | 1.129075592 |
+| Isolation records / milestone receipts | 6 / 11 |
+| Released-binary or P rejection rows | 0 |
+
+At height 7000, R and P both remained out of IBD and agreed on:
+
+- best hash `c23ecd868976f51988defe964721e5b31b579a7232421a4082e34732caff2796`;
+- chainwork `0000000000000000000000000000000000000000000000000000000001c58010`;
+- serialized UTXO hash `539ea73195a24d6be6c1d2274a69d87c807425718cd954e7d80792ce2e645408`;
+- total amount 5050000.0, 7000 transactions and 7000 UTXOs.
+
+P reported DEPLOYMENT_PQ_MLDSA `started`; R does not report that deployment.
+Both nodes stopped cleanly, all binary identities verified again, and the
+checkpoint snapshot recorded the same agreement. Every isolation row had only
+`lo`, no routes and a failed external connection; peer rows contained only the
+intended loopback pair. The experiment therefore supports checkpoint-only
+restarts while retaining the deliberate powLimit deviation and every prior
+validation and agreement check.
+
+## Driver rule and mutation proof
+
+The default `--segment-blocks=0` now selects the checkpoint itself. Startup mock
+time always follows the persisted tip, the checkpoint-only miner alone permits
+future PoW times, and receipts/status/snapshots carry startup mock time and the
+maximum observed lead. `--segment-blocks=64` retains the WP3a alternative.
+Eleven long-run unit tests passed, including default/legacy segment selection
+and the scoped future-PoW guard. The main-parameter unit and isolation
+self-tests also passed.
+
+| Green control | Private-copy mutation | Expected red | Restored |
+|---|---|---|---|
+| Unit suite exit 0 | Make the default segment target an intermediate 64-block stop | Exit 1 in `test_segment_selection` | Exit 0 |
+
+No mutation was committed. Live WP3a wall time had been measured at 1.449
+seconds/block (height 5576 to 5872 in 429 seconds), projecting about 6.4 more
+days; the live four-worker rate after switching to this driver is recorded
+below after its measurement window.
+
 # WP3a live long-run start
 
 The WP3a P daemon was built from `3f0c058ac7c53a03fbc7ccfa56ea755ac55439b0`

@@ -332,6 +332,143 @@ amount and UTXO counts. `sync-summary.json` records native fresh-sync wall time
 and seconds per block. R remains the authority for released-binary claims;
 R-src is only a comparison/control.
 
+## PoS and activation (WP3c/WP4)
+
+`activation.py` drives the completed PoW snapshot through R/P staking, PQ
+signalling, LOCKED_IN and ACTIVE. `pos.py` contains the reusable R/P/Q rig and
+`POS_ACTIVATION.md` records the source analysis, exact heights, time-control
+measurements and proof limits. R is still the checksum-verified released binary;
+P and Q use the same caller-pinned WP2 build. The ring R->P->Q->R gives every
+node exactly two intended loopback connections and needs no emergency-staking
+override.
+
+Build the private user-space clock and run the unit suite before any node run:
+
+```bash
+install -d -m 700 "$PQ_WORK/bin"
+timeout 540 unshare -Urn gcc -O2 -shared -fPIC -Wall -Wextra -Werror \
+  test/pq/mainparams/fakeclock.c -o "$PQ_WORK/bin/libfakeclock.so" -ldl
+timeout 540 unshare -Urn python3 -B test/pq/mainparams/test_activation.py
+```
+
+The driver accepts only ports 39200-39299. Use a fresh workdir for every initial
+start and never point it at the live PoW run. The common arguments below are
+abbreviated as shell variables only to keep the commands readable; every value
+must be a private absolute path outside `/mnt`, except the evidence copy:
+
+```bash
+RIG=/path/to/read-only/rig
+RELEASE_BIN="$RIG/release/win64/scootercoin-0.20.1/bin"
+RELEASE_ZIP="$RIG/release/scootercoin-0.20.1-win64.zip"
+WINE_ROOT="$RIG/wine/root"
+WINE_TEMPLATE="$RIG/wine/prefix-template"
+P_BUILD=/path/to/read-only/flagged/build/src
+P_COMMIT=FULL_40_HEX_SOURCE_COMMIT
+P_SHA256=FULL_64_HEX_DAEMON_SHA256
+EVIDENCE=/path/to/preserved/evidence
+```
+
+Run WP3c from the clean last-PoW R/P snapshot. It creates 64 synthetic P funding
+outputs, requires their confirmation in the first R PoS block, waits 100 blocks,
+proves the first P PoS block, and crosses the first MPoS candidate at 385132 with
+R while P/Q validate:
+
+```bash
+timeout 540 python3 -B test/pq/mainparams/activation.py \
+  --mode wp3c --action start --workdir "$PQ_WORK/wp3c" \
+  --release-root "$RELEASE_BIN" --release-zip "$RELEASE_ZIP" \
+  --wine-root "$WINE_ROOT" --wine-prefix-template "$WINE_TEMPLATE" \
+  --p-daemon "$P_BUILD/scootercoind" --p-cli "$P_BUILD/scootercoin-cli" \
+  --p-source-commit "$P_COMMIT" --p-sha256 "$P_SHA256" \
+  --snapshot-source "$LONG_RUN/snapshot-385021" \
+  --evidence-copy "$EVIDENCE/wp3c" \
+  --time-control fake --fake-library "$PQ_WORK/bin/libfakeclock.so" \
+  --fake-scale 2 --port-base 39200
+```
+
+`start` creates a persistent private namespace and returns after initial
+agreement. The detached log is `WORKDIR/detached.log`; sanitized receipts are
+below `WORKDIR/runtime/evidence` and the evidence copy. Control and clean resume
+use only the mode and workdir:
+
+```bash
+python3 -B test/pq/mainparams/activation.py --mode wp3c --action status --workdir "$PQ_WORK/wp3c"
+python3 -B test/pq/mainparams/activation.py --mode wp3c --action stop --workdir "$PQ_WORK/wp3c"
+python3 -B test/pq/mainparams/activation.py --mode wp3c --action resume --workdir "$PQ_WORK/wp3c"
+```
+
+After WP3c completes, run WP4 from its snapshot. P stakes alone through the full
+576-block period. The driver audits all current-period PoW versions, requires at
+least 432 signals, checks the exact state-since heights and produces the first
+ACTIVE block at 386496. R validates every block; full R/P/Q chainwork and UTXO
+agreement receipts are written at LOCKED_IN and ACTIVE:
+
+```bash
+timeout 540 python3 -B test/pq/mainparams/activation.py \
+  --mode wp4 --action start --workdir "$PQ_WORK/wp4" \
+  --release-root "$RELEASE_BIN" --release-zip "$RELEASE_ZIP" \
+  --wine-root "$WINE_ROOT" --wine-prefix-template "$WINE_TEMPLATE" \
+  --p-daemon "$P_BUILD/scootercoind" --p-cli "$P_BUILD/scootercoin-cli" \
+  --p-source-commit "$P_COMMIT" --p-sha256 "$P_SHA256" \
+  --snapshot-source "$PQ_WORK/wp3c/snapshot-385132-wp3c" \
+  --evidence-copy "$EVIDENCE/wp4" \
+  --time-control fake --fake-library "$PQ_WORK/bin/libfakeclock.so" \
+  --fake-scale 2 --port-base 39200
+```
+
+Use `--action status`, `stop` and `resume` in the same way. A stop creates a
+clean snapshot. Resume intentionally requires a clean stopped/error state; after
+an unclean interruption start a fresh workdir from the newest clean snapshot.
+Use `--time-control mock` only for diagnosis: it restarts all nodes on aligned
+16-second steps and was measured at about 20.26 seconds per restart. No RPC
+`setmocktime` is used on main parameters.
+
+### P-only regtest rehearsal
+
+The release binary cannot join this rehearsal because its regtest PoW cutoff is
+`0x7fffffff`. The following first command uses P in all roles, builds 110 PoW
+blocks with mature synthetic kernels and records the first R-role and P PoS
+blocks at 111/112. It deliberately stops at 112 and saves a clean snapshot:
+
+```bash
+timeout 540 python3 -B test/pq/mainparams/activation.py \
+  --mode rehearsal --action start --workdir "$PQ_WORK/rehearsal-mock" \
+  --p-daemon "$P_BUILD/scootercoind" --p-cli "$P_BUILD/scootercoin-cli" \
+  --p-source-commit "$P_COMMIT" --p-sha256 "$P_SHA256" \
+  --evidence-copy "$EVIDENCE/rehearsal-mock" \
+  --time-control mock --port-base 39200 --rehearsal-stop-after 112
+```
+
+Resume a fresh copy of that snapshot under the accelerated clock. This runs the
+same WP4 state checks through regtest LOCKED_IN since 116 and ACTIVE since 120,
+including the first ACTIVE block at 120:
+
+```bash
+timeout 540 python3 -B test/pq/mainparams/activation.py \
+  --mode rehearsal-wp4 --action start --workdir "$PQ_WORK/rehearsal-fake" \
+  --p-daemon "$P_BUILD/scootercoind" --p-cli "$P_BUILD/scootercoin-cli" \
+  --p-source-commit "$P_COMMIT" --p-sha256 "$P_SHA256" \
+  --snapshot-source "$PQ_WORK/rehearsal-mock/snapshot-112-rehearsal" \
+  --evidence-copy "$EVIDENCE/rehearsal-fake" \
+  --time-control fake --fake-library "$PQ_WORK/bin/libfakeclock.so" \
+  --fake-scale 2 --port-base 39200
+```
+
+Regtest differs from main in its PoW cutoff, four-block PQ window, 30-second
+wallet polling and MPoS height 5000 (not reached). The rehearsal proves driver
+and P behavior only, never released-R PoS or activation behavior.
+
+### Time-control probe
+
+To reproduce the R/Wine clock proof from a clean PoW snapshot, use
+`--mode time-probe --action run` with the normal release/P arguments, the chosen
+`--time-control fake`, library and scale, plus `--snapshot-source` and
+`--evidence-copy`. The probe compares R/P/Q `getblocktemplate.curtime`, uptime
+and debug timestamps, and checks release identities and isolation before and
+after every start and after cleanup. With `--time-control mock`, `--probe-cycles
+2` instead measures two complete R/P/Q stop/start cycles. Use a fresh workdir for
+each probe.
+
 ## Measured results
 
 The FIX-A 2500-block powLimit measurement and both full-chain projections,

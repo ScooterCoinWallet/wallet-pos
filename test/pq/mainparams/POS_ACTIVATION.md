@@ -1,0 +1,148 @@
+# PoS and PQ activation analysis (WP3c/WP4)
+
+This package prepares an isolated private-chain experiment. It does not schedule
+or approve activation on any public network. R remains the byte-verified released
+v0.20.1 Windows daemon under Wine. P and Q are flagged pq-wallet-dev builds. The
+regtest controls use P builds in every role and make no released-binary claim.
+
+## Source rules
+
+References below are to release commit
+`82ff8754c25d549ad866a3bcbe9116f93919ea76` and the pq-wallet-dev source at the
+driver's recorded commit.
+
+- Main `posLimit` is `000fffff...fffff`, the last PoW block is 385021, the PQ
+  window/threshold are 576/432, and `nFirstMPoSBlock` is 385131
+  (release `src/chainparams.cpp:68-87`; pq-wallet-dev `src/chainparams.cpp:71-99`).
+  P's private-test schedule sets bit 3, genesis start time and no timeout. R has
+  no such deployment.
+- The wallet computes PoS bits using `GetNextWorkRequired`
+  (release `src/miner.cpp:200`; pq-wallet-dev `src/miner.cpp:263`). As with the
+  PoW shortcut, the contextual target-equality comparison is commented out
+  (release `src/validation.cpp:4012-4013`; pq-wallet-dev
+  `src/validation.cpp:4439-4440`). The driver does not change or weaken either
+  behavior.
+- A PoS candidate must be above the parent's median time past and no later than
+  `FutureDrift(adjusted_time) = adjusted_time + 15` (release
+  `src/validation.cpp:3891-3897`; pq-wallet-dev `src/validation.cpp:4318-4324`).
+  Its timestamp is 16-second aligned and cannot precede the stake source block
+  (release `src/pos.cpp:57-60,132-136`; pq-wallet-dev has the same lines).
+- The kernel target is multiplied by the previous output amount. The source must
+  be 100 blocks mature and the coinstake signature and block signature are
+  checked (release `src/pos.cpp:57-127`, `src/validation.cpp:3693-3761`;
+  pq-wallet-dev `src/pos.cpp:57-127`, `src/validation.cpp:4150-4188`). There is no
+  separate time-based minimum stake age.
+- Main-mode wallet staking requires at least two connections, no IBD and a
+  recent, fully downloaded and valid tip (release `src/miner.cpp:557-579`;
+  pq-wallet-dev `src/miner.cpp:734-755`). The wallet searches only 48 seconds
+  ahead (`src/miner.h:36` in release and current). Main polls every five seconds;
+  regtest overrides that polling period to 30 seconds (`src/miner.h:40-42`;
+  release `src/miner.cpp:543-545`; current `src/miner.cpp:720-722`).
+- Only P2PK/P2PKH kernels are supported by the wallet. It converts a P2PKH kernel
+  to a P2PK stake output (release `src/wallet/wallet.cpp:3418-3486`;
+  pq-wallet-dev `src/wallet/wallet.cpp:3836-3907`). No PQ opt-in or PQ output is
+  used for staking.
+- MPoS uses the **parent** height in both wallet and consensus checks. Thus the
+  first candidate requiring MPoS outputs is 385132, not 385131 (release
+  `src/wallet/wallet.cpp:3527-3559` and `src/validation.cpp:2071-2098`;
+  pq-wallet-dev `src/wallet/wallet.cpp:3945-3978` and
+  `src/validation.cpp:2464-2489`). The nine historical recipients are the PoS
+  stakers at 385023 through 385031 (`src/pos.cpp:428-439` in both). The wallet
+  needs no keys for those recipients; their scripts come from block-stake index.
+  WP3c deliberately crosses 385132 with R while P and Q validate.
+
+## Versions and exact window arithmetic
+
+`ComputeBlockVersion` sets bits for deployments in STARTED or LOCKED_IN
+(release `src/validation.cpp:1869-1882`; current `src/validation.cpp:2022-2034`).
+Consequently P stakes with `0x20000008` in those states and returns to
+`0x20000000` when ACTIVE. R produces `0x20000000`; the external PoW miner also
+uses that fixed value (`mainparams.py`, block-header assembly). P counts bit 3
+only on PoS blocks (`src/versionbits.cpp:173-185`).
+
+Periods start at multiples of the window. `GetStateFor` normalizes the parent at
+`src/versionbits.cpp:20-23`; `GetStateSinceHeightFor` returns the first height in
+the new state at `src/versionbits.cpp:126-158`. The resulting main schedule is:
+
+| Event | Height/range |
+|---|---:|
+| Last PoW | 385021 |
+| Partial-period PoS | 385022-385343 (322 blocks) |
+| First full PoS signalling period | 385344-385919 |
+| LOCKED_IN since | 385920 |
+| ACTIVE since / first ACTIVE-rules block | 386496 |
+
+The partial period cannot lock in: at most 322 PoS signals remain below 432. P
+must stake at least 432 of 576 blocks in the full period (75%). The driver uses
+P alone in that period, so R can remain a validating non-signalling wallet. It
+observes LOCKED_IN at tip 385919 and ACTIVE at tip 386495, then produces and
+validates block 386496. From the first PoS block this takes 898 blocks to observe
+LOCKED_IN, 1474 to observe ACTIVE and 1475 including the first ACTIVE block.
+After WP3c ends at 385132, WP4 produces 1364 blocks.
+
+R treats unknown versionbits as warnings, not block validity failures
+(release `src/validation.cpp:2670-2715`; current warning path
+`src/validation.cpp:3097-3142`). WP4 records R's warning text but requires R to
+accept every block and agree on best hash, chainwork and serialized UTXO state.
+
+## Time-control experiment
+
+Two methods were exercised on a copy of the clean 2500-block main-parameter
+snapshot with R/P/Q, fixed ports in the allocated range and full release and
+namespace checks:
+
+1. **Stepped startup `-mocktime`:** two complete stop/start cycles took
+   20.587090789 and 19.936979291 seconds (mean 20.262035040 seconds). This is
+   approximately 37.48 minutes of restarts for WP3c's 111 blocks and 7.68 hours
+   for WP4's 1364 blocks, excluding snapshot copies and initial synchronization.
+2. **Shared accelerated realtime:** the private `fakeclock.c` is preloaded
+   identically into R's Wine process tree, P and Q. It uses common absolute real
+   and fake anchors, changes only realtime and leaves monotonic sleeps intact.
+   At factor 32, a 3.051866745-second sample advanced 96.37846448 fake seconds.
+   R and P reported `getblocktemplate.curtime=1477641068`, Q reported 1477641069,
+   within the five-second assertion. Debug timestamps and scaled `uptime` also
+   followed the fake clock. All nodes agreed at height 2500 and stopped cleanly.
+
+Factor 32 was rejected for production of the PoS proof: its 60-fake-second
+version-handshake budget is only 1.875 real seconds, and repeated handshakes
+timed out under shared-machine load. Factor 2 leaves 30 real seconds and was
+stable through the complete regtest activation.
+
+A factor-2 P-only rehearsal produced eight driver-accounted PoS blocks
+in 201.383233467 seconds, including LOCKED_IN/ACTIVE stops, snapshots and
+restarts (25.1729 seconds/block overall). Individual post-start intervals were
+25.630923, 29.898237, 25.845021, 29.837179 and 29.922450 seconds; blocks that
+included an explicit restart took about 8.8-9.1 seconds. Regtest's 30-second
+polling dominates these values. Main's five-second polling gives a lower/source
+normalized projection of 9.25 minutes for WP3c and 1.89 hours for WP4, plus
+validation, role switches and snapshots. **The large main-wallet scan at 385021
+has not yet been measured.** Later operators must measure the first blocks and
+update ETA rather than treating that lower bound as a guarantee.
+
+The chosen default is therefore fake time at factor 2. Every receipt names the
+method, scale and all non-default options. Stepped mocktime remains available for
+diagnosis.
+
+## Topology and proof limits
+
+R connects to P, P to Q and Q to R. Each node has one outbound and one inbound
+loopback connection, so every wallet satisfies the two-connection main rule
+without `-emergencystaking`. Q is a second P instance rather than R-src: R-src is
+diagnostic only and cannot add independent PQ validation. When the input
+snapshot has no Q, the driver copies its clean, synthetic P datadir to Q rather
+than performing an unnecessary full initial sync; Q never shares a live datadir
+and never stakes. The driver checks all
+peer addresses, interface/route isolation and an expected-failure external
+connection at every start/restart and after cleanup. Only fixed non-default ports
+39200-39299 are accepted by this package's driver.
+
+Released R cannot rehearse on regtest: its regtest `nLastPOWBlock` is
+`0x7fffffff` (release `src/chainparams.cpp:307`), while P uses 110
+(current `src/chainparams.cpp:340`). The P-only regtest uses PQ window 4 and
+threshold 3, not the general 144/108 settings (current
+`src/chainparams.cpp:337-347`). It observes LOCKED_IN since 116 and ACTIVE since
+120, with the first ACTIVE block at 120. A separate control stop at 119 wrote a
+clean snapshot and resume then produced block 120 with the expected version. The
+rehearsal does not cross regtest MPoS height 5000 and does not prove R's
+main-parameter PoS acceptance. Those two points must come from the real WP3c/WP4
+run.

@@ -469,6 +469,153 @@ after every start and after cleanup. With `--time-control mock`, `--probe-cycles
 2` instead measures two complete R/P/Q stop/start cycles. Use a fresh workdir for
 each probe.
 
+## Post-activation rows (WP5)
+
+`postactivation.py` is the one-shot WP5 driver for a clean snapshot whose tip is
+already ACTIVE. Main mode uses the pinned released R plus flagged P/Q;
+`rehearsal` uses P in every role and is not released-binary evidence. Only ports
+39300-39399, fake time, synthetic keys and fresh private workdirs are accepted.
+The driver checks namespace isolation around every start and after cleanup,
+checks release identities at every R start/stop, and writes full chain/UTXO and
+identity/argv receipts after every row. Any main-mode R rejection or R/P
+divergence stops with `STOP / RELEASED BINARY REJECTS`.
+
+### Source analysis for main parameters
+
+References to current P are at this package's source commit; R references are to
+release commit `82ff8754c25d549ad866a3bcbe9116f93919ea76`.
+
+- Main enables exactly **ML-DSA-65** (`pqEnabledProfiles` mask 4), in both the
+  default and WP2 schedule builds (`src/chainparams.cpp:94-104`; pinned by
+  `src/test/pq_mainparams_schedule_tests.cpp:123-125`). `-pqprofile` is parsed as
+  regtest-only and any other chain rejects it (`src/chainparams.cpp:463-476`).
+  Thus main WP5 has no ML-DSA-44 row. The P-only rehearsal runs both profiles.
+- P's PQ wallet key/payment RPCs themselves require regtest
+  (`src/wallet/rpcwallet.cpp:1043-1063` and `1133-1138`). WP5 therefore does not
+  call `getnewpqaddress` or PQ-input wallet sends on main. It constructs native
+  and P2SH-wrapped outputs and their three-item ML-DSA witnesses with the same
+  imported synthetic signer used by the regtest matrix.
+- R classifies non-zero witness versions as `TX_WITNESS_UNKNOWN`
+  (`src/script/standard.cpp:91-120` at the release commit), accepts them in
+  `IsStandard` (`src/policy/policy.cpp:53-73`) and applies the P2WSH-only witness
+  size/item limits only to v0 (`src/policy/policy.cpp:186-242`). Its witness
+  interpreter returns true for higher versions when the PQ rule is absent
+  (`src/script/interpreter.cpp:1504-1540`). Consequently native v1/32 and
+  revealed wrapped spends are standard, relayable and mineable by R, but remain
+  anyone-can-spend to R. R can send to native PQ, P2SH-wrapped PQ and classical
+  addresses; it cannot create a valid PQ signature. Wallet interoperability row
+  2 therefore uses classical receive addresses on R.
+- Main uses the fixed weight cap, 400000 WU (`src/consensus/params.h:19` and
+  `src/chainparams.cpp:70-104`). The `-pqcap*` overrides are regtest-only
+  (`src/chainparams.cpp:498-536`). P checks native/revealed-wrapped input weight
+  and rejects strictly over-cap blocks as `bad-pqcap-weight`
+  (`src/validation.cpp:2235-2305`). WP5 funds enough equal-shape standard spends
+  to cross that exact default; no cap option is passed on main.
+- The invalid-signature and native coinstake-output cases retain the regtest
+  matrix construction. The stake-input case adds a **validly signed** extra PQ
+  input so `bad-pqmldsa-coinstake-input`, rather than a later script error, is
+  the only expected failure (`src/validation.cpp:2526-2555`). Coinstake output
+  and cap rejections are at `src/validation.cpp:2258-2260` and `2288-2291`.
+- Hand-built PoS blocks use next-block `bits` from P's `getblocktemplate`, not a
+  new fixed-target shortcut. Their kernels are at least 100 blocks old, use the
+  parent modifier/source-block time and 16-second timestamps above parent time
+  and median time, and are ECDSA-signed with the kernel key (release
+  `src/pos.cpp:57-127`; current `src/validation.cpp:3999-4040` and `4092-4103`).
+  Main MPoS is active at WP5 heights: the builder preserves total fees/subsidy,
+  pays the current staker the remainder and adds the nine historical P2PKH
+  recipients from parent heights minus 100 through 108 (current
+  `src/pos.cpp:428-459`; `src/validation.cpp:2463-2490`; release equivalents
+  `src/pos.cpp:428-459` and `src/validation.cpp:2063-2100`). Regtest does not
+  reach MPoS height 5000.
+- P rejects each invalid block first. On main, R must temporarily accept the
+  legacy-valid block, after which two valid P repair blocks must reorg R to the
+  upgraded chain. P retains `invalid`; R retains `valid-fork`. The P-only
+  rehearsal proves rejection and repair propagation, not old-R acceptance.
+
+### Run
+
+Start from a copy of the clean ACTIVE snapshot. Main requires all release/Wine
+arguments from WP3c/WP4; rehearsal omits them. `OQS_HARNESS` is the pinned
+`oqs-harness.so`, and `FAKE_CLOCK` is built from the unchanged `fakeclock.c`.
+The workdir must be new, private and outside `/mnt`.
+
+```bash
+timeout 540 unshare -Urnpf --mount-proc python3 -B \
+  test/pq/mainparams/postactivation.py --mode main --rows all \
+  --workdir NEW_PRIVATE_WORK --snapshot-source COPY_OF_ACTIVE_SNAPSHOT \
+  --release-root RELEASE_BIN --release-zip RELEASE_ZIP \
+  --wine-root WINE_ROOT --wine-prefix-template WINE_TEMPLATE \
+  --p-daemon P_BUILD/scootercoind --p-cli P_BUILD/scootercoin-cli \
+  --p-source-commit FULL_40_HEX_COMMIT --p-sha256 FULL_64_HEX_SHA256 \
+  --oqs-harness OQS_HARNESS --fake-library FAKE_CLOCK --fake-scale 2 \
+  --port-base 39300 --profile mldsa65 --evidence-copy EVIDENCE_DIR
+```
+
+Use `--mode rehearsal --profile mldsa44 --expand-rehearsal` for the second P-only
+run (and the same option for ML-DSA-65). A profile change of the ML-DSA-65 ACTIVE
+rehearsal snapshot is made with the documented `-reindex` on every copied P
+datadir before any PQ history is added. The expansion starts from that copy,
+invalidates its local branch after height 1, creates 109 PoW P2PK coinbases with
+independent in-memory synthetic keys, and rebuilds the unchanged regtest
+activation schedule through height 120. This avoids the original activation
+fixture's two remaining same-key kernels and `avoidpartialspends` grouping; it
+changes no consensus rule. The rehearsal uses `-checkpoints=0` for its rebuilt
+private history, while synchronized-checkpoint behavior remains enabled.
+`--rows` accepts a comma-separated subset or the `invalid` group. Row order is valid PQ
+spends, classical wallets, R staking, restart/reindex/fresh sync, then the four
+invalid/reorg cases. The lifecycle row restores the original R/P/Q ring before
+the invalid rows. The fresh role starts at genesis and has P as its only
+outbound peer; full best-hash, chainwork, serialized-UTXO, amount and count
+agreement is mandatory.
+
+### Wall-time plan and rehearsal limits
+
+FIX-A measured R `ConnectBlock` at 0.001841200 seconds/block and the wider R
+`submitblock` interval at 0.008966970311 seconds/block. The latter is the fresh-R
+planning rate: 386500 blocks project to 3465.7 seconds (**57.8 minutes**), with
+711.6 seconds as a validation-only lower bound. WP3a's native R-src control
+synced 2500 blocks in 13.379229 seconds including startup; it is deliberately
+not substituted for a Wine rate. Reindex plus fresh sync therefore has a
+**roughly two-hour planning allowance**, plus startup and any additional PQ
+signature work. Rows 1-2 use signed synthetic PoS confirmation blocks; the
+fixture and row 3 use the real wallet staker. Main's five-second poll and
+measured role-switch restarts put them in the minutes range. Each main invalid
+row builds two repair blocks (one is sufficient for P-only rejection/repair
+propagation); the over-cap row additionally signs about 71 ML-DSA-65 spends.
+These are planning estimates, not activated-chain results.
+
+The rehearsal covers both profiles, native and wrapped valid spends, classical
+payments between P-built roles, P-built R-role staking, restart/reindex/fresh P
+sync and all four P rejection/repair constructions. It cannot prove released-R
+relay/validation, R wallet behavior, R staking, R reindex or fresh R sync, R's
+temporary acceptance/reorg, main MPoS at height 386496, or real long-chain
+performance. Those remain real-chain WP5 rows. The rehearsal reindexes its fresh
+P-built datadir after fresh sync, rather than reindexing the deliberately
+invalidated old fixture branch.
+
+The completed ML-DSA-65 expanded rehearsal passed all eight rows. Row seconds
+were: valid PQ 0.950; two-way P/Q wallet payments 19.490; P staking (explicit
+R-role substitution) 19.174; restart/fresh-sync/reindex 32.213; invalid signature
+9.805; coinstake output 9.951; signed extra stake input 9.638; over-cap 9.442.
+Final height was 129 and best hash
+`56e820a13c981a47d9626c18b8cf61b3f33723e3e78270e80a35ace720df844f`, with full
+R/P/Q chain and UTXO agreement and clean RPC shutdown. These times exclude the
+shared fixture expansion and are not main-chain performance measurements.
+
+The ML-DSA-44 expanded rehearsal also passed all eight rows and exited 0. Its
+row seconds were 0.822, 10.173, 19.346, 31.744, 10.924, 10.096, 10.126 and
+9.747 in the same order. Final height was 129 with best hash
+`104fbcc43bf32c91d484a552f41ceb2fbc5ab74a44bca22601e37c308e31f4e6`.
+Its 110-output native fixture covers the roughly 98 smaller-signature spends
+needed above 400000 WU; the 65 fixture retains 90 outputs. Both runs used the
+same P daemon identity and fake-clock factor 2, and neither is an R result.
+
+Run the pure unit tests without starting a node:
+
+```bash
+timeout 540 unshare -Urn python3 -B test/pq/mainparams/test_postactivation.py
+```
+
 ## Measured results
 
 The FIX-A 2500-block powLimit measurement and both full-chain projections,

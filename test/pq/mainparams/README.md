@@ -293,6 +293,14 @@ test/pq/mainparams/run.sh --mode longrun --action stop   --workdir "$PQ_WORK/lon
 test/pq/mainparams/run.sh --mode longrun --action resume --workdir "$PQ_WORK/longrun"
 ```
 
+`start` and `resume` wait up to 180 seconds for a terminal startup status.
+They return 0 for `running` or `completed`, 1 for a supervisor-reported `error`,
+and 2 for a control failure, including a supervisor process that exits during
+startup. If the process is still alive when the deadline expires, they instead
+print `{"result": "still-starting", ...}` and return the distinct non-failure
+code 5. This means that startup is slow, not that the supervisor failed; inspect
+`status.json` with `--action status` and do not start a second supervisor.
+
 An `flock`-held lock prevents two supervisors. Repeating `start` or `resume`
 while running is a no-op. `stop` creates a request file and waits for clean RPC
 shutdown. A clean `resume` reopens the datadirs and re-verifies R/P agreement at
@@ -331,7 +339,9 @@ PoW guard, green agreement, best-hash and UTXO-hash negative comparisons, lock
 exclusion and snapshot retention. Resume tests verify that unclean recovery hands
 the supervisor the restored snapshot height and derived startup mock time without
 the stale pre-crash hash, while clean reuse preserves the previous status. Fake
-loopback RPC servers cover successful
+supervisor processes cover a live startup reaching its deadline (exit 5), an
+early process death naming its exit code, and an immediate `running` status
+(exit 0). Fake loopback RPC servers cover successful
 transport retry, bounded exhaustion, an exited process, non-retried JSON-RPC
 errors and block rejections, tip-checked disconnected/duplicate submissions, and
 receipt propagation. The suite itself enters a fresh loopback-only namespace.

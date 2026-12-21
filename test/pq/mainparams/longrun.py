@@ -66,6 +66,9 @@ DISAGREEMENT_HEADING = "STOP / R-P STATE DISAGREEMENT"
 CONTROL_CONFIG = "control-config.json"
 STATUS = "status.json"
 STOP_REQUEST = "STOP.request"
+DETACHED_STARTUP_TIMEOUT = 180
+# Exit 5 is a non-failure: the supervisor is alive but startup is still in progress.
+DETACHED_STILL_STARTING_EXIT = 5
 
 
 class AgreementError(RuntimeError):
@@ -736,6 +739,29 @@ def namespace_for_supervisor():
     return True
 
 
+def wait_for_detached_startup(process, workdir, deadline):
+    """Wait until startup finishes, fails, or the live supervisor reaches deadline."""
+    workdir = Path(workdir)
+    while True:
+        row = read_json(workdir / STATUS, {})
+        if row.get("state") in ("running", "error", "completed"):
+            print(json.dumps(row, sort_keys=True))
+            return 0 if row.get("state") != "error" else 1
+        exited = process.poll()
+        if exited is not None:
+            raise RuntimeError(f"supervisor exited during startup with {exited}; "
+                               f"see {workdir / 'detached.log'}")
+        if time.monotonic() >= deadline:
+            print(json.dumps({
+                "result": "still-starting",
+                "pid": process.pid,
+                "status": row,
+                "hint": "supervisor is alive; check progress with --action status",
+            }, sort_keys=True))
+            return DETACHED_STILL_STARTING_EXIT
+        time.sleep(0.5)
+
+
 def detached_start(args, resume=False):
     workdir = Path(args.workdir).resolve()
     workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -803,17 +829,8 @@ def detached_start(args, resume=False):
     output.close()
     atomic_json(workdir / "launcher.json", {"pid": process.pid, "started_unix": int(time.time()),
                                              "resume": resume})
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        row = read_json(workdir / STATUS, {})
-        if row.get("state") in ("running", "error", "completed"):
-            print(json.dumps(row, sort_keys=True))
-            return 0 if row.get("state") != "error" else 1
-        if process.poll() is not None:
-            raise RuntimeError(f"supervisor exited during startup with {process.returncode}; "
-                               f"see {workdir / 'detached.log'}")
-        time.sleep(0.5)
-    raise RuntimeError("timeout waiting for detached supervisor startup")
+    deadline = time.monotonic() + DETACHED_STARTUP_TIMEOUT
+    return wait_for_detached_startup(process, workdir, deadline)
 
 
 def control_stop(workdir):
@@ -954,6 +971,54 @@ def self_tests():
                 "state": {"R": {"height": height, "bestblockhash": "cd" * 32}},
                 "clean_shutdown": True, "agreement": {"agreement": True},
             })
+
+        def fake_supervisor(self, returncode=None):
+            class FakeSupervisor:
+                pid = 4321
+
+                def __init__(self):
+                    self.returncode = returncode
+
+                def poll(self):
+                    return self.returncode
+
+            return FakeSupervisor()
+
+        def test_detached_startup_live_supervisor_returns_still_starting(self):
+            with tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+                atomic_json(workdir / STATUS, {"format": FORMAT, "state": "launching"})
+                process = self.fake_supervisor()
+                try:
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                        result = wait_for_detached_startup(process, workdir, time.monotonic() - 1)
+                except RuntimeError as error:
+                    self.fail(f"live supervisor startup raised: {error}")
+                self.assertEqual(result, DETACHED_STILL_STARTING_EXIT)
+                row = json.loads(output.getvalue())
+                self.assertEqual(row["result"], "still-starting")
+                self.assertEqual(row["pid"], process.pid)
+                self.assertEqual(row["status"]["state"], "launching")
+                self.assertIn("--action status", row["hint"])
+
+        def test_detached_startup_dead_supervisor_names_exit_code(self):
+            with tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+                atomic_json(workdir / STATUS, {"format": FORMAT, "state": "launching"})
+                process = self.fake_supervisor(returncode=17)
+                with self.assertRaisesRegex(
+                        RuntimeError, "supervisor exited during startup with 17;.*detached.log"):
+                    wait_for_detached_startup(process, workdir, time.monotonic() + 1)
+
+        def test_detached_startup_running_returns_zero(self):
+            with tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+                atomic_json(workdir / STATUS, {"format": FORMAT, "state": "running"})
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    result = wait_for_detached_startup(
+                        self.fake_supervisor(), workdir, time.monotonic() - 1)
+                self.assertEqual(result, 0)
+                self.assertEqual(json.loads(output.getvalue())["state"], "running")
 
         def detached_launch_status(self, workdir):
             class RunningSupervisor:

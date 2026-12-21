@@ -25,6 +25,7 @@ import time
 import traceback
 import types
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -94,6 +95,11 @@ def segment_target(height, checkpoint, segment_blocks=CHECKPOINT_RESTARTS):
     if segment_blocks < 0:
         raise ValueError("segment block count cannot be negative")
     return checkpoint if segment_blocks == CHECKPOINT_RESTARTS else min(height + segment_blocks, checkpoint)
+
+
+def startup_mocktime_for_height(startup_tip_height):
+    """Return the recent node time derived from the persisted chain tip."""
+    return GENESIS_TIME + startup_tip_height * SPACING + 16
 
 
 def normalized_state(info, utxo):
@@ -478,7 +484,7 @@ class LongRun:
 
     def start_nodes(self, startup_tip_height):
         self.wait_for_stopped_listeners()
-        mocktime = GENESIS_TIME + startup_tip_height * SPACING + 16
+        mocktime = startup_mocktime_for_height(startup_tip_height)
         self.startup_mocktime = mocktime
         self.max_block_time_lead = 0
         self.r.mocktime = mocktime
@@ -781,7 +787,9 @@ def detached_start(args, resume=False):
             continue
         else:
             argv.extend(["--" + name.replace("_", "-"), str(value)])
-    launching = dict(previous)
+    # Recovery replaces the pre-crash status with the restored snapshot's
+    # prepared status. Clean reuse leaves that file untouched and preserves it.
+    launching = read_json(workdir / STATUS, {})
     launching.update({"format": FORMAT, "state": "launching", "clean_shutdown": False,
                       "last_error": None})
     atomic_json(workdir / STATUS, launching)
@@ -929,6 +937,106 @@ def self_tests():
                 nodes.mkdir()
                 with self.assertRaises(RuntimeError):
                     restore_snapshot(Path(directory) / "missing", directory)
+
+        def write_control_config(self, workdir):
+            atomic_json(Path(workdir) / CONTROL_CONFIG, {
+                "resume_workdir": True, "snapshot_out": None, "r_src": None,
+                "workers": 4, "segment_blocks": 0, "difficulty_mode": "powlimit",
+            })
+
+        def write_valid_snapshot(self, workdir, height):
+            snapshot = snapshot_path(workdir, height)
+            (snapshot / "R").mkdir(parents=True)
+            (snapshot / "P").mkdir()
+            (snapshot / "private-seed").write_bytes(bytes(range(32)))
+            atomic_json(snapshot / "snapshot.json", {
+                "format": FORMAT, "chain": "main-private", "difficulty_mode": "powlimit",
+                "state": {"R": {"height": height, "bestblockhash": "cd" * 32}},
+                "clean_shutdown": True, "agreement": {"agreement": True},
+            })
+
+        def detached_launch_status(self, workdir):
+            class RunningSupervisor:
+                launch_status = None
+
+                def __init__(self, *_args, **_kwargs):
+                    self.pid = 1234
+                    self.returncode = None
+                    type(self).launch_status = read_json(Path(workdir) / STATUS)
+                    # Let the controller return immediately without starting a process.
+                    atomic_json(Path(workdir) / STATUS,
+                                dict(self.launch_status, state="running"))
+
+                def poll(self):
+                    return None
+
+            with mock.patch.object(subprocess, "Popen", RunningSupervisor):
+                args = types.SimpleNamespace(workdir=str(workdir))
+                self.assertEqual(detached_start(args, resume=True), 0)
+            self.assertIsNotNone(RunningSupervisor.launch_status)
+            return RunningSupervisor.launch_status
+
+        def test_unclean_resume_launches_at_restored_snapshot(self):
+            with tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+                snapshot_height = 250000
+                crash_height = 263586
+                stale_hash = "ab" * 32
+                (workdir / "nodes" / "R").mkdir(parents=True)
+                (workdir / "nodes" / "R" / "stale").write_text("unclean")
+                self.write_valid_snapshot(workdir, snapshot_height)
+                self.write_control_config(workdir)
+                atomic_json(workdir / STATUS, {
+                    "format": FORMAT, "state": "error", "clean_shutdown": False,
+                    "height": crash_height, "bestblockhash": stale_hash,
+                    "last_checkpoint": snapshot_height,
+                    "last_agreement": {"height": crash_height, "agreement": True},
+                    "startup_mocktime": startup_mocktime_for_height(crash_height),
+                    "max_observed_block_time_lead_seconds": 17,
+                    "last_error": "synthetic unclean interruption",
+                })
+
+                launching = self.detached_launch_status(workdir)
+
+                self.assertEqual(launching["height"], snapshot_height)
+                self.assertNotEqual(launching["height"], crash_height)
+                self.assertNotIn("bestblockhash", launching)
+                self.assertNotEqual(launching.get("bestblockhash"), stale_hash)
+                self.assertEqual(
+                    startup_mocktime_for_height(launching["height"]),
+                    GENESIS_TIME + snapshot_height * SPACING + 16)
+                self.assertNotIn("last_checkpoint", launching)
+                self.assertNotIn("last_agreement", launching)
+                self.assertNotIn("startup_mocktime", launching)
+                self.assertTrue((workdir / "nodes" / "R").is_dir())
+                self.assertFalse((workdir / "nodes" / "R" / "stale").exists())
+
+        def test_clean_resume_preserves_previous_status(self):
+            with tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+                previous = {
+                    "format": FORMAT, "state": "stopped", "clean_shutdown": True,
+                    "height": 263586, "bestblockhash": "ab" * 32,
+                    "last_checkpoint": 250000,
+                    "last_agreement": {"height": 263586, "agreement": True},
+                    "startup_mocktime": startup_mocktime_for_height(263586),
+                    "max_observed_block_time_lead_seconds": 17,
+                    "last_error": None,
+                }
+                atomic_json(workdir / STATUS, previous)
+                self.write_control_config(workdir)
+                (workdir / "nodes" / "R").mkdir(parents=True)
+                (workdir / "nodes" / "R" / "retained").write_text("clean")
+
+                launching = self.detached_launch_status(workdir)
+
+                self.assertEqual(launching["state"], "launching")
+                self.assertFalse(launching["clean_shutdown"])
+                for key in ("height", "bestblockhash", "last_checkpoint", "last_agreement",
+                            "startup_mocktime", "max_observed_block_time_lead_seconds"):
+                    self.assertEqual(launching[key], previous[key])
+                self.assertTrue((workdir / "nodes" / "R" / "retained").exists())
+                self.assertEqual(list(workdir.glob("unclean-*")), [])
 
         def rpc_node(self, rpc_port):
             class Rig:

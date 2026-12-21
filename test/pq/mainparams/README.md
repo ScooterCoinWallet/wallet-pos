@@ -328,7 +328,10 @@ test/pq/mainparams/run.sh --self-test longrun-unit
 
 They cover checkpoint and legacy-segment selection, the checkpoint-only future
 PoW guard, green agreement, best-hash and UTXO-hash negative comparisons, lock
-exclusion and snapshot retention. Fake loopback RPC servers cover successful
+exclusion and snapshot retention. Resume tests verify that unclean recovery hands
+the supervisor the restored snapshot height and derived startup mock time without
+the stale pre-crash hash, while clean reuse preserves the previous status. Fake
+loopback RPC servers cover successful
 transport retry, bounded exhaustion, an exited process, non-retried JSON-RPC
 errors and block rejections, tip-checked disconnected/duplicate submissions, and
 receipt propagation. The suite itself enters a fresh loopback-only namespace.

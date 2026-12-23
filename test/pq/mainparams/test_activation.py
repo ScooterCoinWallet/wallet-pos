@@ -23,6 +23,7 @@ from pos import (
     lock_still_possible,
     next_mocktime,
     pow_submit_bytes,
+    stake_wait_laps,
     threshold_reached,
     validate_port_base,
     window_start,
@@ -173,6 +174,10 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(MAIN.first_mpos, 385131)
         self.assertEqual(first_mpos_candidate(MAIN), 385132)
         self.assertEqual(first_mpos_candidate(REGTEST), 5001)
+
+    def test_main_stake_wait_allows_probabilistic_kernel_delay(self):
+        self.assertEqual(stake_wait_laps(MAIN) * 0.25, 300)
+        self.assertEqual(stake_wait_laps(REGTEST), 720)
 
     def test_first_pos_trigger_and_receipt_use_the_same_height(self):
         self.assertEqual(first_pos_height(MAIN, "R"), 385022)

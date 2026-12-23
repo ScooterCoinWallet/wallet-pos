@@ -154,6 +154,12 @@ def first_pos_height(spec, role):
     raise ValueError(f"unknown first-PoS role: {role}")
 
 
+def stake_wait_laps(spec):
+    # A valid kernel is probabilistic; 30 seconds produced a false timeout on
+    # the real main-parameter run. Keep five minutes at the 250 ms RPC cadence.
+    return 720 if spec.name == "regtest" else 1200
+
+
 def validate_port_base(port_base):
     if not PORT_MIN <= port_base <= PORT_MAX - 12:
         raise ValueError(f"port base must leave P2P/RPC ports inside {PORT_MIN}-{PORT_MAX}")
@@ -661,7 +667,7 @@ class PosRig(MainParamsRig):
                                             self.nodes[role].call("getbestblockhash"))
                 self.reset_fake_clock(tip["time"])
                 self.restart_all(role)
-            laps = 720 if self.spec.name == "regtest" else 120
+            laps = stake_wait_laps(self.spec)
             try:
                 self.wait_for(f"{role} wallet PoS block {target_height}",
                               lambda: self.nodes[role].call("getblockcount", quiet=True) == target_height,

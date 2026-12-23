@@ -108,20 +108,46 @@ version-handshake budget is only 1.875 real seconds, and repeated handshakes
 timed out under shared-machine load. Factor 2 leaves 30 real seconds and was
 stable through the complete regtest activation.
 
-A factor-2 P-only rehearsal produced eight driver-accounted PoS blocks
-in 201.383233467 seconds, including LOCKED_IN/ACTIVE stops, snapshots and
-restarts (25.1729 seconds/block overall). Individual post-start intervals were
+**Historical P-only regtest rehearsal (not a main-chain timing result).** A
+factor-2 rehearsal produced eight driver-accounted PoS blocks in
+201.383233467 seconds, including LOCKED_IN/ACTIVE stops, snapshots and restarts
+(25.1729 seconds/block overall). Individual post-start intervals were
 25.630923, 29.898237, 25.845021, 29.837179 and 29.922450 seconds; blocks that
 included an explicit restart took about 8.8-9.1 seconds. Regtest's 30-second
-polling dominates these values. Main's five-second polling gives a lower/source
-normalized projection of 9.25 minutes for WP3c and 1.89 hours for WP4, plus
-validation, role switches and snapshots. **The large main-wallet scan at 385021
-has not yet been measured.** Later operators must measure the first blocks and
-update ETA rather than treating that lower bound as a guarantee.
+polling dominates these values.
 
-The chosen default is therefore fake time at factor 2. Every receipt names the
-method, scale and all non-default options. Stepped mocktime remains available for
-diagnosis.
+**Measured main WP3c at factor 2, 2026-12-23.** From the copied height-385021
+snapshot, R's large default-wallet load took 11483 fake milliseconds (5741.5
+wall milliseconds) on the initial start and 11221 fake milliseconds (5610.5 wall
+milliseconds) on the staking restart. P and Q wallet loads were only 5-7 fake
+milliseconds. These are wallet-load measurements, not the much larger preceding
+block-index loads (about 316 fake seconds per node), which dominate startup.
+
+R's first PoS block was 385022,
+`6ca0ee6d0b1e57c08a475e3760c41163eac6f4fc840687437524317108555f88`.
+It was accepted by R, P and Q with chainwork `...5e0fe010` and UTXO hash
+`27c8dfd3243d27d204ed10b3c2723d92f229a5417bcd0f196933691f35b43266`.
+Driver start to the accepted first block took 1130.679767775 wall seconds
+(2261.359535550 fake seconds); the staking call alone took 576.379014674 wall
+seconds (1152.758029348 fake seconds), including the role-switch restart. For
+the 91 subsequent measured R blocks at heights 385024-385114, mean driver time
+was 72.042516358 wall seconds (144.085032717 fake seconds), with a wall range of
+71.169798322-73.883697534 seconds.
+
+These measurements replace the former 9.25-minute WP3c and 1.89-hour WP4
+planning projections. The measured R cadence gives a raw production estimate of
+about 2.22 hours for WP3c's 111 blocks and 27.28 hours for WP4's 1364 blocks,
+plus startup, role switches, validation and snapshots; these are estimates, not
+completion measurements. At the observation cutoff the driver remained healthy
+in the R phase at 385114. First-P timing, the final MPoS block and the post-WP3c
+snapshot remain to be measured by the continuation.
+
+The run exposed a startup race in which the selected wallet could confirm the
+funding transaction before the driver's post-start mempool assertion. The driver
+now accepts a replayed transaction that is either mempool-visible or confirmed,
+with regression coverage. Its default fake scale is also tested as factor 2.
+Every receipt names the method, scale and all non-default options. Stepped
+mocktime remains available for diagnosis.
 
 ## Topology and proof limits
 

@@ -15,12 +15,14 @@ import postactivation
 from longrun import AgreementError
 from mainparams import RPCError, wif_for_seed
 from pos import MAIN, REGTEST, PosNode, PosRig
+from test_framework.key import ECKey
 from postactivation import (
     COMPARE_KEYS,
     INVALID_ROWS,
     MAIN_CAP,
     R_HASHES,
     ROWS,
+    SyntheticPosBlock,
     WP5Node,
     WP5Rig,
     compare_state_rows,
@@ -140,6 +142,37 @@ class PostActivationTests(unittest.TestCase):
         with patch.object(postactivation.subprocess, "check_output", return_value="00"):
             with self.assertRaises(RuntimeError):
                 native_hash160(b"invalid-probe-output")
+
+    def test_coinstake_signature_covers_final_mpos_outputs(self):
+        key = ECKey()
+        key.set(hashlib.sha256(b"WP5 main MPoS signing regression").digest(), True)
+        public = key.get_pubkey().get_bytes()
+        kernel_script = postactivation.CScript([public, postactivation.OP_CHECKSIG])
+        mpos_script = postactivation.CScript([
+            postactivation.OP_DUP, postactivation.OP_HASH160, b"\x11" * 20,
+            postactivation.OP_EQUALVERIFY, postactivation.OP_CHECKSIG,
+        ])
+        old_key = postactivation.base.KEY
+        old_p2pk = postactivation.base.P2PK
+        try:
+            postactivation.base.KEY = key
+            postactivation.base.P2PK = kernel_script
+            block = SyntheticPosBlock(
+                "22" * 32, 386500, 1535089008, ("33" * 32, 0, 100 * postactivation.COIN),
+                [], "unit-main-mpos", False, kernel_script, None, {}, bits=0x207FFFFF,
+                fees=0, mpos_scripts=[mpos_script], chain=MAIN.name,
+            )
+        finally:
+            postactivation.base.KEY = old_key
+            postactivation.base.P2PK = old_p2pk
+        coinstake = block.vtx[1]
+        self.assertEqual(coinstake.vout[-1].scriptPubKey, mpos_script)
+        signature = list(coinstake.vin[0].scriptSig)[0]
+        self.assertEqual(signature[-1], postactivation.SIGHASH_ALL)
+        sighash, error = postactivation.LegacySignatureHash(
+            kernel_script, coinstake, 0, postactivation.SIGHASH_ALL)
+        self.assertIsNone(error)
+        self.assertTrue(key.get_pubkey().verify_ecdsa(signature[:-1], sighash))
 
     def test_valid_pq_policy_refusal_uses_p_without_hiding_other_errors(self):
         expected = "non-mandatory-script-verify-flag (Witness version reserved for soft-fork upgrades)"

@@ -407,6 +407,11 @@ class SyntheticPosBlock(pq.Block):
                 pq.set_witness(coinstake, input_index, witness)
         for script in self.mpos_scripts:
             coinstake.vout.append(CTxOut(piece, script))
+        # LegacySignatureHash commits to every output. base.make_tx signs the
+        # kernel before the main-chain MPoS outputs are appended, so re-sign only
+        # after the coinstake has its final output set (the signature is identical
+        # in the no-MPoS rehearsal). Independent PQ input overrides stay untouched.
+        base.sign_p2pk_input(coinstake, 0, self.kernel_script)
         coinstake.rehash()
         if any(not tx.wit.is_null() for tx in [coinstake] + self.txs):
             root = base.merkle([0, 0] + [tx.calc_sha256(True) for tx in self.txs])

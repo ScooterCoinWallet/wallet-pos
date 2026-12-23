@@ -501,7 +501,7 @@ def parser():
     result.add_argument("--evidence-copy")
     result.add_argument("--time-control", choices=("mock", "fake"), default="fake")
     result.add_argument("--fake-library")
-    result.add_argument("--fake-scale", type=int, default=32)
+    result.add_argument("--fake-scale", type=int, default=2)
     result.add_argument("--mocktime", type=int)
     result.add_argument("--port-base", type=int, default=39200)
     result.add_argument("--fanout-outputs", type=int, default=64)

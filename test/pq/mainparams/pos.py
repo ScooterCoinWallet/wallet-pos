@@ -512,8 +512,18 @@ class PosRig(MainParamsRig):
                     if "already" not in text and "known" not in text:
                         raise
             for name, node in self.nodes.items():
-                if item["txid"] not in node.call("getrawmempool"):
-                    raise RuntimeError(f"{name} did not accept replayed funding transaction")
+                txid = item["txid"]
+
+                def visible_or_confirmed(node=node, txid=txid):
+                    if txid in node.call("getrawmempool", quiet=True):
+                        return True
+                    # The selected wallet can stake as soon as the ring connects.
+                    # That block may confirm funding before this post-start check.
+                    transaction = node.call("gettransaction", txid, quiet=True)
+                    return transaction.get("confirmations", 0) > 0
+
+                self.wait_for(f"{name} replayed funding transaction in mempool or chain",
+                              visible_or_confirmed, laps=40, pause=0.25)
 
     def check_peers(self, moment):
         rows = {}

@@ -4,11 +4,13 @@
 from pathlib import Path
 import unittest
 
+from activation import parser
 from longrun import AgreementError
 from pos import (
     MAIN,
     REGTEST,
     PQ_MASK,
+    PosRig,
     VERSIONBITS_TOP,
     activation_plan,
     aligned,
@@ -77,6 +79,14 @@ class ActivationTests(unittest.TestCase):
             self.assertGreater(current, previous)
             previous = current - 16
 
+    def test_fake_clock_default_matches_documented_safe_scale(self):
+        args = parser().parse_args(["--mode", "wp3c", "--workdir", "/private/wp3c"])
+        self.assertEqual(args.fake_scale, 2)
+        explicit = parser().parse_args([
+            "--mode", "wp3c", "--workdir", "/private/wp3c", "--fake-scale", "32",
+        ])
+        self.assertEqual(explicit.fake_scale, 32)
+
     def test_fake_clock_shared_anchor_and_scale(self):
         real_anchor = 1_700_000_000_000_000_000
         fake_anchor = 1_533_498_528_000_000_000
@@ -86,6 +96,69 @@ class ActivationTests(unittest.TestCase):
                          fake_anchor + 64_000_000_000)
         with self.assertRaises(ValueError):
             fake_time_ns(real_anchor, real_anchor, fake_anchor, 0)
+
+    def test_replay_waits_for_mempool_visibility(self):
+        txid = "ab" * 32
+
+        class FakeNode:
+            def __init__(self, name):
+                self.name = name
+                self.mempool_calls = 0
+
+            def call(self, method, *params, quiet=False):
+                if method == "getrawmempool":
+                    self.mempool_calls += 1
+                    if self.name == "R" and self.mempool_calls < 3:
+                        return []
+                    return [txid]
+                if method == "sendrawtransaction":
+                    self.assert_already_known(params)
+                if method == "gettransaction":
+                    return {"confirmations": 0}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            def assert_already_known(self, params):
+                if self.name != "R" or params != (txid + "00",):
+                    raise AssertionError("unexpected transaction submission")
+                raise RuntimeError("already known")
+
+        rig = PosRig.__new__(PosRig)
+        rig.nodes = {name: FakeNode(name) for name in ("R", "P", "Q")}
+        rig.replay_transactions = [{"txid": txid, "hex": txid + "00"}]
+
+        def wait_for(description, predicate, laps, pause):
+            self.assertEqual((laps, pause), (40, 0.25))
+            for _ in range(laps):
+                if predicate():
+                    return
+            raise AssertionError("bounded mempool wait exhausted")
+
+        rig.wait_for = wait_for
+        rig.replay_pending_transactions()
+        self.assertEqual(rig.nodes["R"].mempool_calls, 3)
+
+    def test_replay_accepts_funding_confirmed_during_startup(self):
+        txid = "cd" * 32
+
+        class ConfirmedNode:
+            def call(self, method, *params, quiet=False):
+                if method == "getrawmempool":
+                    return []
+                if method == "sendrawtransaction":
+                    raise RuntimeError("already known")
+                if method == "gettransaction":
+                    self.assert_txid(params)
+                    return {"confirmations": 1}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            def assert_txid(self, params):
+                if params != (txid,):
+                    raise AssertionError("wrong transaction id")
+
+        rig = PosRig.__new__(PosRig)
+        rig.nodes = {name: ConfirmedNode() for name in ("R", "P", "Q")}
+        rig.replay_transactions = [{"txid": txid, "hex": txid + "00"}]
+        rig.replay_pending_transactions()
 
     def test_block_versions(self):
         self.assertEqual(expected_version("P", "started"), 0x20000008)

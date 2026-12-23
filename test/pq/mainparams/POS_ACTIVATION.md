@@ -187,6 +187,184 @@ with regression coverage. Its default fake scale is also tested as factor 2.
 Every receipt names the method, scale and all non-default options. Stepped
 mocktime remains available for diagnosis.
 
+## Measured main WP4
+
+The completed 2026-12-23 WP4 wave resumed the WP3c snapshot at 385133 and
+produced every height through 386496. The final `status.json` is `completed`
+with `last_error=null`, `clean_shutdown=true`, height 386496 and best hash
+`eebe6bb7d9283e03e206e0a1286074c8ed5ea4446a5418add861099d12fa532e`.
+The following values come from the final run's `receipts.jsonl`,
+`agreement.jsonl`, `window-audits.jsonl`, `pos.jsonl` and `detached.log`.
+For the receipts, agreements, window audits, POS rows, harness log and
+status, the runtime evidence and its evidence copy have identical SHA-256
+hashes.
+
+### Validation and signalling
+
+`pos.jsonl` contains 1,363 contiguous, driver-accounted blocks at
+385134-386496. Its role, height, hash, version and elapsed time match every
+`POS` line in `detached.log`. After each block the driver required R, P and Q
+to report the target height and best hash. All nine entries in
+`agreement.jsonl` also have identical height, best hash, chainwork and UTXO
+hash for all three nodes. `rejections.jsonl` is absent from both evidence
+locations, and the final harness/detached log has no case-insensitive
+`reject` or `bad-` line. The three earlier P staking waits that timed out at
+385162, 385188 and 385222 were resumed; they are not R rejections.
+
+R staked 74 blocks and P staked 1,289. The exact role ranges are:
+
+| Role | Heights |
+|---|---|
+| P | 385134-385187, 385223-385232, 385235-385288, 385324-385333, 385336-386496 |
+| R | 385188-385222, 385233-385234, 385289-385323, 385334-385335 |
+
+P's original 64 funded kernels are consumed once each, and the wallet's
+`nDepth` plus `GetBlocksToMaturity` checks require depth 101. During the
+partial window the driver examines the source header at `next_height - 101`.
+R fills exactly the positions for which that source is before P's first
+block or is an R, non-signalling block. This explains every R range above.
+From 385336 onward every depth-101 source is a P-signalled block, so P stakes
+the remaining 1,161 blocks without another bridge. Those 1,161 staking calls
+took 10,754.634898 wall seconds (21,509.269796 fake seconds), or
+**388.632440 blocks per wall hour** (194.316220 per fake hour), excluding the
+small RPC intervals between calls.
+
+At 385343 the `partial-window-cannot-lock` receipt reports `started`, since
+576, with the next window's statistics reset to count/elapsed zero. The full
+window audit records 576/576 signals at 385344-385919 against threshold 432;
+the LOCKED_IN window audit likewise records 576/576 at 385920-386495. R's
+warning observation is exactly `Warning: unknown new rules activated
+(versionbit 3)`. It is a warning only, not a validity failure.
+
+The LOCKED_IN agreement at tip 385919 reports status `locked_in`, since
+385920. Its receipt and `agreement.jsonl` record:
+
+| Node | Height | Best hash | Chainwork | UTXO hash |
+|---|---:|---|---|---|
+| R | 385919 | `713fa334a9c6a008c20933e28b3d4db88dc0ea15f53022dda82a984a9f25adbb` | `000000000000000000000000000000000000000000000000000000005e52c71f` | `dc978752cd1791e5268b38ca12d24395fbf6e459cbeaad48232214266fbb4a24` |
+| P | 385919 | `713fa334a9c6a008c20933e28b3d4db88dc0ea15f53022dda82a984a9f25adbb` | `000000000000000000000000000000000000000000000000000000005e52c71f` | `dc978752cd1791e5268b38ca12d24395fbf6e459cbeaad48232214266fbb4a24` |
+| Q | 385919 | `713fa334a9c6a008c20933e28b3d4db88dc0ea15f53022dda82a984a9f25adbb` | `000000000000000000000000000000000000000000000000000000005e52c71f` | `dc978752cd1791e5268b38ca12d24395fbf6e459cbeaad48232214266fbb4a24` |
+
+The active-before-first-active-block agreement at tip 386495 reports status
+`active`, since 386496:
+
+| Node | Height | Best hash | Chainwork | UTXO hash |
+|---|---:|---|---|---|
+| R | 386495 | `60eb3e663462c4da6215a637d0b3f55e1d3b1b5d5e3d7b20b2ce21456bd2400e` | `000000000000000000000000000000000000000000000000000000005e9e41c4` | `075a0272bd14f8b685bfeccb564edcb49d487f934ccbf041087f9fa7dd5d085f` |
+| P | 386495 | `60eb3e663462c4da6215a637d0b3f55e1d3b1b5d5e3d7b20b2ce21456bd2400e` | `000000000000000000000000000000000000000000000000000000005e9e41c4` | `075a0272bd14f8b685bfeccb564edcb49d487f934ccbf041087f9fa7dd5d085f` |
+| Q | 386495 | `60eb3e663462c4da6215a637d0b3f55e1d3b1b5d5e3d7b20b2ce21456bd2400e` | `000000000000000000000000000000000000000000000000000000005e9e41c4` | `075a0272bd14f8b685bfeccb564edcb49d487f934ccbf041087f9fa7dd5d085f` |
+
+The first ACTIVE-rules block agreement is at 386496:
+
+| Node | Height | Best hash | Chainwork | UTXO hash |
+|---|---:|---|---|---|
+| R | 386496 | `eebe6bb7d9283e03e206e0a1286074c8ed5ea4446a5418add861099d12fa532e` | `000000000000000000000000000000000000000000000000000000005e9e6c2e` | `743c7fb89c0a156d79f35f284d60519a80db616d9a17da425c2428463574eb78` |
+| P | 386496 | `eebe6bb7d9283e03e206e0a1286074c8ed5ea4446a5418add861099d12fa532e` | `000000000000000000000000000000000000000000000000000000005e9e6c2e` | `743c7fb89c0a156d79f35f284d60519a80db616d9a17da425c2428463574eb78` |
+| Q | 386496 | `eebe6bb7d9283e03e206e0a1286074c8ed5ea4446a5418add861099d12fa532e` | `000000000000000000000000000000000000000000000000000000005e9e6c2e` | `743c7fb89c0a156d79f35f284d60519a80db616d9a17da425c2428463574eb78` |
+
+There is one final bookkeeping race. While the `active-first-block` receipt
+was being assembled after that agreement, P produced 386497,
+`1663b0d863830caa7fd265f06150c23367ae08fe534e59b618f7a2cf28272dee`.
+The receipt's later per-node samples show P/Q at 386497 and R still at
+386496; the immediately following warning receipt shows all three at 386497.
+Thus R accepted the extra block too, and this is not a disagreement in any
+agreement entry. Final status and snapshot metadata nevertheless retain the
+last agreement at 386496. W4 must use the actual restored best headers, not
+assume that snapshot metadata is the datadirs' final tip.
+
+### Released R identity and options
+
+Every one of the 48 receipts records R's released daemon SHA-256 as
+`7250d76622fa7fad3fc1fac24acb1cde4933f3152a2d921ac78dc73cc60e5cbc`
+and its CLI SHA-256 as
+`e6b991065109badffa8d23dda673251922a852e421939d69ce2a497c8d3d5344`.
+The release ZIP SHA-256 is
+`266ca41e262ae7929ec36eb7bf963071f606b775f1e1a0ca82d172cd23b65fd9`.
+All receipts use fake time at scale 2. The only R argv variants are
+`-staking=0` and `-staking=1`; every non-default option below is accompanied
+by an `option_reasons` entry in every receipt:
+
+```text
+-datadir=<WORK>\nodes\R  -conf=<WORK>\nodes\R\scootercoin.conf
+-server=1  -listen=1  -dnsseed=0  -discover=0  -upnp=0  -listenonion=0
+-onlynet=ipv4  -bind=127.0.0.1:39200  -port=39200
+-rpcbind=127.0.0.1  -rpcallowip=127.0.0.1  -rpcport=39210
+-connect=127.0.0.1:39201  -keypool=16  -par=1  -txindex=1
+-persistmempool=0  -printtoconsole=0  -logtimemicros=1
+-staking=0|1  -wallet=  -fallbackfee=0.0001
+-assumevalid=0  -checkpoints=0  -minimumchainwork=0
+-debug=net  -debug=validation  -debug=bench  -debug=mempoolrej  -debug=coinstake
+```
+
+Their recorded purposes are: private synthetic datadir/RPC credentials and
+wallet (`-datadir`, `-conf`, `-wallet`, `-keypool`, `-fallbackfee`); RPC
+control (`-server`); the isolated fixed-port loopback ring (`-listen`,
+`-dnsseed`, `-discover`, `-upnp`, `-listenonion`, `-onlynet`, `-bind`,
+`-port`, `-rpcbind`, `-rpcallowip`, `-rpcport`, `-connect`); full validation
+on the private low-work chain (`-assumevalid`, `-checkpoints`,
+`-minimumchainwork`, `-par`, `-txindex`); exactly one selected staker and no
+persisted synthetic mempool (`-staking`, `-persistmempool`); and diagnostics
+(`-printtoconsole`, `-logtimemicros`, all five `-debug` categories).
+
+### Timing and startup-race fixes
+
+The final run began at bootstrap wall time 1798012464 (2026-12-23 07:54:24
+UTC) and its ACTIVE snapshot metadata was written at 1798045331.605928
+(17:02:11.605928 UTC). Thus the complete final run, including its three
+in-wave timeout resumes, took approximately **32,867.606 wall seconds**
+(9:07:47.606) or **65,735.212 fake seconds** at scale 2. The last process
+alone, resumed at 385221, accounts for status `elapsed_seconds` 24,621.555429
+wall seconds and 1,275 blocks; that value is not the whole final wave.
+
+The discarded attempts have exact status durations: old-driver-bootstrap
+1,036.480949 seconds, startup-race 1,027.449311 seconds and startup-race-2
+1,025.661774 seconds. Their sum is 3,089.592034 wall seconds. Adding them to
+the final run gives approximately **35,957.198 wall seconds** (9:59:17.198)
+and **71,914.396 fake seconds** (19:58:34.396) for the whole WP4 wave. Small
+gaps between separate invocations are not included.
+
+The next table separates cumulative driver-accounted staking calls from
+start-to-milestone wall time. The latter uses the initial bootstrap time and
+snapshot-file UTC mtimes and therefore includes startup, resumes, RPC work,
+checkpoint stops and snapshot copies. The partial receipt has no absolute
+wall timestamp, so only its exact staking-call measurement is available.
+
+| Cumulative phase | Staking calls, wall / fake seconds | Start to milestone, wall / fake seconds |
+|---|---:|---:|
+| Through partial end 385343 | 16,247.274527 / 32,494.549053 | not timestamped |
+| Through LOCKED_IN tip 385919 | 20,852.499525 / 41,704.999049 | 25,217.615869 / 50,435.231739 |
+| Through ACTIVE observation tip 386495 | 25,944.271596 / 51,888.543192 | 31,344.478892 / 62,688.957784 |
+| Through first ACTIVE block 386496 | 26,455.360083 / 52,910.720167 | 32,867.605928 / 65,735.211856 |
+
+For the individual full windows, staking calls took 4,605.224998 wall
+seconds at 385344-385919 and 5,091.772071 at 385920-386495. The measured
+LOCKED_IN-snapshot to ACTIVE-observation-snapshot interval was 6,126.863023
+wall seconds, including restart and snapshot work. The first ACTIVE block's
+staking call took 511.088487 wall seconds; ACTIVE-observation snapshot to
+final snapshot took 1,523.127036 wall seconds.
+
+Commit `26458ef` anchored resume clocks and final-tip bookkeeping to actual
+best headers. The discarded startup races then showed that P could stake
+385134 before the initial agreement. Commit `b98ddf6` keeps every startup
+non-staking until after agreement, and `444cc5c` synchronizes a newly
+selected staker's tip before that agreement. Commit `0d919c6` allows the
+observed probabilistic main-parameter staking delay. Finally `9d500de` and
+`9ae0a5b` implement the depth-101 R maturity bridge described above. The
+final `clock-anchors.jsonl` independently records actual-header anchors at
+385133, 385919 and 386495.
+
+### ACTIVE snapshot
+
+The log records `STOP R exit=0`, `STOP P exit=0`, `STOP Q exit=0`, in that
+order, before `SNAPSHOT height=386496`. The configured snapshot is
+`$W3/snapshot-386496-active`; metadata has `clean_shutdown=true`, the 386496
+agreement above and the extra-block caveat described earlier. A new external
+manifest, `$W3/evidence/snapshot-386496-active.manifest.tsv`, covers **338
+regular files totaling 4,754,005,398 bytes**, with no symlinks or other
+special files. Its SHA-256 is
+`6b3e30921d3ab71615cd747e34f406b27a514dbc4087433518492fec9c4d24fd`.
+The snapshot itself was not modified during manifest creation.
+
 ## Topology and proof limits
 
 R connects to P, P to Q and Q to R. Each node has one outbound and one inbound

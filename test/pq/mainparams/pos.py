@@ -155,9 +155,9 @@ def first_pos_height(spec, role):
 
 
 def stake_wait_laps(spec):
-    # A valid kernel is probabilistic; 30 seconds produced a false timeout on
-    # the real main-parameter run. Keep five minutes at the 250 ms RPC cadence.
-    return 720 if spec.name == "regtest" else 1200
+    # A valid kernel is probabilistic and the maturity bridge initially leaves
+    # P with only one output. Allow 30 minutes at the 250 ms RPC cadence.
+    return 720 if spec.name == "regtest" else 7200
 
 
 def validate_port_base(port_base):

@@ -310,11 +310,11 @@ class Driver:
     def wp4_stake_role(self, next_height):
         if self.spec.name != "main-private" or next_height >= self.plan.full_start:
             return "P"
-        # P's original 64 funded kernels are consumed once each. A coinstake
-        # output is reusable only at production height + 100. During the
-        # partial window, R fills exactly those positions for which no P
-        # coinstake is mature. R does not signal bit 3, so this cannot lock.
-        source_height = next_height - 100
+        # P's original 64 funded kernels are consumed once each. The wallet's
+        # nDepth and GetBlocksToMaturity checks together require depth 101.
+        # During the partial window, R fills exactly those positions for which
+        # no P coinstake is mature. R does not signal bit 3, so this cannot lock.
+        source_height = next_height - 101
         if source_height < first_pos_height(self.spec, "P"):
             return "R"
         node = self.rig.nodes["P"]
@@ -334,7 +334,7 @@ class Driver:
             role = self.wp4_stake_role(height + 1)
             if role != previous_role:
                 reason = ("mature P coinstake or full/locked signalling window" if role == "P" else
-                          "no P-signalled coinstake at next height - 100; partial-window R bridge")
+                          "no P-signalled coinstake at next height - 101; partial-window R bridge")
                 self.rig.receipt("wp4-stake-role", {
                     "next_height": height + 1, "role": role, "reason": reason})
                 previous_role = role

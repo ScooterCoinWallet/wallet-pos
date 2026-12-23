@@ -176,11 +176,11 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(first_mpos_candidate(REGTEST), 5001)
 
     def test_main_stake_wait_allows_probabilistic_kernel_delay(self):
-        self.assertEqual(stake_wait_laps(MAIN) * 0.25, 300)
+        self.assertEqual(stake_wait_laps(MAIN) * 0.25, 1800)
         self.assertEqual(stake_wait_laps(REGTEST), 720)
 
     def test_wp4_partial_window_uses_r_only_without_mature_p_coinstake(self):
-        producers = {385122: PQ_MASK, 385132: 0, 385134: PQ_MASK,
+        producers = {385122: PQ_MASK, 385132: 0, 385133: 0, 385134: PQ_MASK,
                      385188: 0, 385244: PQ_MASK}
 
         class HistoryNode:
@@ -197,10 +197,12 @@ class ActivationTests(unittest.TestCase):
         driver.plan = activation_plan(MAIN)
         driver.rig = SimpleNamespace(nodes={"P": HistoryNode()})
         self.assertEqual(driver.wp4_stake_role(385221), "R")
-        self.assertEqual(driver.wp4_stake_role(385222), "P")
-        self.assertEqual(driver.wp4_stake_role(385232), "R")
-        self.assertEqual(driver.wp4_stake_role(385234), "P")
-        self.assertEqual(driver.wp4_stake_role(385288), "R")
+        self.assertEqual(driver.wp4_stake_role(385222), "R")
+        self.assertEqual(driver.wp4_stake_role(385223), "P")
+        self.assertEqual(driver.wp4_stake_role(385233), "R")
+        self.assertEqual(driver.wp4_stake_role(385234), "R")
+        self.assertEqual(driver.wp4_stake_role(385235), "P")
+        self.assertEqual(driver.wp4_stake_role(385289), "R")
         self.assertEqual(driver.wp4_stake_role(385344), "P")
         self.assertEqual(driver.wp4_stake_role(386496), "P")
 

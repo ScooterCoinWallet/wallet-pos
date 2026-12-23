@@ -27,6 +27,7 @@ from postactivation import (
     WP5Rig,
     compare_state_rows,
     decode_wif,
+    elapsed_measurement,
     fresh_sync_estimate,
     native_hash160,
     over_cap_count,
@@ -318,6 +319,14 @@ class PostActivationTests(unittest.TestCase):
             self.assertLessEqual((count - 1) * weight, 400000)
         with self.assertRaises(ValueError):
             over_cap_count(0)
+
+    def test_elapsed_measurement_labels_wall_and_accelerated_time(self):
+        with patch.object(postactivation.time, "monotonic", return_value=12.5):
+            self.assertEqual(elapsed_measurement(2.5, 2), {
+                "wall_seconds": 10.0, "fake_elapsed_seconds": 20.0,
+            })
+        with self.assertRaises(ValueError):
+            elapsed_measurement(0, 0)
 
     def test_fresh_sync_estimate_uses_measured_r_rates(self):
         estimate = fresh_sync_estimate(386500)

@@ -241,6 +241,14 @@ def fresh_sync_estimate(height=386500):
     }
 
 
+def elapsed_measurement(started, fake_scale):
+    """Return wall time and its explicitly labelled accelerated-clock equivalent."""
+    if fake_scale < 1:
+        raise ValueError("fake scale must be positive")
+    wall = time.monotonic() - started
+    return {"wall_seconds": wall, "fake_elapsed_seconds": wall * fake_scale}
+
+
 def native_hash160(data):
     """Use the pinned C++ verification probe when Python lacks RIPEMD-160."""
     encoded = subprocess.check_output(
@@ -983,12 +991,15 @@ class Driver:
 
     def lifecycle(self):
         result = {}
+        started = time.monotonic()
         self.rig.restart_all()
         self.chain.sync_nodes()
         self.rig.agreement("row-4-plain-restart")
         result["restart"] = self.rig.last_states["P"]
+        result["restart_measurement"] = elapsed_measurement(started, self.rig.fake_scale)
         old = self.rig.nodes["R"]
         if self.spec.name == MAIN.name:
+            started = time.monotonic()
             old.extra_args.append("-reindex=1")
             self.rig.restart_all()
             old.extra_args.remove("-reindex=1")
@@ -998,8 +1009,10 @@ class Driver:
                 node.call("getblockcount", quiet=True) == tip["blocks"] and
                 node.call("getbestblockhash", quiet=True) == tip["bestblockhash"]
                 for node in self.rig.nodes.values()), laps=14400, pause=0.25)
+            reindex_measurement = elapsed_measurement(started, self.rig.fake_scale)
             self.rig.agreement("row-4-reindex")
             result["reindex"] = self.rig.last_states["P"]
+            result["reindex_measurement"] = reindex_measurement
         else:
             tip = self.rig.nodes["P"].call("getblockchaininfo")
 
@@ -1012,6 +1025,7 @@ class Driver:
         patched.connect = f"127.0.0.1:{fresh.p2p}"
         patched.connect_offset = 3
         self.rig.nodes = {"P": patched, "fresh-R": fresh}
+        started = time.monotonic()
         self.rig.start_all()
         self.chain.sync_nodes()
         result["fresh_datadir_was_absent"] = True
@@ -1019,14 +1033,17 @@ class Driver:
                           fresh.call("getbestblockhash", quiet=True) == tip["bestblockhash"] and
                           fresh.call("getblockcount", quiet=True) == tip["blocks"],
                           laps=7200, pause=0.5)
+        fresh_sync_measurement = elapsed_measurement(started, self.rig.fake_scale)
         peers = fresh.call("getpeerinfo")
         if not peers or any(peer["addr"] != f"127.0.0.1:{patched.p2p}" and not peer["inbound"]
                             for peer in peers):
             raise AgreementError("fresh role synchronized from an unintended peer")
         self.rig.agreement("row-4-fresh-sync")
         result["fresh_sync"] = self.rig.last_states["P"]
+        result["fresh_sync_measurement"] = fresh_sync_measurement
         result["fresh_sync_estimate"] = fresh_sync_estimate()
         if self.spec.name == REGTEST.name:
+            started = time.monotonic()
             # Reindex the fresh P-built datadir, which has no invalidated old
             # branch that could trigger the synchronized-checkpoint fork rule.
             fresh.extra_args.append("-reindex=1")
@@ -1039,6 +1056,7 @@ class Driver:
                               laps=4800, pause=0.25)
             self.rig.agreement("row-4-reindex")
             result["reindex"] = self.rig.last_states["P"]
+            result["reindex_measurement"] = elapsed_measurement(started, self.rig.fake_scale)
             result["reindex_role"] = "fresh-R (P-built, after fresh sync)"
 
         # Restore the original R/P/Q ring for the invalid/reorg rows. The fresh
@@ -1144,6 +1162,8 @@ class Driver:
                 self.prepare()
                 for row in self.rows:
                     started = time.monotonic()
+                    producer = self.rig.nodes["P"]
+                    tip_time_start = producer.call("getblockheader", producer.call("getbestblockhash"))["time"]
                     if row == "valid-pq":
                         result = self.valid_pq()
                     elif row == "wallets":
@@ -1154,9 +1174,14 @@ class Driver:
                         result = self.lifecycle()
                     else:
                         result = self.invalid(row)
+                    tip_time_end = producer.call("getblockheader", producer.call("getbestblockhash"))["time"]
+                    measurement = elapsed_measurement(started, self.rig.fake_scale)
                     item = {"row": row, "outcome": "PASS", "chain": self.spec.name,
                             "profile": self.args.profile, "cap": MAIN_CAP,
-                            "elapsed_seconds": time.monotonic() - started, "result": result}
+                            "elapsed_seconds": measurement["wall_seconds"],
+                            "fake_elapsed_seconds": measurement["fake_elapsed_seconds"],
+                            "tip_time_start": tip_time_start, "tip_time_end": tip_time_end,
+                            "tip_time_delta": tip_time_end - tip_time_start, "result": result}
                     self.rig.jsonl("wp5-rows.jsonl", item)
                     self.row_results.append(item)
                     self.rig.log(f"WP5-ROW {row} PASS elapsed={item['elapsed_seconds']:.3f}s")

@@ -241,6 +241,27 @@ def fresh_sync_estimate(height=386500):
     }
 
 
+def isolate_wp5_ephemeral_range(path=Path("/proc/sys/net/ipv4/ip_local_port_range")):
+    """Keep kernel-selected outbound ports away from WP5's fixed 39300 range.
+
+    A restored node binds only after its lengthy block-index load. Meanwhile its
+    already-running peers can otherwise receive an ephemeral outbound port that
+    equals the restored node's later fixed P2P/RPC port. This sysctl is private to
+    the new network namespace and does not alter the host or another namespace.
+    """
+    fields = path.read_text().split()
+    if len(fields) != 2:
+        raise RuntimeError("unexpected IPv4 ephemeral port range")
+    lower, upper = (int(value) for value in fields)
+    if upper < 39300 or lower > 39399:
+        return f"{lower} {upper}"
+    lower = 39400
+    if lower > upper:
+        raise RuntimeError("IPv4 ephemeral range cannot exclude WP5 fixed ports")
+    path.write_text(f"{lower} {upper}\n")
+    return f"{lower} {upper}"
+
+
 def elapsed_measurement(started, fake_scale):
     """Return wall time and its explicitly labelled accelerated-clock equivalent."""
     if fake_scale < 1:
@@ -282,6 +303,10 @@ def subsidy(height, chain):
 
 class WP5Node(PosNode):
     """PosNode with the regtest-only profile and one-shot reindex additions."""
+
+    # Loading 386k block indexes has exceeded the inherited four-minute window.
+    # This is one bounded wait for the same process, never a node-start retry.
+    rpc_ready_laps = 4800
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -744,6 +769,8 @@ class Driver:
         self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.rig = WP5Rig(self.args, self.spec)
         self.rig.check_isolation("wp5-start")
+        ephemeral_range = isolate_wp5_ephemeral_range()
+        self.rig.log(f"WP5-EPHEMERAL-RANGE {ephemeral_range}; fixed ports 39300-39399 excluded")
         self.rig.setup_assets()
         metadata = self.rig.load_snapshot(self.args.snapshot_source)
         if metadata.get("p_source_commit") != self.args.p_source_commit or \

@@ -201,6 +201,8 @@ def compare_all_states(rows):
 
 
 class PosNode(Node):
+    rpc_ready_laps = 960
+
     def __init__(self, rig, name, kind, port_offset, connect_offset):
         p2p = rig.port_base + port_offset
         rpc_port = rig.port_base + 10 + port_offset
@@ -299,7 +301,8 @@ class PosNode(Node):
                 preexec_fn=lambda: os.setpriority(os.PRIO_PROCESS, 0, 10))
         time.sleep(2)
         try:
-            self.rig.wait_for(f"{self.name} RPC", self.ready, laps=960, pause=0.25)
+            self.rig.wait_for(f"{self.name} RPC", self.ready,
+                              laps=self.rpc_ready_laps, pause=0.25)
         except RuntimeError as error:
             raise RuntimeError(f"{error}; debug={self.rig.debug_excerpt(self)}") from error
         self.sample_resources()

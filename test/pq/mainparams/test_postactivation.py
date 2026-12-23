@@ -29,6 +29,7 @@ from postactivation import (
     decode_wif,
     elapsed_measurement,
     fresh_sync_estimate,
+    isolate_wp5_ephemeral_range,
     native_hash160,
     over_cap_count,
     restored_tip,
@@ -131,6 +132,28 @@ class PostActivationTests(unittest.TestCase):
                     self.assertEqual(f"-pqprofile={profile}" in arguments, expected)
             node.rig = SimpleNamespace(spec=MAIN, profile="mldsa65")
             self.assertNotIn("-checkpoints=0", node.arguments())
+
+    def test_wp5_ephemeral_range_excludes_fixed_ports_without_touching_safe_ranges(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ip_local_port_range"
+            path.write_text("32768 60999\n")
+            self.assertEqual(isolate_wp5_ephemeral_range(path), "39400 60999")
+            self.assertEqual(path.read_text(), "39400 60999\n")
+            for safe in ("32768 39299\n", "40000 60999\n"):
+                path.write_text(safe)
+                self.assertEqual(isolate_wp5_ephemeral_range(path), safe.strip())
+                self.assertEqual(path.read_text(), safe)
+            path.write_text("39300 39399\n")
+            with self.assertRaises(RuntimeError):
+                isolate_wp5_ephemeral_range(path)
+            path.write_text("invalid\n")
+            with self.assertRaises(RuntimeError):
+                isolate_wp5_ephemeral_range(path)
+
+    def test_wp5_readiness_is_one_extended_wait_not_a_start_retry(self):
+        self.assertEqual(PosNode.rpc_ready_laps, 960)
+        self.assertEqual(WP5Node.rpc_ready_laps, 4800)
+        self.assertEqual(WP5Node.rpc_ready_laps * 0.25, 1200)
 
     def test_native_hash160_uses_pinned_probe_and_known_empty_vector(self):
         expected = bytes.fromhex("b472a266d0bd89c13706a4132ccfb16f7c3b9fcb")

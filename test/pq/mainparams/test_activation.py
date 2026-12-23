@@ -203,33 +203,22 @@ class ActivationTests(unittest.TestCase):
                                "tip_time": 1535036160})
         self.assertEqual(rig.tip_time, 1535036160)
 
-    def test_start_reanchors_and_syncs_a_block_produced_during_p_restart(self):
+    def test_start_reanchors_stale_snapshot_clock_without_staking(self):
         for time_control in ("fake", "mock"):
             with self.subTest(time_control=time_control):
-                old_hash = "2d" * 32
-                new_hash = "e4" * 32
                 rows = self.states()
-                for state in rows.values():
-                    state.update(height=385134, bestblockhash=new_hash)
+                rows["R"].update(height=385133, bestblockhash="2d" * 32)
 
                 class ResumeNode:
-                    def __init__(self, role):
-                        self.role = role
-
                     def call(self, method, *params, quiet=False):
                         if method == "getblockchaininfo":
-                            if self.role == "P":
-                                return {"blocks": 385134, "bestblockhash": new_hash}
-                            return {"blocks": 385133, "bestblockhash": old_hash}
+                            return {"blocks": 385133, "bestblockhash": "2d" * 32}
                         if method == "getblockheader":
-                            if params == (old_hash,):
-                                return {"height": 385133, "time": 1535036160}
-                            if params == (new_hash,):
-                                return {"height": 385134, "time": 1535037168}
-                        raise AssertionError(f"unexpected resume RPC {method} {params}")
+                            return {"height": 385133, "time": 1535036160}
+                        raise AssertionError(f"unexpected resume RPC {method}")
 
                 rig = PosRig.__new__(PosRig)
-                rig.nodes = {"R": ResumeNode("R"), "P": ResumeNode("P")}
+                rig.nodes = {"R": ResumeNode()}
                 rig.mocktime = aligned(1535036000 + 16)
                 rig.fake_anchor_ns = rig.mocktime * 1_000_000_000 if time_control == "fake" else None
                 rig.fake_real_anchor_ns = 1 if time_control == "fake" else None
@@ -251,17 +240,17 @@ class ActivationTests(unittest.TestCase):
                 statuses = []
                 driver.status = lambda state, **extra: statuses.append((state, extra))
 
-                driver.start(staking="P")
+                driver.start()
                 self.assertEqual(starts, [None])
-                self.assertEqual(restarts, ["P"])
-                self.assertEqual(syncs, [("P", new_hash, 385134)])
+                self.assertEqual(restarts, [None])
+                self.assertEqual(syncs, [("R", "2d" * 32, 385133)])
                 self.assertEqual(rig.mocktime, 1535036176)
-                self.assertEqual(rig.tip_time, 1535037168)
+                self.assertEqual(rig.tip_time, 1535036160)
                 if time_control == "fake":
                     self.assertEqual(rig.fake_anchor_ns, 1535036176 * 1_000_000_000)
                 self.assertEqual(anchors[0][0], "clock-anchors.jsonl")
-                self.assertEqual(anchors[0][1]["tip_time"], 1535036160)
-                self.assertEqual(statuses[-1][1]["tip_time"], 1535037168)
+                self.assertEqual(anchors[0][1]["source"], "actual-r-best-header")
+                self.assertEqual(statuses[-1][1]["tip_time"], 1535036160)
 
     def states(self):
         row = {"height": 385920, "bestblockhash": "ab" * 32, "chainwork": "cd" * 32,

@@ -145,7 +145,7 @@ class Driver:
         self.status("prepared", height=height, tip_time=tip_time,
                     clock_anchor="non-staking-bootstrap" if metadata else "persisted-bootstrap")
 
-    def start(self, staking=None):
+    def start(self):
         # Start without a staker so even a stale bootstrap clock cannot produce
         # a block. The restored chain's actual R header is the sole resume anchor.
         self.rig.start_all()
@@ -166,14 +166,9 @@ class Driver:
                 "aligned_clock": anchor, "time_control": self.args.time_control,
                 "fake_scale": self.args.fake_scale,
             })
-            self.rig.restart_all(staking)
-        elif staking is not None:
-            self.rig.restart_all(staking)
-        reference_role = staking or "R"
-        reference = self.rig.nodes[reference_role].call("getblockchaininfo")
-        # P can stake immediately when its role-enabling restart connects.
-        # Propagate that tip before sampling the three-node agreement.
-        self.rig.sync(reference_role, reference["bestblockhash"], reference["blocks"])
+            self.rig.restart_all()
+        reference = self.rig.nodes["R"].call("getblockchaininfo")
+        self.rig.sync("R", reference["bestblockhash"], reference["blocks"])
         states = self.rig.agreement(
             "initial-agreement",
             allow_ibd=self.spec.name == "regtest" and reference["blocks"] == 0)
@@ -303,7 +298,6 @@ class Driver:
 
     def checkpoint(self, label, states):
         tip = self.rig.actual_tip(states)
-        staking = self.rig.staking_role
         self.rig.stop_all()
         self.clean_shutdown = True
         destination = self.workdir / f"snapshot-{tip['height']}-{label}"
@@ -311,10 +305,10 @@ class Driver:
             self.rig.save_snapshot(destination, states)
         self.status("checkpoint-saved", **tip, checkpoint=label)
         self.copy_evidence()
-        return self.start(staking)
+        return self.start()
 
     def run_wp4(self):
-        states = self.start(staking="P")
+        states = self.start()
         height = states["R"]["height"]
         minimum = first_mpos_candidate(self.spec) if self.spec.name == "main-private" else self.spec.first_pos
         if not minimum <= height <= self.plan.active_since:

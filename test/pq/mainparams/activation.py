@@ -35,6 +35,7 @@ from pos import (
     aligned,
     fake_time_ns,
     first_mpos_candidate,
+    first_pos_height,
     next_mocktime,
     pq_status,
     window_start,
@@ -94,7 +95,7 @@ class Driver:
         if not status_only:
             for name in ("harness.log", "receipts.jsonl", "isolation.jsonl", "peers.jsonl",
                          "agreement.jsonl", "pos.jsonl", "rejections.jsonl", "pow-signals.json",
-                         "window-audits.jsonl",
+                         "window-audits.jsonl", "clock-anchors.jsonl",
                          "funding.json", "restart-probe.jsonl", "fakeclock-probe.json"):
                 source = self.rig.evidence / name
                 if source.exists():
@@ -128,8 +129,12 @@ class Driver:
                 state = metadata["state"]
                 height = state["R"]["height"] if "R" in state else state["height"]
         tip_time = previous.get("tip_time")
-        if metadata and metadata.get("tip_time") is not None:
-            tip_time = metadata["tip_time"]
+        if metadata:
+            # Snapshot tip_time was derived from the last driver-produced block
+            # in older runs and can be stale. It is never a clock authority.
+            # This wall-clock value only permits a non-staking bootstrap; start()
+            # re-anchors from the restored chain's actual R header before staking.
+            tip_time = int(time.time())
         if tip_time is None and self.spec.name == "main-private" and height:
             tip_time = self.spec.genesis_time + height * self.spec.pow_spacing
         if tip_time is None:
@@ -137,27 +142,40 @@ class Driver:
         self.rig.mocktime = aligned(tip_time + 16)
         if self.args.time_control == "fake":
             self.rig.reset_fake_clock(tip_time)
-        self.status("prepared", height=height, tip_time=tip_time)
+        self.status("prepared", height=height, tip_time=tip_time,
+                    clock_anchor="non-staking-bootstrap" if metadata else "persisted-bootstrap")
 
     def start(self, staking=None):
-        tip_hash = None
-        if (self.workdir / "runtime" / "nodes" / "R").exists():
-            # The initial clock is already based on the persisted tip. After a
-            # clean stop, reset an accelerated clock once more from that tip.
-            status = read_json(self.workdir / STATUS, {})
-            if status.get("tip_time") is not None:
-                self.rig.mocktime = aligned(status["tip_time"] + 16)
-                if self.args.time_control == "fake":
-                    self.rig.reset_fake_clock(status["tip_time"])
-        self.rig.start_all(staking)
+        # Start without a staker so even a stale bootstrap clock cannot produce
+        # a block. The restored chain's actual R header is the sole resume anchor.
+        self.rig.start_all()
+        reference = self.rig.nodes["R"].call("getblockchaininfo")
+        tip = self.rig.actual_tip({"R": {"height": reference["blocks"],
+                                         "bestblockhash": reference["bestblockhash"]}})
+        anchor = aligned(tip["tip_time"] + 16)
+        fake_anchor = None if self.rig.fake_anchor_ns is None else self.rig.fake_anchor_ns // 1_000_000_000
+        reanchor = self.rig.mocktime != anchor or (
+            self.args.time_control == "fake" and fake_anchor != anchor)
+        if reanchor:
+            self.rig.mocktime = anchor
+            if self.args.time_control == "fake":
+                self.rig.reset_fake_clock(tip["tip_time"])
+            self.rig.jsonl("clock-anchors.jsonl", {
+                "source": "actual-r-best-header", "height": tip["height"],
+                "bestblockhash": tip["bestblockhash"], "tip_time": tip["tip_time"],
+                "aligned_clock": anchor, "time_control": self.args.time_control,
+                "fake_scale": self.args.fake_scale,
+            })
+            self.rig.restart_all(staking)
+        elif staking is not None:
+            self.rig.restart_all(staking)
         reference = self.rig.nodes["R"].call("getblockchaininfo")
         self.rig.sync("R", reference["bestblockhash"], reference["blocks"])
         states = self.rig.agreement(
             "initial-agreement",
             allow_ibd=self.spec.name == "regtest" and reference["blocks"] == 0)
-        tip_hash = states["R"]["bestblockhash"]
-        self.status("running", height=states["R"]["height"], bestblockhash=tip_hash,
-                    tip_time=self.rig.nodes["R"].call("getblockheader", tip_hash)["time"])
+        tip = self.rig.actual_tip(states)
+        self.status("running", **tip, clock_anchor="actual-r-best-header")
         return states
 
     def after_block(self, row):
@@ -194,9 +212,7 @@ class Driver:
         return row
 
     def require_first_pos(self, row, role):
-        expected = self.spec.first_pos if role == "R" else self.spec.first_pos + 100
-        if self.spec.name == "regtest" and role == "P":
-            expected = self.spec.first_pos + 1
+        expected = first_pos_height(self.spec, role)
         if row["height"] != expected:
             raise RuntimeError(f"first {role} PoS height {row['height']} != {expected}")
         states = self.rig.agreement(f"first-pos-{role.lower()}")
@@ -226,7 +242,7 @@ class Driver:
             raise RuntimeError("P funding has not reached 100 confirmations")
         while height < self.spec.first_mpos:
             row = self.rig.stake_one("P", self.args.max_stake_restarts)
-            if row["height"] == self.spec.last_pow + 100:
+            if row["height"] == first_pos_height(self.spec, "P"):
                 self.require_first_pos(row, "P")
             self.after_block(row)
             height = row["height"]
@@ -241,11 +257,12 @@ class Driver:
             self.after_block(row)
             height = row["height"]
         states = self.rig.agreement("wp3c-complete")
+        tip = self.rig.actual_tip(states)
         self.rig.stop_all()
         self.clean_shutdown = True
-        destination = self.args.snapshot_out or self.workdir / f"snapshot-{height}-wp3c"
+        destination = self.args.snapshot_out or self.workdir / f"snapshot-{tip['height']}-wp3c"
         self.rig.save_snapshot(destination, states)
-        self.status("completed", height=height, bestblockhash=states["R"]["bestblockhash"])
+        self.status("completed", **tip)
         self.copy_evidence()
 
     def audit_pow_signals(self):
@@ -282,18 +299,19 @@ class Driver:
         return row
 
     def checkpoint(self, label, states):
-        height = states["R"]["height"]
+        tip = self.rig.actual_tip(states)
+        staking = self.rig.staking_role
         self.rig.stop_all()
         self.clean_shutdown = True
-        destination = self.workdir / f"snapshot-{height}-{label}"
+        destination = self.workdir / f"snapshot-{tip['height']}-{label}"
         if not destination.exists():
             self.rig.save_snapshot(destination, states)
-        self.status("checkpoint-saved", height=height, checkpoint=label)
+        self.status("checkpoint-saved", **tip, checkpoint=label)
         self.copy_evidence()
-        return self.start()
+        return self.start(staking)
 
     def run_wp4(self):
-        states = self.start()
+        states = self.start(staking="P")
         height = states["R"]["height"]
         minimum = first_mpos_candidate(self.spec) if self.spec.name == "main-private" else self.spec.first_pos
         if not minimum <= height <= self.plan.active_since:
@@ -331,11 +349,12 @@ class Driver:
                 "warnings": network.get("warnings", ""),
                 "note": "unknown versionbits are warnings only; R accepted every block",
             })
+        tip = self.rig.actual_tip(states)
         self.rig.stop_all()
         self.clean_shutdown = True
-        destination = self.args.snapshot_out or self.workdir / f"snapshot-{height}-active"
+        destination = self.args.snapshot_out or self.workdir / f"snapshot-{tip['height']}-active"
         self.rig.save_snapshot(destination, states)
-        self.status("completed", height=height, bestblockhash=states["R"]["bestblockhash"])
+        self.status("completed", **tip)
         self.copy_evidence()
 
     def mine_rehearsal_pow(self):
@@ -388,11 +407,12 @@ class Driver:
                     raise RuntimeError(f"regtest ACTIVE mismatch: {status}")
                 self.rig.agreement("rehearsal-active")
         states = self.rig.agreement("rehearsal-complete")
+        tip = self.rig.actual_tip(states)
         self.rig.stop_all()
         self.clean_shutdown = True
-        destination = self.args.snapshot_out or self.workdir / f"snapshot-{height}-rehearsal"
+        destination = self.args.snapshot_out or self.workdir / f"snapshot-{tip['height']}-rehearsal"
         self.rig.save_snapshot(destination, states)
-        self.status("completed", height=height, bestblockhash=states["R"]["bestblockhash"],
+        self.status("completed", **tip,
                     rehearsal_limit="regtest first_mpos=5000 was not reached")
         self.copy_evidence()
 
@@ -452,11 +472,11 @@ class Driver:
                 return 0
             except StopRequested as error:
                 states = self.rig.agreement("clean-stop")
+                tip = self.rig.actual_tip(states)
                 self.rig.stop_all()
                 self.clean_shutdown = True
-                height = states["R"]["height"]
-                self.rig.save_snapshot(self.workdir / f"snapshot-{height}-stopped", states)
-                self.status("stopped", stop_reason=str(error))
+                self.rig.save_snapshot(self.workdir / f"snapshot-{tip['height']}-stopped", states)
+                self.status("stopped", **tip, stop_reason=str(error))
                 self.copy_evidence()
                 return 0
             except ChainRejected as error:

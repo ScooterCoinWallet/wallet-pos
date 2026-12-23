@@ -2,9 +2,10 @@
 """Unit tests for the private main-parameter PoS/activation driver."""
 
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
-from activation import parser
+from activation import Driver, parser
 from longrun import AgreementError
 from pos import (
     MAIN,
@@ -18,6 +19,7 @@ from pos import (
     expected_version,
     fake_time_ns,
     first_mpos_candidate,
+    first_pos_height,
     lock_still_possible,
     next_mocktime,
     pow_submit_bytes,
@@ -171,6 +173,82 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(MAIN.first_mpos, 385131)
         self.assertEqual(first_mpos_candidate(MAIN), 385132)
         self.assertEqual(first_mpos_candidate(REGTEST), 5001)
+
+    def test_first_pos_trigger_and_receipt_use_the_same_height(self):
+        self.assertEqual(first_pos_height(MAIN, "R"), 385022)
+        self.assertEqual(first_pos_height(MAIN, "P"), 385122)
+        self.assertEqual(first_pos_height(REGTEST, "R"), 111)
+        self.assertEqual(first_pos_height(REGTEST, "P"), 112)
+        with self.assertRaises(ValueError):
+            first_pos_height(MAIN, "Q")
+
+    def test_actual_tip_refreshes_height_hash_and_header_time(self):
+        rows = self.states()
+        rows["R"].update(height=385133, bestblockhash="2d" * 32)
+
+        class TipNode:
+            def call(self, method, *params):
+                self.assert_call(method, params)
+                return {"height": 385133, "time": 1535036160}
+
+            def assert_call(self, method, params):
+                if method != "getblockheader" or params != ("2d" * 32,):
+                    raise AssertionError("unexpected tip RPC")
+
+        rig = PosRig.__new__(PosRig)
+        rig.nodes = {"R": TipNode()}
+        rig.tip_time = 1535036000
+        tip = rig.actual_tip(rows)
+        self.assertEqual(tip, {"height": 385133, "bestblockhash": "2d" * 32,
+                               "tip_time": 1535036160})
+        self.assertEqual(rig.tip_time, 1535036160)
+
+    def test_start_reanchors_stale_snapshot_clock_before_p_stakes(self):
+        for time_control in ("fake", "mock"):
+            with self.subTest(time_control=time_control):
+                rows = self.states()
+                rows["R"].update(height=385133, bestblockhash="2d" * 32)
+
+                class ResumeNode:
+                    def call(self, method, *params, quiet=False):
+                        if method == "getblockchaininfo":
+                            return {"blocks": 385133, "bestblockhash": "2d" * 32}
+                        if method == "getblockheader":
+                            return {"height": 385133, "time": 1535036160}
+                        raise AssertionError(f"unexpected resume RPC {method}")
+
+                rig = PosRig.__new__(PosRig)
+                rig.nodes = {"R": ResumeNode()}
+                rig.mocktime = aligned(1535036000 + 16)
+                rig.fake_anchor_ns = rig.mocktime * 1_000_000_000 if time_control == "fake" else None
+                rig.fake_real_anchor_ns = 1 if time_control == "fake" else None
+                rig.tip_time = None
+                starts = []
+                restarts = []
+                anchors = []
+                rig.start_all = lambda staking=None: starts.append(staking)
+                rig.restart_all = lambda staking=None: restarts.append(staking)
+                rig.sync = lambda *args: None
+                rig.agreement = lambda *args, **kwargs: rows
+                rig.jsonl = lambda name, row: anchors.append((name, row))
+
+                driver = Driver.__new__(Driver)
+                driver.args = SimpleNamespace(mode="wp4", time_control=time_control, fake_scale=2)
+                driver.spec = MAIN
+                driver.rig = rig
+                statuses = []
+                driver.status = lambda state, **extra: statuses.append((state, extra))
+
+                driver.start(staking="P")
+                self.assertEqual(starts, [None])
+                self.assertEqual(restarts, ["P"])
+                self.assertEqual(rig.mocktime, 1535036176)
+                self.assertEqual(rig.tip_time, 1535036160)
+                if time_control == "fake":
+                    self.assertEqual(rig.fake_anchor_ns, 1535036176 * 1_000_000_000)
+                self.assertEqual(anchors[0][0], "clock-anchors.jsonl")
+                self.assertEqual(anchors[0][1]["source"], "actual-r-best-header")
+                self.assertEqual(statuses[-1][1]["tip_time"], 1535036160)
 
     def states(self):
         row = {"height": 385920, "bestblockhash": "ab" * 32, "chainwork": "cd" * 32,

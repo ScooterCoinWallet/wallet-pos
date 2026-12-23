@@ -146,6 +146,14 @@ def first_mpos_candidate(spec=MAIN):
     return spec.first_mpos + 1
 
 
+def first_pos_height(spec, role):
+    if role == "R":
+        return spec.first_pos
+    if role == "P":
+        return spec.first_pos + (1 if spec.name == "regtest" else 100)
+    raise ValueError(f"unknown first-PoS role: {role}")
+
+
 def validate_port_base(port_base):
     if not PORT_MIN <= port_base <= PORT_MAX - 12:
         raise ValueError(f"port base must leave P2P/RPC ports inside {PORT_MIN}-{PORT_MAX}")
@@ -562,6 +570,16 @@ class PosRig(MainParamsRig):
                 return "debug.log not present"
             return self.redact(path.read_bytes()[-maximum:].decode(errors="replace"))
         return super().debug_excerpt(node, maximum)
+
+    def actual_tip(self, states):
+        """Return bookkeeping from the agreed R tip, including its real header time."""
+        state = states["R"]
+        header = self.nodes["R"].call("getblockheader", state["bestblockhash"])
+        if header["height"] != state["height"]:
+            raise AgreementError("R tip header height differs from the agreed state")
+        self.tip_time = header["time"]
+        return {"height": state["height"], "bestblockhash": state["bestblockhash"],
+                "tip_time": header["time"]}
 
     def agreement(self, moment, allow_ibd=False):
         rows = {}

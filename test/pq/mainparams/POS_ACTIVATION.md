@@ -171,7 +171,10 @@ All nodes exited cleanly before the snapshot.
 
 The configured snapshot directory `snapshot-385132-wp3c-final` therefore
 contains height 385133 and best hash `2d9c988b...20b808`; consumers must use
-`snapshot.json`, not the directory name, for the height. Its external manifest
+`snapshot.json`, not the directory name, for the height. The same extra-block
+bookkeeping leaves `snapshot.json.tip_time` at 385132's 1535036000, whereas
+385133's actual header time is 1535036160. W3 must re-anchor its fake clock from
+the actual best header before staking. Its external manifest
 `snapshot-385132-wp3c-final.manifest.tsv` covers 331 regular files totaling
 4717397759 bytes, with no symlinks, and has SHA-256
 `7110b56db243bfcd71fdcebaf9cdb325697c71ecf871e34b50ce658c7ae9bc1a`.

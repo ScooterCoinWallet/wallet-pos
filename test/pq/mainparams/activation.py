@@ -307,6 +307,20 @@ class Driver:
         self.copy_evidence()
         return self.start()
 
+    def wp4_stake_role(self, next_height):
+        if self.spec.name != "main-private" or next_height >= self.plan.full_start:
+            return "P"
+        # P's original 64 funded kernels are consumed once each. A coinstake
+        # output is reusable only at production height + 100. During the
+        # partial window, R fills exactly those positions for which no P
+        # coinstake is mature. R does not signal bit 3, so this cannot lock.
+        source_height = next_height - 100
+        if source_height < first_pos_height(self.spec, "P"):
+            return "R"
+        node = self.rig.nodes["P"]
+        header = node.call("getblockheader", node.call("getblockhash", source_height))
+        return "P" if header["version"] & PQ_MASK else "R"
+
     def run_wp4(self):
         states = self.start()
         height = states["R"]["height"]
@@ -315,8 +329,16 @@ class Driver:
             raise RuntimeError("WP4 must resume the completed WP3c chain before or at ACTIVE")
         if self.spec.name == "main-private":
             self.audit_pow_signals()
+        previous_role = None
         while height < self.plan.active_since:
-            row = self.rig.stake_one("P", self.args.max_stake_restarts)
+            role = self.wp4_stake_role(height + 1)
+            if role != previous_role:
+                reason = ("mature P coinstake or full/locked signalling window" if role == "P" else
+                          "no P-signalled coinstake at next height - 100; partial-window R bridge")
+                self.rig.receipt("wp4-stake-role", {
+                    "next_height": height + 1, "role": role, "reason": reason})
+                previous_role = role
+            row = self.rig.stake_one(role, self.args.max_stake_restarts)
             self.after_block(row)
             height = row["height"]
             if height == self.plan.partial_end:

@@ -179,6 +179,31 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual(stake_wait_laps(MAIN) * 0.25, 300)
         self.assertEqual(stake_wait_laps(REGTEST), 720)
 
+    def test_wp4_partial_window_uses_r_only_without_mature_p_coinstake(self):
+        producers = {385122: PQ_MASK, 385132: 0, 385134: PQ_MASK,
+                     385188: 0, 385244: PQ_MASK}
+
+        class HistoryNode:
+            def call(self, method, *params):
+                if method == "getblockhash":
+                    return f"hash-{params[0]}"
+                if method == "getblockheader":
+                    height = int(params[0].split("-")[-1])
+                    return {"version": VERSIONBITS_TOP | producers[height]}
+                raise AssertionError(f"unexpected history RPC {method}")
+
+        driver = Driver.__new__(Driver)
+        driver.spec = MAIN
+        driver.plan = activation_plan(MAIN)
+        driver.rig = SimpleNamespace(nodes={"P": HistoryNode()})
+        self.assertEqual(driver.wp4_stake_role(385221), "R")
+        self.assertEqual(driver.wp4_stake_role(385222), "P")
+        self.assertEqual(driver.wp4_stake_role(385232), "R")
+        self.assertEqual(driver.wp4_stake_role(385234), "P")
+        self.assertEqual(driver.wp4_stake_role(385288), "R")
+        self.assertEqual(driver.wp4_stake_role(385344), "P")
+        self.assertEqual(driver.wp4_stake_role(386496), "P")
+
     def test_first_pos_trigger_and_receipt_use_the_same_height(self):
         self.assertEqual(first_pos_height(MAIN, "R"), 385022)
         self.assertEqual(first_pos_height(MAIN, "P"), 385122)

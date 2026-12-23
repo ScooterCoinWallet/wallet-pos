@@ -169,8 +169,11 @@ class Driver:
             self.rig.restart_all(staking)
         elif staking is not None:
             self.rig.restart_all(staking)
-        reference = self.rig.nodes["R"].call("getblockchaininfo")
-        self.rig.sync("R", reference["bestblockhash"], reference["blocks"])
+        reference_role = staking or "R"
+        reference = self.rig.nodes[reference_role].call("getblockchaininfo")
+        # P can stake immediately when its role-enabling restart connects.
+        # Propagate that tip before sampling the three-node agreement.
+        self.rig.sync(reference_role, reference["bestblockhash"], reference["blocks"])
         states = self.rig.agreement(
             "initial-agreement",
             allow_ibd=self.spec.name == "regtest" and reference["blocks"] == 0)

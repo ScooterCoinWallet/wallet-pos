@@ -584,6 +584,24 @@ timeout 540 unshare -Urnpf --mount-proc python3 -B \
   --port-base 39300 --profile mldsa65 --evidence-copy EVIDENCE_DIR
 ```
 
+The detached wrapper must raise loopback with `ip link set lo up` inside its new
+namespace. The driver creates a new workdir before taking its supervisor lock.
+After restoring the snapshot it requires all three nodes to agree on their actual
+best tip, records any metadata difference and re-anchors the shared clock to that
+best header's time before continuing. Main P/Q do not receive the regtest-only
+`-pqprofile` option, and released R is not required to expose a `pqmldsa` RPC
+deployment. A main restart waits for the private Wine server to terminate after
+RPC shutdown; a bind error is a rig defect and is not hidden by start retries.
+Before every start, all TCP socket states (not only listeners) must have released
+the allocated fixed ports, including any transient TIME_WAIT entries.
+
+Released R can reject an unknown-witness PQ spend at mempool policy with
+`non-mandatory-script-verify-flag (Witness version reserved for soft-fork
+upgrades)`. The valid-PQ row records that policy observation, submits the spend
+to P instead, and still requires R to accept and follow its confirmed block with
+full chain/UTXO agreement. The policy result is not treated as a consensus
+rejection.
+
 Use `--mode rehearsal --profile mldsa44 --expand-rehearsal` for the second P-only
 run (and the same option for ML-DSA-65). A profile change of the ML-DSA-65 ACTIVE
 rehearsal snapshot is made with the documented `-reindex` on every copied P

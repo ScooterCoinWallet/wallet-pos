@@ -3,22 +3,36 @@
 
 import copy
 import hashlib
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+import tempfile
 import unittest
+from unittest.mock import patch
 
+import pos as pos_module
+import postactivation
 from longrun import AgreementError
-from mainparams import wif_for_seed
+from mainparams import RPCError, wif_for_seed
+from pos import MAIN, REGTEST, PosNode, PosRig
 from postactivation import (
     COMPARE_KEYS,
     INVALID_ROWS,
     MAIN_CAP,
     R_HASHES,
     ROWS,
+    WP5Node,
+    WP5Rig,
     compare_state_rows,
     decode_wif,
     fresh_sync_estimate,
+    native_hash160,
     over_cap_count,
+    restored_tip,
     select_rows,
+    submit_valid_pq_spend,
     subsidy,
+    validate_active_profile,
     validate_profile,
     validate_receipt,
 )
@@ -86,6 +100,160 @@ class PostActivationTests(unittest.TestCase):
             compare_state_rows({"P": state()})
         with self.assertRaises(AgreementError):
             compare_state_rows({"R": state(), "Q": state()})
+
+    def test_restored_tip_uses_actual_header_and_rejects_disagreement(self):
+        states = {"R": state(), "P": state(), "Q": state()}
+        header = {"height": 386500, "hash": "11" * 32, "time": 1535088960}
+        self.assertEqual(restored_tip(states, header), {
+            "height": 386500, "bestblockhash": "11" * 32, "tip_time": 1535088960,
+        })
+        changed = copy.deepcopy(states)
+        changed["Q"]["height"] += 1
+        with self.assertRaises(AgreementError):
+            restored_tip(changed, header)
+        with self.assertRaises(AgreementError):
+            restored_tip(states, dict(header, time="not-an-integer"))
+
+    def test_profile_option_is_regtest_only(self):
+        node = WP5Node.__new__(WP5Node)
+        node.kind = "P"
+        node.extra_args = []
+        with patch.object(PosNode, "arguments", side_effect=lambda: ["daemon"]):
+            for spec, profile, expected in (
+                    (MAIN, "mldsa65", False), (REGTEST, "mldsa44", True),
+                    (REGTEST, "mldsa65", True)):
+                with self.subTest(chain=spec.name, profile=profile):
+                    node.rig = SimpleNamespace(spec=spec, profile=profile)
+                    arguments = node.arguments()
+                    self.assertEqual(f"-pqprofile={profile}" in arguments, expected)
+            node.rig = SimpleNamespace(spec=MAIN, profile="mldsa65")
+            self.assertNotIn("-checkpoints=0", node.arguments())
+
+    def test_native_hash160_uses_pinned_probe_and_known_empty_vector(self):
+        expected = bytes.fromhex("b472a266d0bd89c13706a4132ccfb16f7c3b9fcb")
+        with patch.object(postactivation.pq, "VERIFY_BENCH", Path("/private/pq-verify-bench")), \
+                patch.object(postactivation.subprocess, "check_output",
+                             return_value="a914" + expected.hex() + "87\n") as probe:
+            self.assertEqual(native_hash160(b""), expected)
+        probe.assert_called_once_with(
+            ["/private/pq-verify-bench", "--p2sh", ""], text=True, timeout=20)
+        with patch.object(postactivation.subprocess, "check_output", return_value="00"):
+            with self.assertRaises(RuntimeError):
+                native_hash160(b"invalid-probe-output")
+
+    def test_valid_pq_policy_refusal_uses_p_without_hiding_other_errors(self):
+        expected = "non-mandatory-script-verify-flag (Witness version reserved for soft-fork upgrades)"
+
+        class Node:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+
+            def call(self, method, serialized):
+                self.calls.append((method, serialized))
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+
+        old = Node(RPCError({"code": -26, "message": expected}))
+        patched = Node("ab" * 32)
+        observation = submit_valid_pq_spend(old, patched, "raw-tx", "ab" * 32)
+        self.assertIn(expected, observation["old_role_policy_rejection"])
+        self.assertEqual(patched.calls, [("sendrawtransaction", "raw-tx")])
+        with self.assertRaises(RPCError):
+            submit_valid_pq_spend(Node(RPCError({"code": -26, "message": "other policy"})),
+                                  Node("ab" * 32), "raw-tx", "ab" * 32)
+
+    def test_active_profile_check_exempts_only_released_old_rpc(self):
+        deployment = {
+            "bip9": {"status": "active"}, "pq_cap": MAIN_CAP,
+            "pq_profiles": [{"name": "mldsa65"}],
+        }
+        info = {"softforks": {"pqmldsa": deployment}}
+        self.assertTrue(validate_active_profile(info, "mldsa65"))
+        self.assertTrue(validate_active_profile({"softforks": {}}, "mldsa65",
+                                                released_old=True))
+        with self.assertRaises(RuntimeError):
+            validate_active_profile({"softforks": {}}, "mldsa65")
+        with self.assertRaises(RuntimeError):
+            validate_active_profile(info, "mldsa44")
+        inactive = copy.deepcopy(info)
+        inactive["softforks"]["pqmldsa"]["bip9"]["status"] = "locked_in"
+        with self.assertRaises(RuntimeError):
+            validate_active_profile(inactive, "mldsa65")
+
+    def test_wp5_stop_waits_for_private_wineserver(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.spec = MAIN
+        rig.wine_root = Path("/private/wine")
+        rig.wine_release = SimpleNamespace(environment=lambda: {"WINEPREFIX": "/private/prefix"})
+        with tempfile.TemporaryDirectory() as temporary:
+            rig.wine_prefix = Path(temporary)
+            with patch.object(PosRig, "stop_all", return_value=None), \
+                    patch.object(postactivation.subprocess, "run") as run:
+                WP5Rig.stop_all(rig)
+        run.assert_called_once_with(
+            ["/private/wine/usr/lib/wine/wineserver64", "-w"],
+            env={"WINEPREFIX": "/private/prefix"}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90, check=True,
+        )
+
+    def test_pre_start_waits_for_every_fixed_port_socket_state(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.nodes = {"Q": SimpleNamespace(p2p=39322, rpc_port=39332)}
+        responses = [
+            SimpleNamespace(returncode=0, stdout="TIME-WAIT 127.0.0.1:39322 127.0.0.1:50000"),
+            SimpleNamespace(returncode=0, stdout=""),
+        ]
+        with patch.object(pos_module, "command", side_effect=responses) as command, \
+                patch.object(pos_module.time, "sleep", return_value=None):
+            WP5Rig.wait_for_stopped_listeners(rig)
+        self.assertEqual(command.call_count, 2)
+        command.assert_called_with(["ss", "-tan"])
+
+    def test_wp5_bind_failure_is_not_retried(self):
+        class BindFailure:
+            def __init__(self):
+                self.calls = 0
+                self.staking = False
+
+            def start(self):
+                self.calls += 1
+                raise RuntimeError("Unable to bind RPC: Windows error 10013")
+
+        rig = WP5Rig.__new__(WP5Rig)
+        node = BindFailure()
+        rig.nodes = {"R": node}
+        rig.wait_for_stopped_listeners = lambda: None
+        with self.assertRaisesRegex(RuntimeError, "10013"):
+            WP5Rig.start_all(rig)
+        self.assertEqual(node.calls, 1)
+
+    def test_new_workdir_exists_before_supervisor_lock(self):
+        entered = []
+
+        class Lock:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                entered.append(self.path.parent.is_dir())
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "new-workdir"
+            args = SimpleNamespace(workdir=workdir, mode="rehearsal",
+                                   profile="mldsa65", rows="valid-pq", evidence_copy=None)
+            driver = postactivation.Driver(args)
+            driver.log = lambda _message: None
+            with patch.object(postactivation, "SupervisorLock", Lock), \
+                    patch.object(postactivation.Driver, "prepare",
+                                 side_effect=RuntimeError("stop after lock")):
+                self.assertEqual(driver.run(), 1)
+        self.assertEqual(entered, [True])
 
     def test_receipt_requires_identities_reasons_state_and_active(self):
         row = receipt()

@@ -477,15 +477,18 @@ class PosRig(MainParamsRig):
         ports = {port for node in nodes for port in (node.p2p, node.rpc_port)}
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
-            listeners = command(["ss", "-ltn"])
+            # Listening sockets alone miss TIME_WAIT and other transient fixed-port
+            # ownership left by a cleanly stopped node, which can make a later
+            # native P2P bind fail after its lengthy block-index load.
+            listeners = command(["ss", "-tan"])
             if listeners.returncode:
-                raise RuntimeError("cannot inspect private namespace listeners")
+                raise RuntimeError("cannot inspect private namespace sockets")
             busy = [port for port in ports
                     if re.search(rf":{port}(?:\s|$)", listeners.stdout)]
             if not busy:
                 return
             time.sleep(0.25)
-        raise RuntimeError("previous node listeners did not release their fixed ports")
+        raise RuntimeError("previous node sockets did not release their fixed ports")
 
     def start_all(self, staking_role=None):
         self.staking_role = staking_role
@@ -493,19 +496,9 @@ class PosRig(MainParamsRig):
         self.started = True
         for name, node in self.nodes.items():
             node.staking = name == staking_role
-            for attempt in range(1, 9):
-                try:
-                    node.start()
-                    break
-                except RuntimeError as error:
-                    text = str(error)
-                    if ("Unable to bind" not in text and "Binding RPC" not in text) or attempt == 8:
-                        raise
-                    self.log(f"RETRY-{name}-BIND attempt={attempt} delay=2s")
-                    if node.process is not None and node.process.poll() is None:
-                        node.stop()
-                    self.wait_for_stopped_listeners([node])
-                    time.sleep(2)
+            # A bind failure is a rig shutdown/synchronization defect. Never
+            # hide it behind ad-hoc retries; WP5 waits for Wine during stop_all.
+            node.start()
         self.started = True
         self.wait_for("two intended ring connections per node", lambda: all(
             len(node.call("getpeerinfo", quiet=True)) == 2 for node in self.nodes.values()),

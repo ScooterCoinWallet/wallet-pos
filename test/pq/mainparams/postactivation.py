@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import traceback
@@ -28,7 +29,7 @@ import pos_softfork_test as base  # noqa: E402
 import pq_softfork_test as pq  # noqa: E402
 import pq_cap_test as cap  # noqa: E402
 from longrun import AgreementError, SupervisorLock, normalized_state  # noqa: E402
-from mainparams import ChainRejected, base58check  # noqa: E402
+from mainparams import ChainRejected, RPCError, base58check  # noqa: E402
 from pos import MAIN, REGTEST, PosNode, PosRig, aligned, pq_status  # noqa: E402
 from test_framework.key import ECKey  # noqa: E402
 from test_framework.messages import (  # noqa: E402
@@ -52,7 +53,6 @@ from test_framework.script import (  # noqa: E402
     OP_HASH160,
     SIGHASH_ALL,
     LegacySignatureHash,
-    hash160,
 )
 
 COIN = 100_000_000
@@ -125,6 +125,39 @@ def compare_state_rows(rows):
     return rows
 
 
+def restored_tip(states, header):
+    """Use the restored nodes' agreed best header, never stale snapshot metadata."""
+    if not states:
+        raise AgreementError("restored WP5 snapshot has no node states")
+    reference = next(iter(states.values()))
+    for name, state in states.items():
+        if (state["height"], state["bestblockhash"]) != \
+                (reference["height"], reference["bestblockhash"]):
+            raise AgreementError(f"restored WP5 tip differs for {name}")
+    if (header.get("height"), header.get("hash")) != \
+            (reference["height"], reference["bestblockhash"]):
+        raise AgreementError("restored WP5 best header does not match the agreed tip")
+    if not isinstance(header.get("time"), int) or header["time"] < 0:
+        raise AgreementError("restored WP5 best header has no valid time")
+    return {"height": reference["height"], "bestblockhash": reference["bestblockhash"],
+            "tip_time": header["time"]}
+
+
+def validate_active_profile(info, profile, released_old=False):
+    """Check P's ACTIVE profile/cap; released R has no pqmldsa RPC deployment."""
+    if released_old:
+        return True
+    deployment = info.get("softforks", {}).get("pqmldsa")
+    if not isinstance(deployment, dict):
+        raise RuntimeError("P node does not report pqmldsa")
+    profiles = deployment.get("pq_profiles", [])
+    if deployment.get("bip9", {}).get("status") != "active" or \
+            deployment.get("pq_cap") != MAIN_CAP or \
+            [entry["name"] for entry in profiles] != [profile]:
+        raise RuntimeError("node does not have the expected ACTIVE profile/cap")
+    return True
+
+
 def validate_receipt(row):
     """Fail closed if an identity, argv reason, chain state or PQ state is absent."""
     if row.get("chain") not in (MAIN.name, REGTEST.name) or not row.get("moment"):
@@ -157,6 +190,22 @@ def validate_receipt(row):
             if not isinstance(deployment, dict) or deployment.get("bip9", {}).get("status") != "active":
                 raise ValueError(f"{name} is not ACTIVE")
     return True
+
+
+def submit_valid_pq_spend(old, patched, serialized, txid):
+    """Record R's policy refusal, then use P for relay; R must accept the block."""
+    observation = None
+    try:
+        if old.call("sendrawtransaction", serialized) != txid:
+            raise AgreementError("old role returned the wrong txid for a valid PQ spend")
+    except RPCError as error:
+        expected = "non-mandatory-script-verify-flag (Witness version reserved for soft-fork upgrades)"
+        if expected not in str(error):
+            raise
+        observation = {"txid": txid, "old_role_policy_rejection": str(error)}
+    if patched.call("sendrawtransaction", serialized) != txid:
+        raise AgreementError("P did not accept a valid PQ spend for relay")
+    return observation
 
 
 def over_cap_count(transaction_weight, limit=MAIN_CAP["weight_limit"]):
@@ -192,6 +241,16 @@ def fresh_sync_estimate(height=386500):
     }
 
 
+def native_hash160(data):
+    """Use the pinned C++ verification probe when Python lacks RIPEMD-160."""
+    encoded = subprocess.check_output(
+        [str(pq.VERIFY_BENCH), "--p2sh", data.hex()], text=True, timeout=20).strip()
+    wrapped = bytes.fromhex(encoded)
+    if len(wrapped) != 23 or wrapped[:2] != b"\xa9\x14" or wrapped[-1:] != b"\x87":
+        raise RuntimeError("verification probe returned an invalid P2SH script")
+    return wrapped[2:22]
+
+
 def decode_wif(text):
     """Decode this source family's compressed synthetic WIF without logging it."""
     alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -222,7 +281,7 @@ class WP5Node(PosNode):
 
     def arguments(self):
         args = super().arguments()
-        if self.kind != "R":
+        if self.kind != "R" and self.rig.spec.name == REGTEST.name:
             args.append(f"-pqprofile={self.rig.profile}")
         if self.rig.spec.name == REGTEST.name:
             args.append("-checkpoints=0")
@@ -270,6 +329,19 @@ class WP5Rig(PosRig):
             item["role"] = node.name + "-P-rehearsal"
             item["released_binary"] = False
         return item
+
+    def stop_all(self):
+        super().stop_all()
+        if self.spec.name == MAIN.name and self.wine_prefix.exists():
+            # MainParamsRig has already issued wineserver -k. Wait for that exact
+            # private server to die before a fixed-port restart; ss alone cannot
+            # observe Wine's transient Windows socket ownership (bind error 10013).
+            subprocess.run(
+                [str(self.wine_root / "usr/lib/wine/wineserver64"), "-w"],
+                env=self.wine_release.environment(), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=90, check=True,
+            )
 
     def agreement(self, moment, allow_ibd=False):
         rows = {
@@ -481,7 +553,7 @@ class SyntheticChain:
             block = self.rig.nodes["P"].call("getblock", block_hash, 2)
             script = bytes.fromhex(block["tx"][1]["vout"][1]["scriptPubKey"]["hex"])
             if self.is_p2pk(script):
-                key_hash = hash160(script[1:-1])
+                key_hash = native_hash160(script[1:-1])
             elif self.is_p2pkh(script):
                 key_hash = script[3:23]
             else:
@@ -677,23 +749,39 @@ class Driver:
                 for node in self.rig.nodes.values()), laps=4800, pause=0.25)
             for node in self.rig.nodes.values():
                 node.extra_args.remove("-reindex=1")
+        states = self.rig.agreement("wp5-restored-actual-tip")
+        actual = restored_tip(states, self.rig.nodes["P"].call(
+            "getblockheader", states["P"]["bestblockhash"]))
+        self.rig.jsonl("restored-tip.json", {
+            "snapshot_metadata": {"height": metadata["height"],
+                                  "bestblockhash": metadata["bestblockhash"],
+                                  "tip_time": tip_time},
+            "actual": actual,
+        })
+        if actual != {"height": metadata["height"],
+                      "bestblockhash": metadata["bestblockhash"], "tip_time": tip_time}:
+            self.rig.log("WP5-SNAPSHOT-METADATA-DIFFERS " + json.dumps({
+                "metadata": {"height": metadata["height"],
+                             "bestblockhash": metadata["bestblockhash"], "tip_time": tip_time},
+                "actual": actual,
+            }, sort_keys=True))
+            self.rig.reset_fake_clock(actual["tip_time"])
+            self.rig.restart_all()
         if self.args.expand_rehearsal:
             self.chain = SyntheticChain(self.rig, self.args.oqs_harness)
             self.expand_rehearsal()
         else:
-            target_hash = metadata["bestblockhash"]
-            target_height = metadata["height"]
-            self.rig.wait_for("snapshot tip after optional profile reindex", lambda: all(
+            target_hash = actual["bestblockhash"]
+            target_height = actual["height"]
+            self.rig.wait_for("actual snapshot tip after optional profile reindex", lambda: all(
                 node.call("getbestblockhash", quiet=True) == target_hash and
                 node.call("getblockcount", quiet=True) == target_height
                 for node in self.rig.nodes.values()), laps=4800, pause=0.25)
         self.rig.agreement("wp5-active-start")
         for name, node in self.rig.nodes.items():
-            info = node.call("getblockchaininfo")["softforks"]["pqmldsa"]
-            profiles = info.get("pq_profiles", [])
-            if info["bip9"]["status"] != "active" or info.get("pq_cap") != MAIN_CAP or \
-                    [entry["name"] for entry in profiles] != [self.args.profile]:
-                raise RuntimeError(f"{name} does not have the expected ACTIVE profile/cap")
+            info = node.call("getblockchaininfo")
+            validate_active_profile(info, self.args.profile,
+                                    released_old=self.spec.name == MAIN.name and node.kind == "R")
         if self.chain is None:
             self.chain = SyntheticChain(self.rig, self.args.oqs_harness)
         self.chain.load_wallet_coins()
@@ -830,8 +918,9 @@ class Driver:
         funded = [(cap.NATIVE.pop(0), "native"), (cap.WRAPPED.pop(0), "wrapped")]
         spends = [cap.signed_spend(coin, form) for coin, form in funded]
         for tx in spends:
-            if old.call("sendrawtransaction", ToHex(tx)) != tx.hash:
-                raise AgreementError("old role did not accept a valid PQ spend for relay")
+            observation = submit_valid_pq_spend(old, self.rig.nodes["P"], ToHex(tx), tx.hash)
+            if observation is not None:
+                self.rig.jsonl("policy-observations.jsonl", observation)
         block = self.confirm_transactions("native and wrapped PQ spends", spends,
                                           [tx.hash for tx in spends])
         self.rig.agreement("row-1-valid-pq")
@@ -1042,6 +1131,9 @@ class Driver:
         return second.hash, bad.hash
 
     def run(self):
+        # The one-shot lock lives inside the workdir, so create its parent before
+        # acquiring it; prepare() retains the new-or-empty validation.
+        self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with SupervisorLock(self.workdir / "supervisor.lock"):
             try:
                 self.prepare()
@@ -1100,7 +1192,8 @@ class Driver:
         destination.mkdir(mode=0o700, parents=True, exist_ok=True)
         for name in ("harness.log", "receipts.jsonl", "isolation.jsonl", "peers.jsonl",
                      "agreement.jsonl", "pos.jsonl", "wp5-rows.jsonl", "fixtures.json",
-                     "rehearsal-expansion.json", "invalid-blocks.jsonl", "rejections.jsonl"):
+                     "restored-tip.json", "rehearsal-expansion.json", "invalid-blocks.jsonl",
+                     "policy-observations.jsonl", "rejections.jsonl"):
             source = self.rig.evidence / name
             if source.exists():
                 temporary = destination / (name + ".tmp")

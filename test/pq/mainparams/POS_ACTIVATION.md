@@ -134,13 +134,48 @@ the 91 subsequent measured R blocks at heights 385024-385114, mean driver time
 was 72.042516358 wall seconds (144.085032717 fake seconds), with a wall range of
 71.169798322-73.883697534 seconds.
 
-These measurements replace the former 9.25-minute WP3c and 1.89-hour WP4
-planning projections. The measured R cadence gives a raw production estimate of
-about 2.22 hours for WP3c's 111 blocks and 27.28 hours for WP4's 1364 blocks,
-plus startup, role switches, validation and snapshots; these are estimates, not
-completion measurements. At the observation cutoff the driver remained healthy
-in the R phase at 385114. First-P timing, the final MPoS block and the post-WP3c
-snapshot remain to be measured by the continuation.
+WP3c completed with 111 driver-accounted PoS blocks in 9471.573382138 wall
+seconds (18943.146764276 fake seconds), including final validation, clean
+shutdown and snapshot creation. P's first PoS block was 385122,
+`5f92381eb5287675fde9c8a919a4937f77b2472e9afefc28f0dde7f1135b1602`,
+with version `0x20000008`. Driver start to this block was approximately 8754.7
+wall seconds (17509.4 fake seconds); the role-switch-inclusive staking call
+took 501.940704404 wall seconds (1003.881408808 fake seconds). The nine
+subsequent P blocks took 58.589675876 wall seconds (117.179351752 fake
+seconds) in total, mean 6.509963986 wall seconds (13.019927972 fake seconds),
+with a wall range of 3.541547682-8.083052893 seconds. The driver-start value
+is reconstructed from the 385121 status and first-P staking call and excludes
+unrecorded subsecond RPC work between those measurements.
+
+The driver's propagation check required R, P and Q to accept each P block at
+the same height and best hash. However, an off-by-one receipt trigger checked
+for P at 385121 while the receipt routine expected 385122, so the run has no
+dedicated first-P agreement receipt and therefore no separate historical
+chainwork/UTXO-hash record at that height. This is a bookkeeping defect, not a
+block rejection; no rerun was needed to finish WP3c. The final status also
+retains the last driver-accounted height 385132 while naming the later best
+hash, as described below; snapshot metadata records the actual final height.
+
+P's last block was 385131,
+`d520122765865660f0fcae731c342469da456aabf31cd2349c0287e89d4a8018`.
+R then produced the first MPoS candidate 385132,
+`7e503295c59690383ea6e99ca5269f4e2c40c7f340c5a22c62adf1317c7ff793`,
+with eleven coinstake outputs. R, P and Q agreed at that height on chainwork
+`...5e16c0a7` and UTXO hash
+`0a12ccbc01f445a54f3eb871b88f6ea88d0af6f838d730fca28955b076aef880`.
+R remained staking during final validation and produced one additional block,
+385133, `2d9c988b9b1e3d7e7bcf11e07c5ce786b1b7aecdf11ffae01fd2080ab120b808`.
+The final R/P/Q agreement was at 385133 with chainwork `...5e16d0ae` and UTXO
+hash `19a57303fcacb3e4cb8b342ba1218ca51b0239aa49ce891182c1fba6a9358849`.
+All nodes exited cleanly before the snapshot.
+
+The configured snapshot directory `snapshot-385132-wp3c-final` therefore
+contains height 385133 and best hash `2d9c988b...20b808`; consumers must use
+`snapshot.json`, not the directory name, for the height. Its external manifest
+`snapshot-385132-wp3c-final.manifest.tsv` covers 331 regular files totaling
+4717397759 bytes, with no symlinks, and has SHA-256
+`7110b56db243bfcd71fdcebaf9cdb325697c71ecf871e34b50ce658c7ae9bc1a`.
+W3 must start from a copy of this snapshot.
 
 The run exposed a startup race in which the selected wallet could confirm the
 funding transaction before the driver's post-start mempool assertion. The driver

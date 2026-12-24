@@ -270,6 +270,45 @@ def elapsed_measurement(started, fake_scale):
     return {"wall_seconds": wall, "fake_elapsed_seconds": wall * fake_scale}
 
 
+def wait_for_tip_and_ibd(rig, description, tip, ibd_role, laps, pause):
+    """Wait for every node to reach P's fixed tip and leave IBD.
+
+    Return how long the released-R role remained in IBD after first reaching
+    that tip. A zero measurement means it was already out of IBD at the tip.
+    """
+    last_infos = {}
+    ibd_started = None
+    ibd_measured = False
+    ibd_after_tip = {"wall_seconds": 0.0, "fake_elapsed_seconds": 0.0}
+    waiting = list(rig.nodes)
+    for lap in range(laps):
+        for name, node in rig.nodes.items():
+            last_infos[name] = node.call("getblockchaininfo", quiet=True)
+        role_info = last_infos[ibd_role]
+        role_at_tip = (role_info.get("blocks") == tip["blocks"] and
+                       role_info.get("bestblockhash") == tip["bestblockhash"])
+        role_ibd = role_info.get("initialblockdownload") is not False
+        if role_at_tip and role_ibd and ibd_started is None:
+            ibd_started = time.monotonic()
+        elif role_at_tip and not role_ibd and ibd_started is not None and not ibd_measured:
+            ibd_after_tip = elapsed_measurement(ibd_started, rig.fake_scale)
+            ibd_measured = True
+        waiting = [
+            name for name, info in last_infos.items()
+            if info.get("blocks") != tip["blocks"] or
+            info.get("bestblockhash") != tip["bestblockhash"] or
+            info.get("initialblockdownload") is not False
+        ]
+        if not waiting:
+            return ibd_after_tip
+        if lap + 1 < laps:
+            time.sleep(pause)
+    name = waiting[0]
+    raise AgreementError(
+        f"timeout waiting for {description}: node {name} last getblockchaininfo=" +
+        json.dumps(last_infos[name], sort_keys=True))
+
+
 def native_hash160(data):
     """Use the pinned C++ verification probe when Python lacks RIPEMD-160."""
     encoded = subprocess.check_output(
@@ -1035,14 +1074,13 @@ class Driver:
             old.extra_args.remove("-reindex=1")
             self.chain.sync_nodes()
             tip = self.rig.nodes["P"].call("getblockchaininfo")
-            self.rig.wait_for("R reindex", lambda: all(
-                node.call("getblockcount", quiet=True) == tip["blocks"] and
-                node.call("getbestblockhash", quiet=True) == tip["bestblockhash"]
-                for node in self.rig.nodes.values()), laps=14400, pause=0.25)
+            reindex_ibd_after_tip = wait_for_tip_and_ibd(
+                self.rig, "R reindex", tip, "R", laps=14400, pause=0.25)
             reindex_measurement = elapsed_measurement(started, self.rig.fake_scale)
             self.rig.agreement("row-4-reindex")
             result["reindex"] = self.rig.last_states["P"]
             result["reindex_measurement"] = reindex_measurement
+            result["reindex_ibd_after_tip"] = reindex_ibd_after_tip
         else:
             tip = self.rig.nodes["P"].call("getblockchaininfo")
 
@@ -1059,10 +1097,8 @@ class Driver:
         self.rig.start_all()
         self.chain.sync_nodes()
         result["fresh_datadir_was_absent"] = True
-        self.rig.wait_for("fresh sync from P alone", lambda:
-                          fresh.call("getbestblockhash", quiet=True) == tip["bestblockhash"] and
-                          fresh.call("getblockcount", quiet=True) == tip["blocks"],
-                          laps=7200, pause=0.5)
+        fresh_sync_ibd_after_tip = wait_for_tip_and_ibd(
+            self.rig, "fresh sync from P alone", tip, "fresh-R", laps=7200, pause=0.5)
         fresh_sync_measurement = elapsed_measurement(started, self.rig.fake_scale)
         peers = fresh.call("getpeerinfo")
         if not peers or any(peer["addr"] != f"127.0.0.1:{patched.p2p}" and not peer["inbound"]
@@ -1071,6 +1107,7 @@ class Driver:
         self.rig.agreement("row-4-fresh-sync")
         result["fresh_sync"] = self.rig.last_states["P"]
         result["fresh_sync_measurement"] = fresh_sync_measurement
+        result["fresh_sync_ibd_after_tip"] = fresh_sync_ibd_after_tip
         result["fresh_sync_estimate"] = fresh_sync_estimate()
         if self.spec.name == REGTEST.name:
             started = time.monotonic()
@@ -1080,13 +1117,12 @@ class Driver:
             self.rig.restart_all()
             fresh.extra_args.remove("-reindex=1")
             self.chain.sync_nodes()
-            self.rig.wait_for("fresh P reindex", lambda:
-                              fresh.call("getblockcount", quiet=True) == tip["blocks"] and
-                              fresh.call("getbestblockhash", quiet=True) == tip["bestblockhash"],
-                              laps=4800, pause=0.25)
+            reindex_ibd_after_tip = wait_for_tip_and_ibd(
+                self.rig, "fresh P reindex", tip, "fresh-R", laps=4800, pause=0.25)
             self.rig.agreement("row-4-reindex")
             result["reindex"] = self.rig.last_states["P"]
             result["reindex_measurement"] = elapsed_measurement(started, self.rig.fake_scale)
+            result["reindex_ibd_after_tip"] = reindex_ibd_after_tip
             result["reindex_role"] = "fresh-R (P-built, after fresh sync)"
 
         # Restore the original R/P/Q ring for the invalid/reorg rows. The fresh

@@ -39,6 +39,7 @@ from postactivation import (
     validate_active_profile,
     validate_profile,
     validate_receipt,
+    wait_for_tip_and_ibd,
 )
 
 
@@ -256,6 +257,69 @@ class PostActivationTests(unittest.TestCase):
         ])
         self.assertEqual(result["blocks"], ["block-2", "block-1"])
         self.assertIn(("agreement", "row-2-wallets"), events)
+
+    def test_tip_wait_keeps_waiting_for_ibd_and_measures_r_delay(self):
+        tip = {"blocks": 7, "bestblockhash": "ab" * 32}
+
+        def info(ibd, blocks=7):
+            return {"blocks": blocks, "bestblockhash": tip["bestblockhash"],
+                    "initialblockdownload": ibd}
+
+        class Node:
+            def __init__(self, responses):
+                self.responses = responses
+                self.calls = 0
+
+            def call(self, method, **kwargs):
+                self.assert_method(method, kwargs)
+                index = min(self.calls, len(self.responses) - 1)
+                self.calls += 1
+                return self.responses[index]
+
+            @staticmethod
+            def assert_method(method, kwargs):
+                assert method == "getblockchaininfo"
+                assert kwargs == {"quiet": True}
+
+        old = Node([info(True, 6), info(True), info(True), info(False)])
+        patched = Node([info(False)])
+        rig = SimpleNamespace(nodes={"R": old, "P": patched}, fake_scale=2)
+        with patch.object(postactivation.time, "monotonic", side_effect=[20.0, 23.0]), \
+                patch.object(postactivation.time, "sleep", return_value=None) as sleep:
+            measurement = wait_for_tip_and_ibd(rig, "R reindex", tip, "R", 4, 0.25)
+        self.assertEqual(measurement, {"wall_seconds": 3.0, "fake_elapsed_seconds": 6.0})
+        self.assertEqual(old.calls, 4)
+        self.assertEqual(patched.calls, 4)
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_tip_wait_timeout_names_node_and_last_chain_info(self):
+        tip = {"blocks": 7, "bestblockhash": "ab" * 32}
+        old_info = dict(tip, initialblockdownload=True)
+        patched_info = dict(tip, initialblockdownload=False)
+
+        class Node:
+            def __init__(self, info):
+                self.info = info
+                self.calls = 0
+
+            def call(self, method, **kwargs):
+                assert method == "getblockchaininfo"
+                assert kwargs == {"quiet": True}
+                self.calls += 1
+                return self.info
+
+        old = Node(old_info)
+        rig = SimpleNamespace(nodes={"R": old, "P": Node(patched_info)}, fake_scale=2)
+        with patch.object(postactivation.time, "monotonic", return_value=20.0), \
+                patch.object(postactivation.time, "sleep", return_value=None) as sleep:
+            with self.assertRaises(AgreementError) as caught:
+                wait_for_tip_and_ibd(rig, "R reindex", tip, "R", 2, 0.25)
+        message = str(caught.exception)
+        self.assertIn("timeout waiting for R reindex: node R", message)
+        self.assertIn('"initialblockdownload": true', message)
+        self.assertIn(tip["bestblockhash"], message)
+        self.assertEqual(old.calls, 2)
+        self.assertEqual(sleep.call_count, 1)
 
     def test_active_profile_check_exempts_only_released_old_rpc(self):
         deployment = {

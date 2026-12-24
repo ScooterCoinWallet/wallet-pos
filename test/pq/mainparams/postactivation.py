@@ -378,6 +378,10 @@ class WP5Node(PosNode):
 
 
 class WP5Rig(PosRig):
+    # Release 82ff8754 computes min(0.8 * 150 * 100, DEFAULT_MAX_TIP_AGE).
+    # Keep this as an assertion about the released IBD heuristic, never an
+    # R option: the fix is to restore a recent shared clock, not relax validation.
+    r_max_tip_age_seconds = 12000
     # A matching tip can remain transiently in IBD after a restart. Bound the
     # clearance wait to ten minutes; never turn it into a node-start retry.
     ibd_clear_laps = 2400
@@ -399,6 +403,62 @@ class WP5Rig(PosRig):
             name: WP5Node(self, name, old.kind, *offsets[name])
             for name, old in self.nodes.items()
         }
+        self.last_clock_anchor = None
+
+    def clock_reanchor_required(self):
+        return self.spec.name == MAIN.name and self.time_control == "fake"
+
+    def reanchor_clock(self):
+        """Anchor a non-staking start to restored headers and every node's MTP."""
+        infos = {}
+        headers = {}
+        for name, node in self.nodes.items():
+            info = node.call("getblockchaininfo")
+            header = node.call("getblockheader", info["bestblockhash"])
+            if header["height"] != info["blocks"]:
+                raise AgreementError(f"{name} restored tip header height differs from chain info")
+            infos[name] = info
+            headers[name] = header
+        reference = "R" if "R" in self.nodes else "fresh-R" if "fresh-R" in self.nodes else None
+        if reference is None:
+            raise AgreementError("WP5 main clock anchor requires R or fresh-R")
+        tip = headers[reference]
+        tip_time = int(tip["time"])
+        medians = {name: int(header["mediantime"]) for name, header in headers.items()}
+        median_floor = max(medians.values())
+        previous_anchor = (None if self.fake_anchor_ns is None else
+                           self.fake_anchor_ns // 1_000_000_000)
+        self.reset_fake_clock(tip_time, minimum_time=median_floor)
+        row = {
+            "source": "actual-r-best-header-with-all-node-median-floor",
+            "reference_node": reference,
+            "height": int(tip["height"]),
+            "bestblockhash": infos[reference]["bestblockhash"],
+            "tip_time": tip_time,
+            "median_time_past": medians,
+            "median_time_floor": median_floor,
+            "previous_anchor": previous_anchor,
+            "anchor_time": self.mocktime,
+            "tip_age_seconds": self.mocktime - tip_time,
+            "r_max_tip_age_seconds": self.r_max_tip_age_seconds,
+            "fake_scale": self.fake_scale,
+            "headers": {name: {"height": int(header["height"]),
+                               "time": int(header["time"]),
+                               "mediantime": medians[name]}
+                        for name, header in headers.items()},
+        }
+        if row["tip_age_seconds"] >= self.r_max_tip_age_seconds:
+            raise AgreementError("re-anchored WP5 tip remains outside R's max tip age")
+        if self.mocktime < median_floor:
+            raise AgreementError("re-anchored WP5 clock precedes a node's median time past")
+        self.last_clock_anchor = row
+        self.jsonl("clock-anchors.jsonl", row)
+        self.log("CLOCK_ANCHOR " + json.dumps({
+            "reference_node": reference, "height": row["height"],
+            "tip_time": tip_time, "anchor_time": self.mocktime,
+            "tip_age_seconds": row["tip_age_seconds"],
+            "median_time_floor": median_floor,
+        }, sort_keys=True))
 
     def identity(self, node):
         item = super().identity(node)
@@ -461,6 +521,10 @@ class WP5Rig(PosRig):
 
     def receipt(self, moment, extra=None):
         if moment == "ring-connected":
+            extra = dict(extra or {})
+            clock_anchor = getattr(self, "last_clock_anchor", None)
+            if clock_anchor is not None:
+                extra["clock_anchor"] = clock_anchor
             rows, infos = self._state_rows()
             try:
                 compare_state_rows(rows)
@@ -1345,8 +1409,8 @@ class Driver:
         destination = Path(self.args.evidence_copy).resolve()
         destination.mkdir(mode=0o700, parents=True, exist_ok=True)
         for name in ("harness.log", "receipts.jsonl", "isolation.jsonl", "peers.jsonl",
-                     "agreement.jsonl", "pos.jsonl", "wp5-rows.jsonl", "fixtures.json",
-                     "restored-tip.json", "rehearsal-expansion.json", "invalid-blocks.jsonl",
+                     "agreement.jsonl", "clock-anchors.jsonl", "pos.jsonl", "wp5-rows.jsonl",
+                     "fixtures.json", "restored-tip.json", "rehearsal-expansion.json", "invalid-blocks.jsonl",
                      "policy-observations.jsonl", "rejections.jsonl"):
             source = self.rig.evidence / name
             if source.exists():

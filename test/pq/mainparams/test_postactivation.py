@@ -105,7 +105,52 @@ def receipt():
     return {"chain": "main-private", "moment": "unit", "nodes": {"R": r, "P": p}}
 
 
+class ClockStartNode:
+    def __init__(self, tip_time, median_time):
+        self.tip_time = tip_time
+        self.median_time = median_time
+        self.staking = False
+        self.start_staking = []
+
+    def start(self):
+        self.start_staking.append(self.staking)
+
+    def call(self, method, *args, **kwargs):
+        if method == "getblockchaininfo":
+            return {"blocks": 386502, "bestblockhash": "2d" * 32}
+        if method == "getblockheader":
+            return {"height": 386502, "time": self.tip_time,
+                    "mediantime": self.median_time}
+        if method == "getpeerinfo":
+            return [{}, {}]
+        raise AssertionError((method, args, kwargs))
+
+
 class PostActivationTests(unittest.TestCase):
+    def run_clock_restart(self, tip_time, medians, previous_age):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.spec = MAIN
+        rig.time_control = "fake"
+        rig.fake_scale = 2
+        rig.fake_anchor_ns = (tip_time + previous_age) * 1_000_000_000
+        rig.fake_real_anchor_ns = 1
+        rig.mocktime = tip_time + previous_age
+        rig.nodes = {name: ClockStartNode(tip_time, median)
+                     for name, median in medians.items()}
+        rig.last_clock_anchor = None
+        rig.wait_for_stopped_listeners = lambda: None
+        rig.check_peers = lambda moment: None
+        rig.replay_pending_transactions = lambda: None
+        anchors = []
+        receipts = []
+        stops = []
+        rig.jsonl = lambda name, row: anchors.append((name, row))
+        rig.log = lambda message: None
+        rig.stop_all = lambda: stops.append("stop")
+        rig.receipt = lambda moment, extra: receipts.append((moment, extra))
+        rig.start_all("R")
+        return rig, anchors, receipts, stops
+
     def test_row_selection_order_and_invalid_group(self):
         self.assertEqual(select_rows("all"), list(ROWS))
         self.assertEqual(select_rows("invalid"), list(ROWS[4:]))
@@ -202,6 +247,47 @@ class PostActivationTests(unittest.TestCase):
         monotonic.assert_not_called()
         sleep.assert_not_called()
         self.assertTrue(all(node.info_calls == 1 for node in rig.nodes.values()))
+
+    def test_restart_after_max_tip_age_reanchors_before_staking(self):
+        tip_time = 1535094992
+        rig, anchors, receipts, stops = self.run_clock_restart(
+            tip_time, {"R": 1535088800, "P": 1535088800, "Q": 1535088800}, 14400)
+        anchor = rig.last_clock_anchor
+        self.assertEqual(anchor["previous_anchor"] - tip_time, 14400)
+        self.assertLess(anchor["tip_age_seconds"], 12000)
+        self.assertEqual(anchor["tip_age_seconds"], 16)
+        self.assertEqual(anchor["anchor_time"], rig.fake_anchor_ns // 1_000_000_000)
+        self.assertEqual(stops, ["stop"])
+        self.assertEqual(anchors[0][0], "clock-anchors.jsonl")
+        self.assertEqual(receipts[0][0], "ring-connected")
+        for node in rig.nodes.values():
+            self.assertEqual(node.start_staking, [False, node is rig.nodes["R"]])
+
+    def test_restart_anchor_never_precedes_any_node_median_time_past(self):
+        tip_time = 1535094992
+        medians = {"R": tip_time + 32, "P": tip_time + 160, "Q": tip_time + 80}
+        rig, _, _, _ = self.run_clock_restart(tip_time, medians, 14400)
+        anchor = rig.last_clock_anchor
+        self.assertGreaterEqual(anchor["anchor_time"], max(medians.values()))
+        self.assertEqual(anchor["median_time_floor"], medians["P"])
+        self.assertLess(anchor["tip_age_seconds"], 12000)
+
+    def test_ring_connected_receipt_records_clock_anchor_and_tip_age(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.nodes = {"R": AgreementNode(), "P": AgreementNode(), "Q": AgreementNode()}
+        rig.fake_scale = 2
+        rig.last_clock_anchor = {
+            "source": "actual-r-best-header-with-all-node-median-floor",
+            "anchor_time": 1535095008,
+            "tip_time": 1535094992,
+            "tip_age_seconds": 16,
+            "r_max_tip_age_seconds": 12000,
+        }
+        with patch.object(PosRig, "receipt", return_value={"valid": True}) as base_receipt:
+            WP5Rig.receipt(rig, "ring-connected", {"staking_role": None})
+        extra = base_receipt.call_args.args[1]
+        self.assertEqual(extra["clock_anchor"], rig.last_clock_anchor)
+        self.assertEqual(extra["clock_anchor"]["tip_age_seconds"], 16)
 
     def test_ring_connected_receipt_waits_for_matching_ibd_only(self):
         rig = WP5Rig.__new__(WP5Rig)
@@ -505,6 +591,8 @@ class PostActivationTests(unittest.TestCase):
                 raise RuntimeError("Unable to bind RPC: Windows error 10013")
 
         rig = WP5Rig.__new__(WP5Rig)
+        rig.spec = REGTEST
+        rig.time_control = "mock"
         node = BindFailure()
         rig.nodes = {"R": node}
         rig.wait_for_stopped_listeners = lambda: None

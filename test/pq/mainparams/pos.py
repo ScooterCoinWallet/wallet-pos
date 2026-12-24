@@ -470,10 +470,15 @@ class PosRig(MainParamsRig):
         env["PQ_FAKE_SCALE"] = str(self.fake_scale)
         return env
 
-    def reset_fake_clock(self, tip_time):
+    def reset_fake_clock(self, tip_time, minimum_time=None):
+        # A restored chain can have a median time past newer than another node's
+        # best header. WP5 supplies that floor so no restart moves any node
+        # backwards in time; existing callers retain the tip+16 behaviour.
+        median_floor = 0 if minimum_time is None else minimum_time
+        anchor = aligned(max(tip_time + 16, median_floor + 16))
         self.fake_real_anchor_ns = time.time_ns()
-        self.fake_anchor_ns = aligned(tip_time + 16) * 1_000_000_000
-        self.mocktime = aligned(tip_time + 16)
+        self.fake_anchor_ns = anchor * 1_000_000_000
+        self.mocktime = anchor
 
     def wait_for_stopped_listeners(self, nodes=None):
         nodes = list(nodes or self.nodes.values())
@@ -493,16 +498,31 @@ class PosRig(MainParamsRig):
             time.sleep(0.25)
         raise RuntimeError("previous node sockets did not release their fixed ports")
 
-    def start_all(self, staking_role=None):
-        self.staking_role = staking_role
+    def clock_reanchor_required(self):
+        return False
+
+    def reanchor_clock(self):
+        raise RuntimeError("this rig has no restored-chain clock anchor")
+
+    def start_all(self, staking_role=None, _clock_anchored=False):
+        reanchor = not _clock_anchored and self.clock_reanchor_required()
+        # Never let a wallet stake during the non-staking bootstrap pass. The
+        # actual restored headers, rather than a stale snapshot timestamp, set
+        # the shared clock before the requested staker is enabled.
+        active_staking = None if reanchor else staking_role
+        self.staking_role = active_staking
         self.wait_for_stopped_listeners()
         self.started = True
         for name, node in self.nodes.items():
-            node.staking = name == staking_role
+            node.staking = name == active_staking
             # A bind failure is a rig shutdown/synchronization defect. Never
             # hide it behind ad-hoc retries; WP5 waits for Wine during stop_all.
             node.start()
         self.started = True
+        if reanchor:
+            self.reanchor_clock()
+            self.stop_all()
+            return self.start_all(staking_role, _clock_anchored=True)
         self.wait_for("two intended ring connections per node", lambda: all(
             len(node.call("getpeerinfo", quiet=True)) == 2 for node in self.nodes.values()),
             laps=480, pause=0.25)

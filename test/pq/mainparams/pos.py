@@ -501,23 +501,41 @@ class PosRig(MainParamsRig):
     def clock_reanchor_required(self):
         return False
 
+    def anchor_clock_before_start(self):
+        """Anchor from a prior agreement, if this rig has one, without RPC."""
+        return False
+
     def reanchor_clock(self):
         raise RuntimeError("this rig has no restored-chain clock anchor")
 
+    def suspend_one_shot_options(self):
+        """Remove one-shot node options for a clock-bootstrap start."""
+        return None
+
+    def restore_one_shot_options(self, saved):
+        """Restore options before the measured start that follows bootstrap."""
+
     def start_all(self, staking_role=None, _clock_anchored=False):
-        reanchor = not _clock_anchored and self.clock_reanchor_required()
+        anchored = not _clock_anchored and self.anchor_clock_before_start()
+        reanchor = not _clock_anchored and not anchored and self.clock_reanchor_required()
         # Never let a wallet stake during the non-staking bootstrap pass. The
         # actual restored headers, rather than a stale snapshot timestamp, set
-        # the shared clock before the requested staker is enabled.
+        # the shared clock before the requested staker is enabled. A prior
+        # agreement instead anchors the clock above before any process starts.
         active_staking = None if reanchor else staking_role
         self.staking_role = active_staking
         self.wait_for_stopped_listeners()
         self.started = True
-        for name, node in self.nodes.items():
-            node.staking = name == active_staking
-            # A bind failure is a rig shutdown/synchronization defect. Never
-            # hide it behind ad-hoc retries; WP5 waits for Wine during stop_all.
-            node.start()
+        saved_options = self.suspend_one_shot_options() if reanchor else None
+        try:
+            for name, node in self.nodes.items():
+                node.staking = name == active_staking
+                # A bind failure is a rig shutdown/synchronization defect. Never
+                # hide it behind ad-hoc retries; WP5 waits for Wine during stop_all.
+                node.start()
+        finally:
+            if reanchor:
+                self.restore_one_shot_options(saved_options)
         self.started = True
         if reanchor:
             self.reanchor_clock()

@@ -404,12 +404,94 @@ class WP5Rig(PosRig):
             for name, old in self.nodes.items()
         }
         self.last_clock_anchor = None
+        self.last_clock_state = None
 
     def clock_reanchor_required(self):
         return self.spec.name == MAIN.name and self.time_control == "fake"
 
+    def anchor_clock_before_start(self):
+        """Use the last agreed tip without starting or querying any node."""
+        agreed = getattr(self, "last_clock_state", None)
+        if not self.clock_reanchor_required() or agreed is None:
+            return False
+        self._anchor_clock(
+            agreed, source="last-agreed-p-header-with-all-node-median-floor")
+        return True
+
+    def suspend_one_shot_options(self):
+        # WP5Node.extra_args is exclusively for one-shot row options. They must
+        # not turn the clock-discovery bootstrap into the measured reindex.
+        saved = {name: list(node.extra_args) for name, node in self.nodes.items()}
+        for node in self.nodes.values():
+            node.extra_args.clear()
+        return saved
+
+    def restore_one_shot_options(self, saved):
+        for name, node in self.nodes.items():
+            node.extra_args[:] = saved[name]
+
+    def _record_clock_agreement(self, rows, moment):
+        """Retain exact header times and MTPs while every live node agrees."""
+        headers = {}
+        for name, row in rows.items():
+            header = self.nodes[name].call("getblockheader", row["bestblockhash"])
+            if int(header["height"]) != row["height"] or \
+                    header.get("hash", row["bestblockhash"]) != row["bestblockhash"]:
+                raise AgreementError(f"{name} agreed tip header differs from chain state")
+            headers[name] = {
+                "height": int(header["height"]),
+                "time": int(header["time"]),
+                "mediantime": int(header["mediantime"]),
+            }
+        tip = headers["P"]
+        medians = {name: header["mediantime"] for name, header in headers.items()}
+        self.last_clock_state = {
+            "agreement_moment": moment,
+            "reference_node": "P",
+            "height": tip["height"],
+            "bestblockhash": rows["P"]["bestblockhash"],
+            "tip_time": tip["time"],
+            "median_time_past": medians,
+            "median_time_floor": max(medians.values()),
+            "headers": headers,
+        }
+
+    def _anchor_clock(self, agreed, source):
+        tip_time = int(agreed["tip_time"])
+        medians = {name: int(value)
+                   for name, value in agreed["median_time_past"].items()}
+        median_floor = max(medians.values())
+        previous_anchor = (None if self.fake_anchor_ns is None else
+                           self.fake_anchor_ns // 1_000_000_000)
+        self.reset_fake_clock(tip_time, minimum_time=median_floor)
+        row = dict(agreed)
+        row.update({
+            "source": source,
+            "height": int(agreed["height"]),
+            "tip_time": tip_time,
+            "median_time_past": medians,
+            "median_time_floor": median_floor,
+            "previous_anchor": previous_anchor,
+            "anchor_time": self.mocktime,
+            "tip_age_seconds": self.mocktime - tip_time,
+            "r_max_tip_age_seconds": self.r_max_tip_age_seconds,
+            "fake_scale": self.fake_scale,
+        })
+        if row["tip_age_seconds"] >= self.r_max_tip_age_seconds:
+            raise AgreementError("re-anchored WP5 tip remains outside R's max tip age")
+        if self.mocktime < median_floor:
+            raise AgreementError("re-anchored WP5 clock precedes a node's median time past")
+        self.last_clock_anchor = row
+        self.jsonl("clock-anchors.jsonl", row)
+        self.log("CLOCK_ANCHOR " + json.dumps({
+            "source": source, "reference_node": row["reference_node"],
+            "height": row["height"], "tip_time": tip_time,
+            "anchor_time": self.mocktime, "tip_age_seconds": row["tip_age_seconds"],
+            "median_time_floor": median_floor,
+        }, sort_keys=True))
+
     def reanchor_clock(self):
-        """Anchor a non-staking start to restored headers and every node's MTP."""
+        """Discover restored headers only during the no-agreement bootstrap."""
         infos = {}
         headers = {}
         for name, node in self.nodes.items():
@@ -421,44 +503,24 @@ class WP5Rig(PosRig):
             headers[name] = header
         reference = "R" if "R" in self.nodes else "fresh-R" if "fresh-R" in self.nodes else None
         if reference is None:
-            raise AgreementError("WP5 main clock anchor requires R or fresh-R")
+            raise AgreementError("WP5 bootstrap clock anchor requires R or fresh-R")
         tip = headers[reference]
-        tip_time = int(tip["time"])
         medians = {name: int(header["mediantime"]) for name, header in headers.items()}
-        median_floor = max(medians.values())
-        previous_anchor = (None if self.fake_anchor_ns is None else
-                           self.fake_anchor_ns // 1_000_000_000)
-        self.reset_fake_clock(tip_time, minimum_time=median_floor)
-        row = {
-            "source": "actual-r-best-header-with-all-node-median-floor",
+        agreed = {
+            "agreement_moment": "initial-live-bootstrap",
             "reference_node": reference,
             "height": int(tip["height"]),
             "bestblockhash": infos[reference]["bestblockhash"],
-            "tip_time": tip_time,
+            "tip_time": int(tip["time"]),
             "median_time_past": medians,
-            "median_time_floor": median_floor,
-            "previous_anchor": previous_anchor,
-            "anchor_time": self.mocktime,
-            "tip_age_seconds": self.mocktime - tip_time,
-            "r_max_tip_age_seconds": self.r_max_tip_age_seconds,
-            "fake_scale": self.fake_scale,
+            "median_time_floor": max(medians.values()),
             "headers": {name: {"height": int(header["height"]),
                                "time": int(header["time"]),
                                "mediantime": medians[name]}
                         for name, header in headers.items()},
         }
-        if row["tip_age_seconds"] >= self.r_max_tip_age_seconds:
-            raise AgreementError("re-anchored WP5 tip remains outside R's max tip age")
-        if self.mocktime < median_floor:
-            raise AgreementError("re-anchored WP5 clock precedes a node's median time past")
-        self.last_clock_anchor = row
-        self.jsonl("clock-anchors.jsonl", row)
-        self.log("CLOCK_ANCHOR " + json.dumps({
-            "reference_node": reference, "height": row["height"],
-            "tip_time": tip_time, "anchor_time": self.mocktime,
-            "tip_age_seconds": row["tip_age_seconds"],
-            "median_time_floor": median_floor,
-        }, sort_keys=True))
+        self._anchor_clock(
+            agreed, source="initial-live-bootstrap-with-all-node-median-floor")
 
     def identity(self, node):
         item = super().identity(node)
@@ -545,6 +607,7 @@ class WP5Rig(PosRig):
         delays = self._zero_ibd_delays(rows)
         if not allow_ibd:
             rows, delays = self._wait_for_ibd_clearance(moment, rows, infos)
+        self._record_clock_agreement(rows, moment)
         self.last_states = rows
         summary = {
             "moment": moment,

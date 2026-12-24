@@ -671,5 +671,7 @@ timeout 540 unshare -Urn python3 -B test/pq/mainparams/test_postactivation.py
 
 The FIX-A 2500-block powLimit measurement and both full-chain projections,
 followed by the retained WP1 retarget measurement, are recorded in
-[MEASUREMENTS.md](MEASUREMENTS.md). Evidence and chain data are intentionally
+[MEASUREMENTS.md](MEASUREMENTS.md). The final wave/state receipt matrix is in
+[MATRIX.md](MATRIX.md), and the final canonical WP5 rows are in
+[WP5_RESULTS.md](WP5_RESULTS.md). Evidence and chain data are intentionally
 not committed to this public repository.

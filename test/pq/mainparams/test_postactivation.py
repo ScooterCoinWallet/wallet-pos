@@ -8,7 +8,7 @@ import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pos as pos_module
 import postactivation
@@ -22,6 +22,7 @@ from postactivation import (
     MAIN_CAP,
     R_HASHES,
     ROWS,
+    SyntheticChain,
     SyntheticPosBlock,
     WP5Node,
     WP5Rig,
@@ -180,6 +181,55 @@ class PostActivationTests(unittest.TestCase):
         rig.stop_all = lambda: stops.append("stop")
         rig.receipt = lambda moment, extra: receipts.append((moment, extra))
         return rig, anchors, receipts, stops
+
+    def build_synthetic_block(self, anchor, parent_time, median_time, advance_to=None):
+        """Build one block without a node, retaining control of the fake clock."""
+        chain = SyntheticChain.__new__(SyntheticChain)
+        kernel = ("33" * 32, 0, 100 * postactivation.COIN)
+        real_anchor = 100_000_000_000
+
+        class Node:
+            def call(self, method, *args, **kwargs):
+                if method == "getblockheader":
+                    return {"height": 386500, "time": parent_time,
+                            "mediantime": median_time}
+                if method == "getblocktemplate":
+                    # A stale/future template value must not be a time source.
+                    return {"bits": "207fffff", "curtime": 1535100000}
+                raise AssertionError((method, args, kwargs))
+
+        rig = SimpleNamespace(
+            nodes={"P": Node()}, spec=MAIN, time_control="fake", fake_scale=2,
+            fake_anchor_ns=anchor * 1_000_000_000,
+            fake_real_anchor_ns=real_anchor, log=Mock(), wait_for=Mock(),
+            reset_fake_clock=Mock(), restart_all=Mock(),
+        )
+        chain.rig = rig
+        rig.wait_observations = []
+        if advance_to is not None:
+            def advance_clock(description, predicate, laps, pause):
+                rig.wait_observations.append((description, laps, pause))
+                self.assertFalse(predicate())
+                rig.fake_anchor_ns = advance_to * 1_000_000_000
+                self.assertTrue(predicate())
+
+            rig.wait_for.side_effect = advance_clock
+        chain.scripts = {kernel[:2]: postactivation.CScript([])}
+        chain.select_key = Mock()
+        chain.kernel_ok = Mock(return_value=True)
+        chain.transaction_fees = Mock(return_value=0)
+        chain.mpos_scripts = Mock(return_value=[])
+        constructed = SimpleNamespace(ntime=None)
+
+        def construct(*args, **kwargs):
+            constructed.ntime = args[2]
+            return constructed
+
+        with patch.object(postactivation.time, "time_ns", return_value=real_anchor), \
+                patch.object(postactivation.base, "last_time", 1535100000), \
+                patch.object(postactivation, "SyntheticPosBlock", side_effect=construct):
+            block = chain.make_block("22" * 32, "unit-repair", kernel=kernel)
+        return block, chain, rig
 
     def run_clock_restart(self, tip_time, medians, previous_age,
                           prior_agreement=False, one_shot=False):
@@ -445,6 +495,82 @@ class PostActivationTests(unittest.TestCase):
         self.assertEqual(anchor["margin_seconds"], 16)
         self.assertEqual(anchor["source"], "last-stopped-node-tips-with-median-floor")
         self.assertEqual(stops, [])
+
+    def test_rerun16_repair_time_never_exceeds_reanchored_shared_clock(self):
+        anchor = 1535091104
+        block, chain, rig = self.build_synthetic_block(
+            anchor, parent_time=anchor - 16, median_time=anchor - 32)
+        self.assertEqual(block.ntime, anchor)
+        self.assertGreater(block.ntime, anchor - 32)
+        self.assertEqual(block.ntime % 16, 0)
+        self.assertLessEqual(block.ntime, chain.shared_clock_time())
+        rig.wait_for.assert_not_called()
+        rig.reset_fake_clock.assert_not_called()
+        rig.restart_all.assert_not_called()
+
+    def test_empty_block_time_interval_waits_for_shared_clock(self):
+        anchor = 1535091104
+        target = anchor + 16
+        block, chain, rig = self.build_synthetic_block(
+            anchor, parent_time=anchor, median_time=anchor - 16, advance_to=target)
+        self.assertEqual(block.ntime, target)
+        self.assertEqual(block.ntime % 16, 0)
+        self.assertLessEqual(block.ntime, chain.shared_clock_time())
+        self.assertEqual(len(rig.wait_observations), 1)
+        self.assertGreater(rig.wait_observations[0][1], 0)
+        self.assertLessEqual(rig.wait_observations[0][1], 9600)
+        self.assertEqual(rig.wait_observations[0][2], 0.25)
+        rig.reset_fake_clock.assert_not_called()
+        rig.restart_all.assert_not_called()
+
+    def test_repair_requires_p_acceptance_before_next_block(self):
+        bad = SimpleNamespace(
+            hash="aa" * 32, height=386501, tag="wp5-unit",
+            stake=("33" * 32, 0, 100 * postactivation.COIN))
+        first = SimpleNamespace(
+            hash="bb" * 32, height=386502, tag="wp5-unit-repair-1")
+        exact_rejection = (
+            "ERROR: AcceptBlockHeader: Consensus::ContextualCheckBlockHeader: "
+            + first.hash + ", time-too-new, block timestamp too far in the future")
+
+        class Node:
+            def __init__(self, name):
+                self.name = name
+
+            def call(self, method, *args, **kwargs):
+                if method == "getbestblockhash":
+                    return bad.hash
+                if method == "getchaintips":
+                    return []
+                raise AssertionError((self.name, method, args, kwargs))
+
+        chain = SyntheticChain.__new__(SyntheticChain)
+        chain.rig = SimpleNamespace(
+            spec=MAIN, nodes={name: Node(name) for name in ("P", "Q", "R")},
+            jsonl=Mock(),
+            debug_excerpt=lambda node: exact_rejection if node.name == "P" else "",
+        )
+        chain.make_block = Mock(side_effect=[bad, first])
+        chain.status = Mock(return_value="invalid")
+        reason = "bad-pqmldsa-coinstake-output"
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = {name: Path(temporary) / (name + ".log") for name in chain.rig.nodes}
+            for path in paths.values():
+                path.write_text("")
+            chain.debug_path = lambda name: paths[name]
+
+            def deliver(name, block):
+                if block is bad and name in ("P", "Q"):
+                    with paths[name].open("a") as stream:
+                        stream.write(reason + "\n")
+
+            chain.deliver = Mock(side_effect=deliver)
+            with self.assertRaises(AgreementError) as caught:
+                chain.invalid_block("11" * 32, "wp5-unit", reason)
+        self.assertIn(exact_rejection, str(caught.exception))
+        self.assertEqual(chain.make_block.call_count, 2)
+        self.assertEqual(chain.make_block.call_args_list[-1].args[1],
+                         "wp5-unit-repair-1")
 
     def test_fresh_sync_start_uses_p_agreement_not_empty_fresh_r_tip(self):
         tip_time = 1535094992

@@ -30,7 +30,7 @@ import pq_softfork_test as pq  # noqa: E402
 import pq_cap_test as cap  # noqa: E402
 from longrun import AgreementError, SupervisorLock, normalized_state  # noqa: E402
 from mainparams import ChainRejected, RPCError, base58check  # noqa: E402
-from pos import MAIN, REGTEST, PosNode, PosRig, aligned, pq_status  # noqa: E402
+from pos import MAIN, REGTEST, PosNode, PosRig, aligned, fake_time_ns, pq_status  # noqa: E402
 from test_framework.key import ECKey  # noqa: E402
 from test_framework.messages import (  # noqa: E402
     COutPoint,
@@ -929,6 +929,30 @@ class SyntheticChain:
             raise RuntimeError("negative synthetic fixture fee")
         return total
 
+    def shared_clock_time(self):
+        """Read the same accelerated clock that every WP5 node observes."""
+        if self.rig.time_control != "fake":
+            raise AgreementError("WP5 synthetic blocks require the shared fake clock")
+        return fake_time_ns(
+            time.time_ns(), self.rig.fake_real_anchor_ns,
+            self.rig.fake_anchor_ns, self.rig.fake_scale) // 1_000_000_000
+
+    def wait_for_shared_clock(self, timestamp, tag):
+        """Wait a bounded interval instead of constructing a future block."""
+        current = self.shared_clock_time()
+        if current >= timestamp:
+            return
+        fake_lag = timestamp - current
+        scale = self.rig.fake_scale
+        # Four polling laps per wall second, plus two laps of rounding margin.
+        # Cap even malformed far-future parents at forty minutes of wall time.
+        laps = min(9600, max(1, (4 * fake_lag + scale - 1) // scale + 2))
+        self.rig.log(f"WP5_CLOCK_WAIT tag={tag} timestamp={timestamp} "
+                     f"shared_clock={current} laps={laps}")
+        self.rig.wait_for(
+            f"shared fake clock to reach {timestamp} for {tag}",
+            lambda: self.shared_clock_time() >= timestamp, laps=laps, pause=0.25)
+
     def make_block(self, prev, tag, txs=(), kernel=None, extra=None,
                    input_overrides=None, coinstake_pq=False):
         node = self.rig.nodes["P"]
@@ -936,8 +960,11 @@ class SyntheticChain:
         height = parent["height"] + 1
         template = node.call("getblocktemplate", {"rules": ["segwit", "pqmldsa"]})
         base.POS_BITS = int(template["bits"], 16)
-        first_time = aligned(max(template["curtime"], parent["time"] + 16,
-                                 parent.get("mediantime", 0) + 16, base.last_time + 16))
+        # The parent's consensus floor and the current shared clock are the only
+        # time sources. A previous invalid block or an old template/restart clock
+        # must never push a repair into the future.
+        first_time = aligned(max(self.shared_clock_time(), parent["time"] + 16,
+                                 parent["mediantime"] + 16))
         transaction_inputs = {(f"{vin.prevout.hash:064x}", vin.prevout.n)
                               for tx in txs for vin in tx.vin}
         candidates = ([kernel] if kernel is not None else
@@ -959,6 +986,12 @@ class SyntheticChain:
             base.stake_pool.remove(selected)
         self.select_key(selected)
         base.last_time = now
+        self.wait_for_shared_clock(now, tag)
+        construction_clock = self.shared_clock_time()
+        if now != aligned(now) or now <= parent["mediantime"] or now > construction_clock:
+            raise AgreementError(
+                f"invalid WP5 block-time interval for {tag}: nTime={now}, "
+                f"parent_median={parent['mediantime']}, shared_clock={construction_clock}")
         block = SyntheticPosBlock(
             prev, height, now, selected, list(txs), tag, False,
             self.scripts[selected[:2]], extra, input_overrides or {},
@@ -970,12 +1003,6 @@ class SyntheticChain:
             block.vtx[1].vout[1].nValue = 1
             block.vtx[1].vout.append(CTxOut(total - 1, cap.PQ_SCRIPT))
             self.seal(block)
-        # A kernel search may legitimately select a later 16-second slot. Align
-        # every node's shared clock only when the slot would exceed FutureDrift.
-        if now > template["curtime"] + 7:
-            self.rig.reset_fake_clock(now - 16)
-            self.rig.restart_all()
-            self.sync_nodes()
         return block
 
     def seal(self, block):
@@ -1010,6 +1037,21 @@ class SyntheticChain:
     def status(self, name, block_hash):
         return base.block_status(name, block_hash)
 
+    def require_p_repair_acceptance(self, block):
+        """Never extend a repair that P rejected; preserve P's exact log text."""
+        actual = self.rig.nodes["P"].call("getbestblockhash")
+        if actual == block.hash:
+            return
+        debug = self.rig.debug_excerpt(self.rig.nodes["P"])
+        raise AgreementError(
+            f"P did not accept {block.tag} at height {block.height}: "
+            f"best={actual}, expected={block.hash}; P debug: {debug}")
+
+    def deliver_repair(self, block):
+        for name in self.rig.nodes:
+            self.deliver(name, block)
+        self.require_p_repair_acceptance(block)
+
     def invalid_block(self, prev, tag, reason, txs=(), mandatory=False, **kwargs):
         bad = self.make_block(prev, tag, txs, **kwargs)
         for name in ("P", "Q"):
@@ -1039,8 +1081,7 @@ class SyntheticChain:
             "old_role_temporarily_accepted": self.rig.spec.name == MAIN.name,
         })
         first = self.make_block(prev, tag + "-repair-1", kernel=bad.stake)
-        for name in self.rig.nodes:
-            self.deliver(name, first)
+        self.deliver_repair(first)
         if self.rig.spec.name == REGTEST.name:
             self.rig.wait_for("P-only WP5 repair", lambda: all(
                 node.call("getbestblockhash", quiet=True) == first.hash
@@ -1049,8 +1090,7 @@ class SyntheticChain:
                 raise AgreementError("P lost the invalid marking after repair")
             return first.hash, bad.hash
         second = self.make_block(first.hash, tag + "-repair-2")
-        for name in self.rig.nodes:
-            self.deliver(name, block=second)
+        self.deliver_repair(second)
         self.rig.wait_for("valid WP5 repair branch", lambda: all(
             node.call("getbestblockhash", quiet=True) == second.hash
             for node in self.rig.nodes.values()), laps=480, pause=0.25)
@@ -1476,16 +1516,14 @@ class Driver:
             elif status != "invalid" or reason not in text:
                 raise AgreementError(f"{name} did not reject {reason}")
         first = self.chain.make_block(prev, bad.tag + "-repair-1", kernel=bad.stake)
-        for name in self.rig.nodes:
-            self.chain.deliver(name, first)
+        self.chain.deliver_repair(first)
         if self.spec.name == REGTEST.name:
             self.rig.wait_for("prepared P-only repair", lambda: all(
                 node.call("getbestblockhash", quiet=True) == first.hash
                 for node in self.rig.nodes.values()), laps=480, pause=0.25)
             return first.hash, bad.hash
         second = self.chain.make_block(first.hash, bad.tag + "-repair-2")
-        for name in self.rig.nodes:
-            self.chain.deliver(name, second)
+        self.chain.deliver_repair(second)
         self.rig.wait_for("prepared invalid repair", lambda: all(
             node.call("getbestblockhash", quiet=True) == second.hash
             for node in self.rig.nodes.values()), laps=480, pause=0.25)

@@ -993,17 +993,20 @@ class Driver:
                     "released_r_wallet_rehearsed": False}
         p_address = patched.call("getnewaddress", "wp5-p-receive", "legacy")
         r_address = old.call("getnewaddress", "wp5-r-receive", "legacy")
-        r_to_p = old.call("sendtoaddress", p_address, 1)
+        r_to_p = old.call("sendtoaddress", p_address, 2)
         r_to_r = old.call("sendtoaddress", r_address, 1)
+        first_block = self.confirm_transactions("R classical wallet funding", (), (r_to_p, r_to_r))
+        # P must not rely on unrelated fixture change or spend R's unconfirmed
+        # payment. Confirm two coins first, leaving room for the P->R fee.
         p_to_r = patched.call("sendtoaddress", r_address, 1)
-        block = self.confirm_transactions("classical wallet payments", (), (r_to_p, r_to_r, p_to_r))
+        second_block = self.confirm_transactions("P classical wallet payment", (), (p_to_r,))
         for name, txids in (("R", (r_to_p, r_to_r, p_to_r)), ("P", (r_to_p, p_to_r))):
             for txid in txids:
                 transaction = self.rig.nodes[name].call("gettransaction", txid)
                 if transaction.get("confirmations", 0) < 1:
                     raise AgreementError(f"{name} wallet did not confirm {txid}")
         self.rig.agreement("row-2-wallets")
-        return {"block": block["hash"], "r_to_p": r_to_p,
+        return {"blocks": [first_block["hash"], second_block["hash"]], "r_to_p": r_to_p,
                 "r_to_self": r_to_r, "p_to_r": p_to_r}
 
     def r_stake(self):

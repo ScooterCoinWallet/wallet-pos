@@ -221,6 +221,42 @@ class PostActivationTests(unittest.TestCase):
             submit_valid_pq_spend(Node(RPCError({"code": -26, "message": "other policy"})),
                                   Node("ab" * 32), "raw-tx", "ab" * 32)
 
+    def test_main_wallets_confirm_r_funding_before_p_spends(self):
+        events = []
+
+        class Node:
+            def __init__(self, name):
+                self.name = name
+
+            def call(self, method, *params):
+                if method == "getnewaddress":
+                    return self.name + "-receive"
+                if method == "sendtoaddress":
+                    address, amount = params
+                    txid = ("r-to-r" if self.name == "R" and address == "R-receive" else
+                            "r-to-p" if self.name == "R" else "p-to-r")
+                    events.append(("send", self.name, amount, txid))
+                    return txid
+                if method == "gettransaction":
+                    return {"confirmations": 1}
+                raise AssertionError((self.name, method, params))
+
+        driver = postactivation.Driver.__new__(postactivation.Driver)
+        driver.spec = MAIN
+        driver.producer = "P"
+        driver.rig = SimpleNamespace(nodes={"R": Node("R"), "P": Node("P")})
+        driver.rig.agreement = lambda moment: events.append(("agreement", moment))
+        driver.confirm_transactions = lambda tag, transactions, expected: (
+            events.append(("confirm", expected)) or {"hash": "block-" + str(len(expected))})
+        result = driver.wallets()
+        self.assertEqual(events[:5], [
+            ("send", "R", 2, "r-to-p"), ("send", "R", 1, "r-to-r"),
+            ("confirm", ("r-to-p", "r-to-r")), ("send", "P", 1, "p-to-r"),
+            ("confirm", ("p-to-r",)),
+        ])
+        self.assertEqual(result["blocks"], ["block-2", "block-1"])
+        self.assertIn(("agreement", "row-2-wallets"), events)
+
     def test_active_profile_check_exempts_only_released_old_rpc(self):
         deployment = {
             "bip9": {"status": "active"}, "pq_cap": MAIN_CAP,

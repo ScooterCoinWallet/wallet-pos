@@ -1087,32 +1087,80 @@ class SyntheticChain:
             self.deliver(name, block)
         self.require_p_repair_acceptance(block)
 
+    def require_invalid_rejection(self, name, block, reason, best_before, text, outcome):
+        """Prove rejection from this node's state and log, never its P2P outcome."""
+        node = self.rig.nodes[name]
+        tips = node.call("getchaintips")
+        status = next((tip["status"] for tip in tips if tip["hash"] == block.hash),
+                      "not-in-chain-tips")
+        best_after = node.call("getbestblockhash")
+        reason_lines = [line.strip() for line in text.splitlines()
+                        if block.hash in line and reason in line]
+        proof = {
+            "event": "invalid-rejection", "node": name, "tag": block.tag,
+            "height": block.height, "hash": block.hash, "reason": reason,
+            "status": status, "best_before": best_before, "best_after": best_after,
+            "p2p_outcome": outcome, "reject_log": reason_lines[0] if reason_lines else None,
+        }
+        if status != "invalid" or best_after != best_before or not reason_lines:
+            proof["debug_tail"] = text[-2000:]
+            raise AgreementError(
+                f"{name} did not reject {block.tag} with {reason}: " +
+                json.dumps(proof, sort_keys=True))
+        self.rig.jsonl("rejections.jsonl", proof)
+        return proof
+
+    def deliver_invalid(self, name, block, reason, mandatory=False):
+        """Deliver one invalid fixture and retain node-specific rejection evidence."""
+        path = self.debug_path(name)
+        offset = path.stat().st_size if path.exists() else 0
+        best_before = self.rig.nodes[name].call("getbestblockhash")
+        outcome = self.deliver(name, block)
+        text = path.read_bytes()[offset:].decode(errors="replace") if path.exists() else ""
+        if self.rig.spec.name == MAIN.name and name == "R":
+            best_after = self.rig.nodes[name].call("getbestblockhash")
+            proof = {
+                "event": "temporary-acceptance", "node": name, "tag": block.tag,
+                "height": block.height, "hash": block.hash, "reason": reason,
+                "best_before": best_before, "best_after": best_after,
+                "p2p_outcome": outcome,
+            }
+            if best_after != block.hash:
+                proof["tips"] = self.rig.nodes[name].call("getchaintips")
+                proof["debug"] = self.rig.debug_excerpt(self.rig.nodes[name])
+                raise ChainRejected(json.dumps(proof, sort_keys=True))
+            return proof
+        proof = self.require_invalid_rejection(
+            name, block, reason, best_before, text, outcome)
+        if mandatory and "mandatory-script-verify-flag-failed" not in text:
+            raise AgreementError(f"{name} rejection was not a mandatory script failure")
+        return proof
+
+    def require_reorganisation(self, bad, valid_tip):
+        """Require R to leave the invalid block and return to P's valid chain."""
+        p_best = self.rig.nodes["P"].call("getbestblockhash")
+        r_best = self.rig.nodes["R"].call("getbestblockhash")
+        status = self.status("R", bad.hash)
+        proof = {
+            "event": "reorganisation", "node": "R", "invalid_hash": bad.hash,
+            "p_best": p_best, "r_best": r_best, "valid_tip": valid_tip,
+            "invalid_status": status,
+        }
+        if p_best != valid_tip or r_best != p_best or status != "valid-fork":
+            raise ChainRejected(
+                "R did not reorganize the temporarily accepted invalid block: " +
+                json.dumps(proof, sort_keys=True))
+        self.rig.jsonl("rejections.jsonl", proof)
+        return proof
+
     def invalid_block(self, prev, tag, reason, txs=(), mandatory=False, **kwargs):
         bad = self.make_block(prev, tag, txs, **kwargs)
-        for name in ("P", "Q"):
-            path = self.debug_path(name)
-            offset = path.stat().st_size if path.exists() else 0
-            self.deliver(name, bad)
-            status = self.status(name, bad.hash)
-            text = path.read_bytes()[offset:].decode(errors="replace") if path.exists() else ""
-            if status != "invalid" or reason not in text:
-                raise AgreementError(f"{name} did not reject {tag} with {reason}: status={status}")
-            if mandatory and "mandatory-script-verify-flag-failed" not in text:
-                raise AgreementError(f"{name} rejection was not a mandatory script failure")
-        if self.rig.spec.name == MAIN.name:
-            self.deliver("R", bad)
-            if self.rig.nodes["R"].call("getbestblockhash") != bad.hash:
-                details = {"height": bad.height, "hash": bad.hash, "reason": reason,
-                           "tips": self.rig.nodes["R"].call("getchaintips"),
-                           "debug": self.rig.debug_excerpt(self.rig.nodes["R"])}
-                raise ChainRejected(json.dumps(details, sort_keys=True))
-        else:
-            self.deliver("R", bad)
-            if self.status("R", bad.hash) != "invalid":
-                raise AgreementError("P-only R-role control accepted an invalid block")
+        deliveries = [self.deliver_invalid(name, bad, reason, mandatory)
+                      for name in ("P", "Q", "R")]
         self.rig.jsonl("invalid-blocks.jsonl", {
             "tag": tag, "height": bad.height, "hash": bad.hash, "reason": reason,
             "tips": {name: node.call("getchaintips") for name, node in self.rig.nodes.items()},
+            "deliveries": deliveries,
             "old_role_temporarily_accepted": self.rig.spec.name == MAIN.name,
         })
         first = self.make_block(prev, tag + "-repair-1", kernel=bad.stake)
@@ -1132,8 +1180,7 @@ class SyntheticChain:
             for node in self.rig.nodes.values()), laps=480, pause=0.25)
         if self.status("P", bad.hash) != "invalid":
             raise AgreementError("P lost the invalid marking after repair")
-        if self.status("R", bad.hash) != "valid-fork":
-            raise ChainRejected("R did not reorganize the temporarily accepted invalid block")
+        self.require_reorganisation(bad, second.hash)
         self.record_invalid_pairs(bad, [first, second])
         return second.hash, bad.hash
 
@@ -1541,18 +1588,16 @@ class Driver:
 
     def _prepared_invalid(self, prev, bad, reason):
         """Rejection/repair for an already signed extra-PQ-input fixture."""
-        # Keep this small path equivalent to SyntheticChain.invalid_block.
-        for name in ("P", "Q", "R"):
-            path = self.chain.debug_path(name)
-            offset = path.stat().st_size if path.exists() else 0
-            self.chain.deliver(name, bad)
-            status = self.chain.status(name, bad.hash)
-            text = path.read_bytes()[offset:].decode(errors="replace") if path.exists() else ""
-            if self.spec.name == MAIN.name and name == "R":
-                if self.rig.nodes[name].call("getbestblockhash") != bad.hash:
-                    raise ChainRejected(f"R rejected the legacy-valid {reason} fixture")
-            elif status != "invalid" or reason not in text:
-                raise AgreementError(f"{name} did not reject {reason}")
+        # Keep this path exactly equivalent to SyntheticChain.invalid_block.
+        deliveries = [self.chain.deliver_invalid(name, bad, reason)
+                      for name in ("P", "Q", "R")]
+        self.rig.jsonl("invalid-blocks.jsonl", {
+            "tag": bad.tag, "height": bad.height, "hash": bad.hash, "reason": reason,
+            "tips": {name: node.call("getchaintips")
+                     for name, node in self.rig.nodes.items()},
+            "deliveries": deliveries,
+            "old_role_temporarily_accepted": self.spec.name == MAIN.name,
+        })
         first = self.chain.make_block(prev, bad.tag + "-repair-1", kernel=bad.stake)
         self.chain.deliver_repair(first)
         if self.spec.name == REGTEST.name:
@@ -1566,8 +1611,7 @@ class Driver:
         self.rig.wait_for("prepared invalid repair", lambda: all(
             node.call("getbestblockhash", quiet=True) == second.hash
             for node in self.rig.nodes.values()), laps=480, pause=0.25)
-        if self.chain.status("R", bad.hash) != "valid-fork":
-            raise ChainRejected("R did not reorg the prepared invalid block")
+        self.chain.require_reorganisation(bad, second.hash)
         self.chain.record_invalid_pairs(bad, [first, second])
         return second.hash, bad.hash
 

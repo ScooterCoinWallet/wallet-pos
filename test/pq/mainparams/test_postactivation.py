@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import pos as pos_module
 import postactivation
 from longrun import AgreementError
-from mainparams import RPCError, wif_for_seed
+from mainparams import ChainRejected, RPCError, wif_for_seed
 from pos import MAIN, REGTEST, PosNode, PosRig
 from test_framework.key import ECKey
 from postactivation import (
@@ -627,7 +627,7 @@ class PostActivationTests(unittest.TestCase):
                 if method == "getbestblockhash":
                     return bad.hash
                 if method == "getchaintips":
-                    return []
+                    return [{"hash": bad.hash, "status": "invalid"}]
                 raise AssertionError((self.name, method, args, kwargs))
 
         chain = SyntheticChain.__new__(SyntheticChain)
@@ -648,7 +648,7 @@ class PostActivationTests(unittest.TestCase):
             def deliver(name, block):
                 if block is bad and name in ("P", "Q"):
                     with paths[name].open("a") as stream:
-                        stream.write(reason + "\n")
+                        stream.write(f"BlockChecked: block hash={bad.hash} state={reason}\n")
 
             chain.deliver = Mock(side_effect=deliver)
             with self.assertRaises(AgreementError) as caught:
@@ -657,6 +657,82 @@ class PostActivationTests(unittest.TestCase):
         self.assertEqual(chain.make_block.call_count, 2)
         self.assertEqual(chain.make_block.call_args_list[-1].args[1],
                          "wp5-unit-repair-1")
+
+    def deliver_rejection_fixture(self, best_after=None, status="invalid",
+                                  logged_reason="bad-pqmldsa-coinstake-input"):
+        previous = "11" * 32
+        bad = SimpleNamespace(
+            hash="dac7a132e3d0c974bf412912f4bb377788b98604714aae9a0f7325bbd30c9cba",
+            height=386503, tag="wp5-stake-input")
+        reason = "bad-pqmldsa-coinstake-input"
+
+        class Node:
+            def __init__(self):
+                self.best_calls = 0
+
+            def call(self, method, *args, **kwargs):
+                if method == "getbestblockhash":
+                    self.best_calls += 1
+                    return previous if self.best_calls == 1 else (best_after or previous)
+                if method == "getchaintips":
+                    return [{"hash": bad.hash, "status": status}]
+                raise AssertionError((method, args, kwargs))
+
+        node = Node()
+        chain = SyntheticChain.__new__(SyntheticChain)
+        chain.rig = SimpleNamespace(spec=MAIN, nodes={"Q": node}, jsonl=Mock())
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "Q.log"
+            path.write_text("")
+
+            def deliver(_name, _block):
+                path.write_text(f"BlockChecked: block hash={bad.hash} state={logged_reason}\n")
+                return "processed (pong received)"
+
+            chain.deliver = Mock(side_effect=deliver)
+            chain.debug_path = lambda _name: path
+            proof = chain.deliver_invalid("Q", bad, reason)
+        return proof, chain
+
+    def test_rejection_without_disconnect_uses_node_state_and_exact_log(self):
+        proof, chain = self.deliver_rejection_fixture()
+        self.assertEqual(proof["status"], "invalid")
+        self.assertEqual(proof["best_after"], proof["best_before"])
+        self.assertEqual(proof["p2p_outcome"], "processed (pong received)")
+        self.assertIn("state=bad-pqmldsa-coinstake-input", proof["reject_log"])
+        chain.rig.jsonl.assert_called_once_with("rejections.jsonl", proof)
+
+    def test_invalid_status_with_moved_best_is_not_rejection(self):
+        bad_hash = "dac7a132e3d0c974bf412912f4bb377788b98604714aae9a0f7325bbd30c9cba"
+        with self.assertRaises(AgreementError) as caught:
+            self.deliver_rejection_fixture(best_after=bad_hash)
+        self.assertIn('"best_after": "' + bad_hash + '"', str(caught.exception))
+        self.assertIn('"best_before": "' + "11" * 32 + '"', str(caught.exception))
+
+    def test_rejection_reason_must_be_in_delivered_nodes_log(self):
+        with self.assertRaises(AgreementError) as caught:
+            self.deliver_rejection_fixture(logged_reason="bad-pqmldsa-coinstake-output")
+        self.assertIn('"reject_log": null', str(caught.exception))
+        self.assertIn("bad-pqmldsa-coinstake-input", str(caught.exception))
+
+    def test_r_reorganisation_requires_return_to_p_chain(self):
+        bad = SimpleNamespace(hash="aa" * 32)
+        valid_tip = "cc" * 32
+        nodes = {
+            "P": SimpleNamespace(call=Mock(return_value=valid_tip)),
+            "R": SimpleNamespace(call=Mock(return_value=valid_tip)),
+        }
+        chain = SyntheticChain.__new__(SyntheticChain)
+        chain.rig = SimpleNamespace(nodes=nodes, jsonl=Mock())
+        chain.status = Mock(return_value="valid-fork")
+        proof = chain.require_reorganisation(bad, valid_tip)
+        self.assertEqual(proof["r_best"], proof["p_best"])
+        chain.rig.jsonl.assert_called_once_with("rejections.jsonl", proof)
+
+        nodes["R"].call = Mock(return_value=bad.hash)
+        with self.assertRaises(ChainRejected) as caught:
+            chain.require_reorganisation(bad, valid_tip)
+        self.assertIn('"r_best": "' + bad.hash + '"', str(caught.exception))
 
     def test_fresh_sync_start_uses_p_agreement_not_empty_fresh_r_tip(self):
         tip_time = 1535094992

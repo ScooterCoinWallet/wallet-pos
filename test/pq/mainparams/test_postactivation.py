@@ -59,6 +59,40 @@ def state(**changes):
     return row
 
 
+def chain_info(ibd=False, **changes):
+    info = {
+        "blocks": 386500,
+        "bestblockhash": "11" * 32,
+        "chainwork": "22" * 32,
+        "initialblockdownload": ibd,
+        "softforks": {"pqmldsa": {"bip9": {"status": "active"}}},
+    }
+    info.update(changes)
+    return info
+
+
+class AgreementNode:
+    def __init__(self, *infos):
+        self.infos = list(infos) or [chain_info()]
+        self.info_calls = 0
+        self.calls = []
+
+    def call(self, method, *args, **kwargs):
+        self.calls.append((method, args, kwargs))
+        if method == "getblockchaininfo":
+            index = min(self.info_calls, len(self.infos) - 1)
+            self.info_calls += 1
+            return copy.deepcopy(self.infos[index])
+        if method == "gettxoutsetinfo":
+            return {
+                "hash_serialized_2": "33" * 32,
+                "total_amount": 123.0,
+                "transactions": 100,
+                "txouts": 120,
+            }
+        raise AssertionError((method, args, kwargs))
+
+
 def receipt():
     common = {
         "argv": ["daemon", "-assumevalid=0", "-connect=127.0.0.1:39301"],
@@ -105,6 +139,98 @@ class PostActivationTests(unittest.TestCase):
             compare_state_rows({"P": state()})
         with self.assertRaises(AgreementError):
             compare_state_rows({"R": state(), "Q": state()})
+
+    def test_agreement_waits_for_transient_ibd_and_records_each_delay(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.nodes = {
+            "R": AgreementNode(chain_info(True), chain_info(False)),
+            "P": AgreementNode(),
+            "Q": AgreementNode(chain_info(True), chain_info(True), chain_info(False)),
+        }
+        rig.fake_scale = 2
+        jsonl = []
+        receipts = []
+        rig.jsonl = lambda name, row: jsonl.append((name, row))
+        rig.receipt = lambda moment, extra: receipts.append((moment, extra)) or {"valid": True}
+        with patch.object(postactivation.time, "monotonic", side_effect=[20.0, 22.0, 25.0]), \
+                patch.object(postactivation.time, "sleep", return_value=None) as sleep, \
+                patch.object(postactivation, "validate_receipt", return_value=True):
+            rows = rig.agreement("unit-transient-ibd")
+        self.assertFalse(any(row["initialblockdownload"] for row in rows.values()))
+        expected = {
+            "R": {"wall_seconds": 2.0, "fake_elapsed_seconds": 4.0},
+            "P": {"wall_seconds": 0.0, "fake_elapsed_seconds": 0.0},
+            "Q": {"wall_seconds": 5.0, "fake_elapsed_seconds": 10.0},
+        }
+        self.assertEqual(receipts[0][1]["agreement"]["ibd_clear_delays"], expected)
+        self.assertEqual(jsonl[0][1]["ibd_clear_delays"], expected)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_agreement_ibd_timeout_names_node_and_last_chain_info(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.nodes = {
+            "R": AgreementNode(chain_info(True)),
+            "P": AgreementNode(),
+            "Q": AgreementNode(),
+        }
+        rig.fake_scale = 2
+        rig.ibd_clear_laps = 2
+        rig.ibd_clear_pause = 0.25
+        with patch.object(postactivation.time, "monotonic", return_value=20.0), \
+                patch.object(postactivation.time, "sleep", return_value=None) as sleep:
+            with self.assertRaises(AgreementError) as caught:
+                rig.agreement("unit-ibd-timeout")
+        message = str(caught.exception)
+        self.assertIn("timeout waiting for WP5 IBD clearance at unit-ibd-timeout: node R", message)
+        self.assertIn('"initialblockdownload": true', message)
+        self.assertIn("11" * 32, message)
+        self.assertEqual(rig.nodes["R"].info_calls, 3)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_agreement_mismatch_fails_without_ibd_wait(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.nodes = {
+            "R": AgreementNode(chain_info(True)),
+            "P": AgreementNode(),
+            "Q": AgreementNode(chain_info(True, blocks=386501)),
+        }
+        rig.fake_scale = 2
+        with patch.object(postactivation.time, "monotonic") as monotonic, \
+                patch.object(postactivation.time, "sleep") as sleep:
+            with self.assertRaisesRegex(AgreementError, "WP5 chain or UTXO state differs"):
+                rig.agreement("unit-immediate-mismatch")
+        monotonic.assert_not_called()
+        sleep.assert_not_called()
+        self.assertTrue(all(node.info_calls == 1 for node in rig.nodes.values()))
+
+    def test_ring_connected_receipt_waits_for_matching_ibd_only(self):
+        rig = WP5Rig.__new__(WP5Rig)
+        rig.nodes = {"R": AgreementNode(chain_info(True), chain_info(False)),
+                     "P": AgreementNode()}
+        rig.fake_scale = 2
+        with patch.object(PosRig, "receipt", return_value={"valid": True}) as base_receipt, \
+                patch.object(postactivation.time, "monotonic", side_effect=[20.0, 21.0]), \
+                patch.object(postactivation.time, "sleep", return_value=None):
+            WP5Rig.receipt(rig, "ring-connected", {"staking_role": None})
+        extra = base_receipt.call_args.args[1]
+        self.assertEqual(extra["ibd_clear_delays"]["R"],
+                         {"wall_seconds": 1.0, "fake_elapsed_seconds": 2.0})
+        self.assertEqual(extra["ibd_clear_delays"]["P"],
+                         {"wall_seconds": 0.0, "fake_elapsed_seconds": 0.0})
+
+        mismatched = WP5Rig.__new__(WP5Rig)
+        mismatched.nodes = {
+            "R": AgreementNode(chain_info(True, blocks=1, bestblockhash="aa" * 32,
+                                          chainwork="bb" * 32)),
+            "P": AgreementNode(),
+        }
+        with patch.object(PosRig, "receipt", return_value={"valid": True}) as base_receipt, \
+                patch.object(postactivation.time, "monotonic") as monotonic, \
+                patch.object(postactivation.time, "sleep") as sleep:
+            WP5Rig.receipt(mismatched, "ring-connected", {"staking_role": None})
+        self.assertEqual(base_receipt.call_args.args[1], {"staking_role": None})
+        monotonic.assert_not_called()
+        sleep.assert_not_called()
 
     def test_restored_tip_uses_actual_header_and_rejects_disagreement(self):
         states = {"R": state(), "P": state(), "Q": state()}

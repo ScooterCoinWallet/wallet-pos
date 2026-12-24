@@ -378,6 +378,11 @@ class WP5Node(PosNode):
 
 
 class WP5Rig(PosRig):
+    # A matching tip can remain transiently in IBD after a restart. Bound the
+    # clearance wait to ten minutes; never turn it into a node-start retry.
+    ibd_clear_laps = 2400
+    ibd_clear_pause = 0.25
+
     def __init__(self, args, spec):
         self.profile = args.profile
         # PosRig pins WP3c/WP4's 39200 range in its constructor. Construct with
@@ -415,15 +420,67 @@ class WP5Rig(PosRig):
                 timeout=90, check=True,
             )
 
+    def _state_rows(self):
+        infos = {}
+        rows = {}
+        for name, node in self.nodes.items():
+            infos[name] = node.call("getblockchaininfo")
+            rows[name] = normalized_state(infos[name], node.call("gettxoutsetinfo"))
+        return rows, infos
+
+    @staticmethod
+    def _zero_ibd_delays(rows):
+        return {name: {"wall_seconds": 0.0, "fake_elapsed_seconds": 0.0}
+                for name in rows}
+
+    def _wait_for_ibd_clearance(self, moment, rows, infos):
+        """Poll only after compared fields match; retain each node's clear delay."""
+        delays = self._zero_ibd_delays(rows)
+        pending = [name for name, row in rows.items() if row["initialblockdownload"]]
+        if not pending:
+            return rows, delays
+        started = time.monotonic()
+        for lap in range(self.ibd_clear_laps):
+            for name in list(pending):
+                infos[name] = self.nodes[name].call("getblockchaininfo", quiet=True)
+                if infos[name].get("initialblockdownload") is False:
+                    delays[name] = elapsed_measurement(started, self.fake_scale)
+                    pending.remove(name)
+            if not pending:
+                # Re-read every compared field after the wait. A chain or UTXO
+                # change is still an agreement failure, never hidden by IBD clearing.
+                rows, infos = self._state_rows()
+                compare_state_rows(rows)
+                return rows, delays
+            if lap + 1 < self.ibd_clear_laps:
+                time.sleep(self.ibd_clear_pause)
+        name = pending[0]
+        raise AgreementError(
+            f"timeout waiting for WP5 IBD clearance at {moment}: node {name} "
+            "last getblockchaininfo=" + json.dumps(infos[name], sort_keys=True))
+
+    def receipt(self, moment, extra=None):
+        if moment == "ring-connected":
+            rows, infos = self._state_rows()
+            try:
+                compare_state_rows(rows)
+            except AgreementError:
+                # A fresh ring legitimately connects before its heights match;
+                # preserve that synchronization receipt and its immediate state.
+                pass
+            else:
+                rows, delays = self._wait_for_ibd_clearance(moment, rows, infos)
+                extra = dict(extra or {})
+                extra["ibd_clear_delays"] = delays
+        return super().receipt(moment, extra)
+
     def agreement(self, moment, allow_ibd=False):
-        rows = {
-            name: normalized_state(node.call("getblockchaininfo"),
-                                   node.call("gettxoutsetinfo"))
-            for name, node in self.nodes.items()
-        }
+        rows, infos = self._state_rows()
+        # State mismatches fail before any sleep, exactly as they did previously.
         compare_state_rows(rows)
-        if not allow_ibd and any(row["initialblockdownload"] for row in rows.values()):
-            raise AgreementError("a WP5 node is still in IBD")
+        delays = self._zero_ibd_delays(rows)
+        if not allow_ibd:
+            rows, delays = self._wait_for_ibd_clearance(moment, rows, infos)
         self.last_states = rows
         summary = {
             "moment": moment,
@@ -432,6 +489,7 @@ class WP5Rig(PosRig):
             "chainwork": rows["P"]["chainwork"],
             "utxo_hash": rows["P"]["utxo_hash"],
             "agreement": True,
+            "ibd_clear_delays": delays,
             "pq_mldsa": {name: pq_status(node.call("getblockchaininfo"))
                          for name, node in self.nodes.items()},
         }

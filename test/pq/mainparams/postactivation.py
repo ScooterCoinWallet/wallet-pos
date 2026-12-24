@@ -438,7 +438,7 @@ class WP5Rig(PosRig):
                 "headers": headers,
             }
             self._anchor_clock(
-                stopped, source="last-stopped-node-tips-with-median-and-stop-clock-floor",
+                stopped, source="last-stopped-node-tips-with-median-floor",
                 stop_clock_time=getattr(self, "last_stop_clock_time", None))
             return True
         agreed = getattr(self, "last_clock_state", None)
@@ -526,11 +526,15 @@ class WP5Rig(PosRig):
                            self.fake_anchor_ns // 1_000_000_000)
         stop_clock_age = (None if stop_clock_time is None else
                           int(stop_clock_time) - tip_time)
-        stop_clock_usable = (stop_clock_age is not None and
-                             stop_clock_age < self.r_max_tip_age_seconds)
-        self.reset_fake_clock(
-            tip_time, minimum_time=median_floor,
-            minimum_anchor=int(stop_clock_time) if stop_clock_usable else None)
+        # The stop clock is diagnostic only. Using it as a floor can leave the
+        # newest tip too old for R while a restored ring is still starting.
+        planned_anchor = aligned(max(tip_time, median_floor) + self.clock_margin_seconds)
+        planned_tip_age = planned_anchor - tip_time
+        if planned_tip_age > self.clock_margin_seconds:
+            raise AgreementError(
+                f"refusing WP5 start: planned tip age {planned_tip_age} exceeds "
+                f"the {self.clock_margin_seconds}-second anchor margin")
+        self.reset_fake_clock(tip_time, minimum_time=median_floor)
         row = dict(agreed)
         row.update({
             "source": source,
@@ -542,7 +546,6 @@ class WP5Rig(PosRig):
             "margin_seconds": self.clock_margin_seconds,
             "stop_clock_time": stop_clock_time,
             "stop_clock_age_seconds": stop_clock_age,
-            "stop_clock_used": stop_clock_usable,
             "previous_anchor": previous_anchor,
             "anchor_time": self.mocktime,
             "tip_age_seconds": self.mocktime - tip_time,
@@ -558,8 +561,6 @@ class WP5Rig(PosRig):
                 raise AgreementError(
                     f"refusing WP5 start: anchor {self.mocktime} precedes {name} "
                     f"recorded tip time {header['time']} at height {header['height']}")
-        if stop_clock_usable and self.mocktime < stop_clock_time:
-            raise AgreementError("re-anchored WP5 clock precedes the clock at clean stop")
         self.last_clock_anchor = row
         self.jsonl("clock-anchors.jsonl", row)
         self.log("CLOCK_ANCHOR " + json.dumps({

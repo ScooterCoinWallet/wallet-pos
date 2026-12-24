@@ -810,6 +810,8 @@ class SyntheticChain:
         pq.log = rig.log
         cap.log = rig.log
         base.results.clear()
+        self.sent_stake_pairs = set()
+        self.invalid_pair_records = {}
         base.stake_pool = []
         base.stake_heights = {}
         base.last_time = rig.mocktime
@@ -953,6 +955,23 @@ class SyntheticChain:
             f"shared fake clock to reach {timestamp} for {tag}",
             lambda: self.shared_clock_time() >= timestamp, laps=laps, pause=0.25)
 
+    @staticmethod
+    def stake_pair(block):
+        """Return the network-visible proof-of-stake identity for evidence."""
+        txid, index, _ = block.stake
+        return {"prevout": f"{txid}:{index}", "time": block.ntime}
+
+    def record_invalid_pairs(self, bad, repairs):
+        """Retain both sides of an invalid/repair sequence for its row result."""
+        record = {
+            "invalid": self.stake_pair(bad),
+            "repairs": [self.stake_pair(block) for block in repairs],
+        }
+        if not hasattr(self, "invalid_pair_records"):
+            self.invalid_pair_records = {}
+        self.invalid_pair_records[bad.hash] = record
+        return record
+
     def make_block(self, prev, tag, txs=(), kernel=None, extra=None,
                    input_overrides=None, coinstake_pq=False):
         node = self.rig.nodes["P"]
@@ -967,13 +986,22 @@ class SyntheticChain:
                                  parent["mediantime"] + 16))
         transaction_inputs = {(f"{vin.prevout.hash:064x}", vin.prevout.n)
                               for tx in txs for vin in tx.vin}
-        candidates = ([kernel] if kernel is not None else
-                      [coin for coin in base.stake_pool if coin[:2] not in transaction_inputs])
+        available = [coin for coin in base.stake_pool
+                     if coin[:2] not in transaction_inputs]
+        # Prefer the requested repair kernel at a later valid slot. If its
+        # bounded search is exhausted, a different mature input avoids reusing
+        # any (stake prevout, nTime) pair already sent by this driver.
+        candidates = ([kernel] + [coin for coin in available
+                                  if coin[:2] != kernel[:2]]
+                      if kernel is not None else available)
+        sent_stake_pairs = getattr(self, "sent_stake_pairs", set())
         selected = None
         now = first_time
         for candidate in candidates:
             for _ in range(96):
-                if self.kernel_ok(prev, now, candidate):
+                pair = (candidate[0], candidate[1], now)
+                unused = pair not in sent_stake_pairs
+                if unused and self.kernel_ok(prev, now, candidate):
                     selected = candidate
                     break
                 now += 16
@@ -981,8 +1009,8 @@ class SyntheticChain:
                 break
             now = first_time
         if selected is None:
-            raise RuntimeError(f"no WP5 synthetic kernel found for {tag}")
-        if kernel is None:
+            raise RuntimeError(f"no unused WP5 synthetic kernel found for {tag}")
+        if selected in base.stake_pool:
             base.stake_pool.remove(selected)
         self.select_key(selected)
         base.last_time = now
@@ -1028,6 +1056,13 @@ class SyntheticChain:
     def deliver(self, name, block):
         self.sync_nodes()
         base.NODES[name]["now"] = block.ntime
+        pair = (block.stake[0], block.stake[1], block.ntime)
+        if not hasattr(self, "sent_stake_pairs"):
+            self.sent_stake_pairs = set()
+        if pair not in self.sent_stake_pairs:
+            self.rig.log(f"WP5_STAKE_PAIR tag={block.tag} "
+                         f"prevout={block.stake[0]}:{block.stake[1]} time={block.ntime}")
+        self.sent_stake_pairs.add(pair)
         outcome = base.deliver_block(name, block)
         # Invalid PoS headers can close the harness connection. The caller must
         # still inspect status/debug logs; valid rows separately require the tip.
@@ -1088,6 +1123,7 @@ class SyntheticChain:
                 for node in self.rig.nodes.values()), laps=480, pause=0.25)
             if self.status("P", bad.hash) != "invalid":
                 raise AgreementError("P lost the invalid marking after repair")
+            self.record_invalid_pairs(bad, [first])
             return first.hash, bad.hash
         second = self.make_block(first.hash, tag + "-repair-2")
         self.deliver_repair(second)
@@ -1098,6 +1134,7 @@ class SyntheticChain:
             raise AgreementError("P lost the invalid marking after repair")
         if self.status("R", bad.hash) != "valid-fork":
             raise ChainRejected("R did not reorganize the temporarily accepted invalid block")
+        self.record_invalid_pairs(bad, [first, second])
         return second.hash, bad.hash
 
 
@@ -1499,7 +1536,8 @@ class Driver:
             tip, bad_hash = self._prepared_invalid(prev, bad, args[1])
             bad = bad_hash
         self.rig.agreement("row-5-" + row)
-        return {"invalid_block": bad, "valid_tip": tip, "reject_reason": args[1]}
+        return {"invalid_block": bad, "valid_tip": tip, "reject_reason": args[1],
+                "stake_pairs": self.chain.invalid_pair_records[bad]}
 
     def _prepared_invalid(self, prev, bad, reason):
         """Rejection/repair for an already signed extra-PQ-input fixture."""
@@ -1521,6 +1559,7 @@ class Driver:
             self.rig.wait_for("prepared P-only repair", lambda: all(
                 node.call("getbestblockhash", quiet=True) == first.hash
                 for node in self.rig.nodes.values()), laps=480, pause=0.25)
+            self.chain.record_invalid_pairs(bad, [first])
             return first.hash, bad.hash
         second = self.chain.make_block(first.hash, bad.tag + "-repair-2")
         self.chain.deliver_repair(second)
@@ -1529,6 +1568,7 @@ class Driver:
             for node in self.rig.nodes.values()), laps=480, pause=0.25)
         if self.chain.status("R", bad.hash) != "valid-fork":
             raise ChainRejected("R did not reorg the prepared invalid block")
+        self.chain.record_invalid_pairs(bad, [first, second])
         return second.hash, bad.hash
 
     def run(self):

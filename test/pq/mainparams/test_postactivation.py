@@ -182,10 +182,12 @@ class PostActivationTests(unittest.TestCase):
         rig.receipt = lambda moment, extra: receipts.append((moment, extra))
         return rig, anchors, receipts, stops
 
-    def build_synthetic_block(self, anchor, parent_time, median_time, advance_to=None):
+    def build_synthetic_block(self, anchor, parent_time, median_time, advance_to=None,
+                              kernel=None, sent_stake_pairs=(), stake_pool=(),
+                              kernel_ok=None):
         """Build one block without a node, retaining control of the fake clock."""
         chain = SyntheticChain.__new__(SyntheticChain)
-        kernel = ("33" * 32, 0, 100 * postactivation.COIN)
+        kernel = kernel or ("33" * 32, 0, 100 * postactivation.COIN)
         real_anchor = 100_000_000_000
 
         class Node:
@@ -214,19 +216,25 @@ class PostActivationTests(unittest.TestCase):
                 self.assertTrue(predicate())
 
             rig.wait_for.side_effect = advance_clock
-        chain.scripts = {kernel[:2]: postactivation.CScript([])}
+        chain.sent_stake_pairs = set(sent_stake_pairs)
+        chain.scripts = {coin[:2]: postactivation.CScript([])
+                         for coin in [kernel] + list(stake_pool)}
         chain.select_key = Mock()
-        chain.kernel_ok = Mock(return_value=True)
+        chain.kernel_ok = (Mock(return_value=True) if kernel_ok is None
+                           else Mock(side_effect=kernel_ok))
         chain.transaction_fees = Mock(return_value=0)
         chain.mpos_scripts = Mock(return_value=[])
-        constructed = SimpleNamespace(ntime=None)
+        constructed = SimpleNamespace(ntime=None, stake=None, tag=None)
 
         def construct(*args, **kwargs):
             constructed.ntime = args[2]
+            constructed.stake = args[3]
+            constructed.tag = args[5]
             return constructed
 
         with patch.object(postactivation.time, "time_ns", return_value=real_anchor), \
                 patch.object(postactivation.base, "last_time", 1535100000), \
+                patch.object(postactivation.base, "stake_pool", list(stake_pool)), \
                 patch.object(postactivation, "SyntheticPosBlock", side_effect=construct):
             block = chain.make_block("22" * 32, "unit-repair", kernel=kernel)
         return block, chain, rig
@@ -522,6 +530,84 @@ class PostActivationTests(unittest.TestCase):
         self.assertEqual(rig.wait_observations[0][2], 0.25)
         rig.reset_fake_clock.assert_not_called()
         rig.restart_all.assert_not_called()
+
+    def test_rerun18_repair_uses_new_time_and_records_both_stake_pairs(self):
+        invalid_time = 1535091264
+        stake = ("c6163257d9" + "0" * 54, 1, 100 * postactivation.COIN)
+        invalid_pair = (stake[0], stake[1], invalid_time)
+        bad = SimpleNamespace(
+            hash="b56f3d976176621835e06f956570b15d3dde68a89cc5c53e1bf1dbf0fa9b26a1",
+            stake=stake, ntime=invalid_time)
+        block, chain, rig = self.build_synthetic_block(
+            invalid_time, parent_time=invalid_time - 16, median_time=invalid_time - 32,
+            advance_to=invalid_time + 16, kernel=stake,
+            sent_stake_pairs={invalid_pair})
+        repair_pair = (block.stake[0], block.stake[1], block.ntime)
+        self.assertNotEqual(repair_pair, invalid_pair)
+        self.assertEqual(block.stake[:2], stake[:2])
+        self.assertEqual(block.ntime, invalid_time + 16)
+        self.assertLessEqual(block.ntime, chain.shared_clock_time())
+        self.assertEqual(len(rig.wait_observations), 1)
+        chain.kernel_ok.assert_called_once_with("22" * 32, invalid_time + 16, stake)
+
+        record = chain.record_invalid_pairs(bad, [block])
+        self.assertEqual(record, {
+            "invalid": {"prevout": stake[0] + ":1", "time": invalid_time},
+            "repairs": [{"prevout": stake[0] + ":1", "time": invalid_time + 16}],
+        })
+
+    def test_repair_falls_back_to_a_different_mature_stake_input(self):
+        timestamp = 1535091264
+        primary = ("c6163257d9" + "0" * 54, 1, 100 * postactivation.COIN)
+        alternate = ("44" * 32, 2, 100 * postactivation.COIN)
+        block, _, rig = self.build_synthetic_block(
+            timestamp, parent_time=timestamp - 16, median_time=timestamp - 32,
+            kernel=primary, sent_stake_pairs={(primary[0], primary[1], timestamp)},
+            stake_pool=[alternate],
+            kernel_ok=lambda _prev, _time, candidate: candidate == alternate)
+        self.assertEqual(block.stake, alternate)
+        self.assertEqual(block.ntime, timestamp)
+        self.assertNotEqual((block.stake[0], block.stake[1], block.ntime),
+                            (primary[0], primary[1], timestamp))
+        rig.wait_for.assert_not_called()
+
+    def test_delivery_records_a_sent_stake_pair_once_across_nodes(self):
+        chain = SyntheticChain.__new__(SyntheticChain)
+        chain.sent_stake_pairs = set()
+        chain.sync_nodes = Mock()
+        chain.rig = SimpleNamespace(log=Mock())
+        block = SimpleNamespace(
+            stake=("55" * 32, 3, 100 * postactivation.COIN),
+            ntime=1535091280, tag="wp5-unit")
+        nodes = {name: {"now": None} for name in ("P", "Q", "R")}
+        with patch.object(postactivation.base, "NODES", nodes), \
+                patch.object(postactivation.base, "deliver_block", return_value="ok") as send:
+            for name in nodes:
+                chain.deliver(name, block)
+        self.assertEqual(chain.sent_stake_pairs,
+                         {(block.stake[0], block.stake[1], block.ntime)})
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(sum(call.args[0].startswith("WP5_STAKE_PAIR")
+                             for call in chain.rig.log.call_args_list), 1)
+
+    def test_invalid_row_result_contains_invalid_and_repair_stake_pairs(self):
+        invalid_hash = "aa" * 32
+        pairs = {
+            "invalid": {"prevout": "55" * 32 + ":3", "time": 1535091264},
+            "repairs": [{"prevout": "55" * 32 + ":3", "time": 1535091280}],
+        }
+        driver = postactivation.Driver.__new__(postactivation.Driver)
+        driver.rig = SimpleNamespace(
+            nodes={"P": SimpleNamespace(call=Mock(return_value="11" * 32))},
+            agreement=Mock())
+        driver.chain = SimpleNamespace(
+            invalid_block=Mock(return_value=("cc" * 32, invalid_hash)),
+            invalid_pair_records={invalid_hash: pairs})
+        result = driver.invalid("coinstake-output")
+        self.assertEqual(result["invalid_block"], invalid_hash)
+        self.assertEqual(result["valid_tip"], "cc" * 32)
+        self.assertEqual(result["stake_pairs"], pairs)
+        driver.rig.agreement.assert_called_once_with("row-5-coinstake-output")
 
     def test_repair_requires_p_acceptance_before_next_block(self):
         bad = SimpleNamespace(

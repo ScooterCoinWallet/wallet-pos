@@ -153,6 +153,8 @@ class PostActivationTests(unittest.TestCase):
                      for name, median in medians.items()}
         rig.last_clock_anchor = None
         rig.last_clock_state = None
+        rig.recorded_clock_tips = {}
+        rig.last_stop_clock_time = None
         if prior_agreement:
             median_values = dict(medians)
             rig.last_clock_state = {
@@ -352,6 +354,77 @@ class PostActivationTests(unittest.TestCase):
                              for node in rig.nodes.values() for args in node.start_args), 3)
         self.assertEqual(sum(args.count("-reindex=1")
                              for args in rig.nodes["R"].start_args), 1)
+
+    def test_fixture_block_after_agreement_raises_next_restart_anchor(self):
+        tip_time = 1535094992
+        fixture_time = tip_time + 320
+        rig, anchors, _, stops = self.make_clock_rig(
+            tip_time, {"R": 1535088800, "P": 1535088800, "Q": 1535088800},
+            64, prior_agreement=True)
+        for node in rig.nodes.values():
+            node.tip_time = fixture_time
+            node.median_time = fixture_time - 32
+        rig.started = True
+        with patch.object(postactivation.time, "time_ns", return_value=1):
+            self.assertTrue(rig._record_clock_before_stop())
+        for node in rig.nodes.values():
+            node.calls.clear()
+        rig.start_all()
+        anchor = rig.last_clock_anchor
+        self.assertEqual(anchor["tip_time"], fixture_time)
+        self.assertEqual(anchor["anchor_time"], fixture_time + 16)
+        self.assertGreater(anchor["anchor_time"], tip_time + 16)
+        self.assertEqual(anchor["source"],
+                         "last-stopped-node-tips-with-median-and-stop-clock-floor")
+        self.assertEqual(anchor["margin_seconds"], 16)
+        self.assertEqual(anchor["newest_tip_per_node"]["P"]["time"], fixture_time)
+        self.assertEqual(stops, [])
+        self.assertEqual(anchors[-1][1]["newest_tip_per_node"], anchor["headers"])
+        self.assertFalse(any(method in ("getblockchaininfo", "getblockheader")
+                             for node in rig.nodes.values() for method, _ in node.calls))
+
+    def test_restart_anchor_covers_every_stopped_tip_and_usable_stop_clock(self):
+        tip_time = 1535094992
+        rig, _, _, _ = self.make_clock_rig(
+            tip_time, {"R": tip_time + 32, "P": tip_time + 96, "Q": tip_time},
+            400, prior_agreement=True)
+        rig.nodes["R"].tip_time = tip_time + 64
+        rig.nodes["P"].tip_time = tip_time + 128
+        rig.nodes["Q"].tip_time = tip_time + 32
+        rig.started = True
+        with patch.object(postactivation.time, "time_ns", return_value=1):
+            rig._record_clock_before_stop()
+        rig.start_all()
+        anchor = rig.last_clock_anchor
+        self.assertEqual(anchor["reference_node"], "P")
+        self.assertEqual(anchor["tip_time"], tip_time + 128)
+        self.assertEqual(anchor["anchor_time"], tip_time + 400)
+        self.assertEqual(anchor["stop_clock_time"], tip_time + 400)
+        self.assertTrue(anchor["stop_clock_used"])
+        self.assertLess(anchor["tip_age_seconds"], 12000)
+        for header in anchor["newest_tip_per_node"].values():
+            self.assertGreaterEqual(anchor["anchor_time"], header["time"])
+
+    def test_restart_after_long_reindex_reanchors_inside_r_max_tip_age(self):
+        tip_time = 1535094992
+        rig, _, _, stops = self.make_clock_rig(
+            tip_time, {"R": 1535088800, "P": 1535088800, "Q": 1535088800},
+            20000, prior_agreement=True, one_shot=True)
+        rig.started = True
+        with patch.object(postactivation.time, "time_ns", return_value=1):
+            rig._record_clock_before_stop()
+        for node in rig.nodes.values():
+            node.calls.clear()
+        rig.start_all("R")
+        anchor = rig.last_clock_anchor
+        self.assertEqual(anchor["tip_age_seconds"], 16)
+        self.assertFalse(anchor["stop_clock_used"])
+        self.assertEqual(anchor["stop_clock_age_seconds"], 20000)
+        self.assertEqual(stops, [])
+        for node in rig.nodes.values():
+            self.assertEqual(node.start_args, [["-reindex=1"]])
+            self.assertFalse(any(method in ("getblockchaininfo", "getblockheader")
+                                 for method, _ in node.calls))
 
     def test_fresh_sync_start_uses_p_agreement_not_empty_fresh_r_tip(self):
         tip_time = 1535094992

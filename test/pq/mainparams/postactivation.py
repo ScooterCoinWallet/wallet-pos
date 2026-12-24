@@ -386,6 +386,7 @@ class WP5Rig(PosRig):
     # clearance wait to ten minutes; never turn it into a node-start retry.
     ibd_clear_laps = 2400
     ibd_clear_pause = 0.25
+    clock_margin_seconds = 16
 
     def __init__(self, args, spec):
         self.profile = args.profile
@@ -405,17 +406,77 @@ class WP5Rig(PosRig):
         }
         self.last_clock_anchor = None
         self.last_clock_state = None
+        # Latest observed stored tip per role survives temporary ring changes.
+        self.recorded_clock_tips = {}
+        self.last_stop_clock_time = None
 
     def clock_reanchor_required(self):
         return self.spec.name == MAIN.name and self.time_control == "fake"
 
     def anchor_clock_before_start(self):
-        """Use the last agreed tip without starting or querying any node."""
+        """Use stopped-node tips, or the last agreement on the first restart."""
+        if not self.clock_reanchor_required():
+            return False
+        recorded = getattr(self, "recorded_clock_tips", {})
+        headers = {name: recorded[name] for name in self.nodes if name in recorded}
+        if headers:
+            # A fresh-R has no stored header: its empty datadir must not become
+            # the reference, while P's last stopped header remains authoritative.
+            reference = max(headers, key=lambda name: (
+                headers[name]["time"], headers[name]["height"], name))
+            tip = headers[reference]
+            medians = {name: int(header["mediantime"])
+                       for name, header in headers.items()}
+            stopped = {
+                "agreement_moment": "last-running-node-set-before-stop",
+                "reference_node": reference,
+                "height": int(tip["height"]),
+                "bestblockhash": tip["hash"],
+                "tip_time": max(int(header["time"]) for header in headers.values()),
+                "median_time_past": medians,
+                "median_time_floor": max(medians.values()),
+                "headers": headers,
+            }
+            self._anchor_clock(
+                stopped, source="last-stopped-node-tips-with-median-and-stop-clock-floor",
+                stop_clock_time=getattr(self, "last_stop_clock_time", None))
+            return True
         agreed = getattr(self, "last_clock_state", None)
-        if not self.clock_reanchor_required() or agreed is None:
+        if agreed is None:
             return False
         self._anchor_clock(
             agreed, source="last-agreed-p-header-with-all-node-median-floor")
+        return True
+
+    def _record_clock_before_stop(self):
+        """Retain every running node's actual stored tip and the stop clock."""
+        if not getattr(self, "started", False) or not self.clock_reanchor_required():
+            return False
+        if self.fake_anchor_ns is None or self.fake_real_anchor_ns is None:
+            raise AgreementError("cannot retain a WP5 stop clock before fake-clock initialization")
+        captured = {}
+        for name, node in self.nodes.items():
+            process = getattr(node, "process", None)
+            if process is not None and process.poll() is not None:
+                continue
+            info = node.call("getblockchaininfo")
+            block_hash = info["bestblockhash"]
+            header = node.call("getblockheader", block_hash)
+            if int(header["height"]) != int(info["blocks"]) or \
+                    header.get("hash", block_hash) != block_hash:
+                raise AgreementError(f"{name} stopped tip header differs from chain info")
+            captured[name] = {
+                "height": int(header["height"]), "hash": block_hash,
+                "time": int(header["time"]), "mediantime": int(header["mediantime"]),
+            }
+        if not captured:
+            return False
+        if not hasattr(self, "recorded_clock_tips"):
+            self.recorded_clock_tips = {}
+        self.recorded_clock_tips.update(captured)
+        fake_ns = self.fake_anchor_ns + \
+            (time.time_ns() - self.fake_real_anchor_ns) * self.fake_scale
+        self.last_stop_clock_time = fake_ns // 1_000_000_000
         return True
 
     def suspend_one_shot_options(self):
@@ -456,21 +517,32 @@ class WP5Rig(PosRig):
             "headers": headers,
         }
 
-    def _anchor_clock(self, agreed, source):
+    def _anchor_clock(self, agreed, source, stop_clock_time=None):
         tip_time = int(agreed["tip_time"])
         medians = {name: int(value)
                    for name, value in agreed["median_time_past"].items()}
         median_floor = max(medians.values())
         previous_anchor = (None if self.fake_anchor_ns is None else
                            self.fake_anchor_ns // 1_000_000_000)
-        self.reset_fake_clock(tip_time, minimum_time=median_floor)
+        stop_clock_age = (None if stop_clock_time is None else
+                          int(stop_clock_time) - tip_time)
+        stop_clock_usable = (stop_clock_age is not None and
+                             stop_clock_age < self.r_max_tip_age_seconds)
+        self.reset_fake_clock(
+            tip_time, minimum_time=median_floor,
+            minimum_anchor=int(stop_clock_time) if stop_clock_usable else None)
         row = dict(agreed)
         row.update({
             "source": source,
             "height": int(agreed["height"]),
             "tip_time": tip_time,
+            "newest_tip_per_node": agreed["headers"],
             "median_time_past": medians,
             "median_time_floor": median_floor,
+            "margin_seconds": self.clock_margin_seconds,
+            "stop_clock_time": stop_clock_time,
+            "stop_clock_age_seconds": stop_clock_age,
+            "stop_clock_used": stop_clock_usable,
             "previous_anchor": previous_anchor,
             "anchor_time": self.mocktime,
             "tip_age_seconds": self.mocktime - tip_time,
@@ -481,6 +553,13 @@ class WP5Rig(PosRig):
             raise AgreementError("re-anchored WP5 tip remains outside R's max tip age")
         if self.mocktime < median_floor:
             raise AgreementError("re-anchored WP5 clock precedes a node's median time past")
+        for name, header in agreed["headers"].items():
+            if self.mocktime < int(header["time"]):
+                raise AgreementError(
+                    f"refusing WP5 start: anchor {self.mocktime} precedes {name} "
+                    f"recorded tip time {header['time']} at height {header['height']}")
+        if stop_clock_usable and self.mocktime < stop_clock_time:
+            raise AgreementError("re-anchored WP5 clock precedes the clock at clean stop")
         self.last_clock_anchor = row
         self.jsonl("clock-anchors.jsonl", row)
         self.log("CLOCK_ANCHOR " + json.dumps({
@@ -488,6 +567,8 @@ class WP5Rig(PosRig):
             "height": row["height"], "tip_time": tip_time,
             "anchor_time": self.mocktime, "tip_age_seconds": row["tip_age_seconds"],
             "median_time_floor": median_floor,
+            "margin_seconds": self.clock_margin_seconds,
+            "stop_clock_time": stop_clock_time,
         }, sort_keys=True))
 
     def reanchor_clock(self):
@@ -530,17 +611,24 @@ class WP5Rig(PosRig):
         return item
 
     def stop_all(self):
-        super().stop_all()
-        if self.spec.name == MAIN.name and self.wine_prefix.exists():
-            # MainParamsRig has already issued wineserver -k. Wait for that exact
-            # private server to die before a fixed-port restart; ss alone cannot
-            # observe Wine's transient Windows socket ownership (bind error 10013).
-            subprocess.run(
-                [str(self.wine_root / "usr/lib/wine/wineserver64"), "-w"],
-                env=self.wine_release.environment(), stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=90, check=True,
-            )
+        # Capture before any RPC shutdown: a fixture block may be newer than the
+        # last agreement, and every restart path in PosRig/Driver funnels here.
+        try:
+            try:
+                self._record_clock_before_stop()
+            finally:
+                super().stop_all()
+        finally:
+            if self.spec.name == MAIN.name and self.wine_prefix.exists():
+                # MainParamsRig has already issued wineserver -k. Wait for that exact
+                # private server to die before a fixed-port restart; ss alone cannot
+                # observe Wine's transient Windows socket ownership (bind error 10013).
+                subprocess.run(
+                    [str(self.wine_root / "usr/lib/wine/wineserver64"), "-w"],
+                    env=self.wine_release.environment(), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=90, check=True,
+                )
 
     def _state_rows(self):
         infos = {}

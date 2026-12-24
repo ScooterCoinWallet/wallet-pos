@@ -470,12 +470,16 @@ class PosRig(MainParamsRig):
         env["PQ_FAKE_SCALE"] = str(self.fake_scale)
         return env
 
-    def reset_fake_clock(self, tip_time, minimum_time=None):
+    def reset_fake_clock(self, tip_time, minimum_time=None, minimum_anchor=None):
         # A restored chain can have a median time past newer than another node's
         # best header. WP5 supplies that floor so no restart moves any node
         # backwards in time; existing callers retain the tip+16 behaviour.
         median_floor = 0 if minimum_time is None else minimum_time
         anchor = aligned(max(tip_time + 16, median_floor + 16))
+        # The clock observed immediately before a clean stop is an exact floor,
+        # not another timestamp that needs a slot margin or aligned rounding.
+        if minimum_anchor is not None:
+            anchor = max(anchor, int(minimum_anchor))
         self.fake_real_anchor_ns = time.time_ns()
         self.fake_anchor_ns = anchor * 1_000_000_000
         self.mocktime = anchor
